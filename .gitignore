@@ -1,0 +1,36 @@
+# Rust
+/target/
+*.rs.bk
+
+# Web frontend
+web/node_modules/
+web/dist/
+web/.vite/
+web/.cache/
+
+# Local config & secrets
+.env
+.env.local
+.env.*.local
+*.key
+*.key.json
+
+# Local test repositories & scratch files
+/test-repo/
+/games-repo/
+/.test-repo/
+/.local/
+/.tools/
+/.artifacts/
+*.partial
+*.tar.zst
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
