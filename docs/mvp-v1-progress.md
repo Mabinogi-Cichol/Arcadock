@@ -1,0 +1,38 @@
+# Arcadock MVP v1 进度追踪
+
+> 对应立项规范：[mvp-v1.md](mvp-v1.md) · 功能级施工索引：[features/README.md](features/README.md)
+>
+> 当前整体状态：**待实现**（立项文档与工程骨架已冻结，M1–M5 尚未进入设计与施工）。
+
+---
+
+## 1. 里程碑总览
+
+| 里程碑 | 核心范围 | 状态 | 功能文档目录 | 验证摘要 | 更新日期 |
+| --- | --- | --- | --- | --- | --- |
+| **M1：多库配置与目录扫描索引** | `config.rs`（`arcadock.toml` + CLI/Env + 单目录快捷模式）与 `catalog.rs`（多库多目录扫描、`item_id`、`data/meta/` 合并、容错、`ETag`） | 待实现 | 待新建 | — | 2026-12-15 |
+| **M2：只读 API 与实时流式下载** | `routes.rs` 中 `libraries`、`health`、`games`（`?library=`/`?q=`/`ETag`/`304`）、`games/{id}`、`download`（流式 ZIP64）、`assets/{slot}` | 待实现 | 待新建 | — | 2026-12-15 |
+| **M3：鉴权 `rescan` 与优雅启动** | `POST /api/v1/admin/rescan`（Bearer 鉴权、锁外重载配置与扫描、原子替换）与 `main.rs` 启动/退出闭环 | 待实现 | 待新建 | — | 2026-12-15 |
+| **M4：内嵌 Web UI（Vue 3 + Fluent Design）** | `web/` 首页库切换与封面墙、搜索/标签筛选、详情页流式下载与手动 Steam 辅助卡片、运维状态区，以及 `web.rs` `rust-embed` 内嵌 | 待实现 | 待新建 | — | 2026-12-15 |
+| **M5：单二进制发布验收** | 生产构建 `web/dist/` + `cargo build --release`，脱离源码目录独立启动与端到端全量验收 | 待实现 | 待新建 | — | 2026-12-15 |
+
+> 状态枚举约定：`待实现` → `设计中` → `待确认` → `施工中` → `已实现（待验收）` → `已完成`。
+
+---
+
+## 2. MVP v1 完成定义（DoD）检查表
+
+- [ ] 7 个 HTTP API 契约与错误码符合 [mvp-v1.md](mvp-v1.md) 第 3.4 节约定，且经过自动化测试覆盖
+- [ ] 游戏源目录全程只读零污染，元数据与封面统一读写自独立的 `<data_dir>/meta/<item_id>/`
+- [ ] 单个目录源离线或单条 `meta.json` 损坏时，服务仍可正常启动、展示其余游戏并在 `/api/v1/health` 与 Web 端准确报告错误
+- [ ] 游戏目录实时流式打包下载产出合法的 ZIP64 流（无临时文件、零路径穿越风险），解压后与原目录文件一致
+- [ ] `cargo build --release` 产出的单个可执行文件无需任何外部静态目录即可独立提供 API 与完整 Web UI
+- [ ] `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全部通过
+
+---
+
+## 3. 推进记录
+
+### 2026-12-15
+- 完成项目仓库初始化、开发规范（`AGENTS.md`）、项目定位（[positioning.md](positioning.md)）与初版 MVP 立项规范（[mvp-v1.md](mvp-v1.md)）冻结。
+- 建立本进度追踪文档，M1–M5 均处于 `待实现` 状态；环境前提：待本机安装 Rust 工具链（`rustup` / `cargo`）以执行后续后端编译与测试。

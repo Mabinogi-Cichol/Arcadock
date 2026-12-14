@@ -1,6 +1,6 @@
 # Arcadock MVP v1 立项文档
 
-> 本文档为 Arcadock 初版 MVP（Phase 1）的单一事实依据，冻结范围边界、多游戏库配置模型、目录约定、协议 Schema、Web 功能清单与验收标准。
+> 本文档为 Arcadock 初版 MVP（Phase 1）的单一事实依据，冻结范围边界、多游戏库配置模型、目录约定、协议 Schema、Web 功能清单与验收标准。各里程碑推进状态见 [mvp-v1-progress.md](mvp-v1-progress.md)。
 
 ---
 
