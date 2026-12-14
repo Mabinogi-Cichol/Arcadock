@@ -26,8 +26,11 @@ docs(skills): 新增通用 Git 提交技能
 
 ## 提交步骤与边界
 
-1. **核对范围**：查看 `git status --short`、`git diff --stat` 与 `git diff --check`，仅包含本次任务改动；禁止用 `git add .` 或 `git add -A` 混入无关修改。
-2. **复核内容**：暂存后检查 `git diff --cached --check` 与 staged 文件清单，确认说明与内容一致，且不含凭据、私钥、敏感数据或应忽略的构建产物。
-3. **验证沿用**：沿用本次会话已有且未过期的验证结果，不重复跑无关检查；未执行或缺失项如实说明。
-4. **本地提交**：提交后汇报 commit ID、标题摘要、验证情况与剩余工作区状态；除非用户明确要求，不 `push`、不打 `tag`、不 `amend` 或改写历史。
-5. **异常处理**：遇到 `index.lock`、权限不足、`dubious ownership` 或 hook 失败时立即停止并如实报告，不绕过 hook（`--no-verify`）或擅自修改全局配置与锁文件。
+尽量在 **2 步内**完成提交，避免将只读检查与写操作拆成多次往返：
+
+1. **一次检查**：单条命令查看 `git status --short`、`git diff --stat` 与 `git diff --check`，确定本次任务文件范围（不混入无关修改、凭据或构建产物），并沿用本次会话已有且未过期的验证结果。
+2. **一次合并提交**：范围明确无误后，合并执行精确 `git add <files>`、`git diff --cached --check`、`git commit` 与 `git log -1 --oneline; git status --short`（禁止 `git add .` / `-A`；若需在沙箱外执行 `.git` 写操作，合并为单次执行以减少审批）。
+
+**底线**：
+- 除非用户明确要求，不 `push`、不打 `tag`、不 `amend` 或改写历史。
+- 遇到 `index.lock`、权限不足、`dubious ownership` 或 hook 失败时立即停止并报告，不绕过 hook（`--no-verify`）或擅自修改全局配置与锁文件。
