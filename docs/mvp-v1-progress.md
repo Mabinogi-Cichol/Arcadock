@@ -2,7 +2,7 @@
 
 > 对应立项规范：[mvp-v1.md](mvp-v1.md) · 功能级施工索引：[features/README.md](features/README.md)
 >
-> 当前整体状态：**待实现**（立项文档与工程骨架已冻结，M1–M5 尚未进入设计与施工）。
+> 当前整体状态：**推进中**（M1 已完成，M2–M5 待实现）。
 
 ---
 
@@ -10,7 +10,7 @@
 
 | 里程碑 | 核心范围 | 状态 | 功能文档目录 | 验证摘要 | 更新日期 |
 | --- | --- | --- | --- | --- | --- |
-| **M1：多库配置与目录扫描索引** | `config.rs`（`arcadock.toml` + CLI/Env + 单目录快捷模式）与 `catalog.rs`（多库多目录扫描、`item_id`、`data/meta/` 合并、容错、`ETag`） | 待实现 | 待新建 | — | 2026-12-15 |
+| **M1：多库配置与目录扫描索引** | `config.rs`（`arcadock.toml` + CLI/Env + 单目录快捷模式）与 `catalog.rs`（多库多目录扫描、`item_id`、`data/meta/` 合并、容错、`ETag`） | 已完成 | [m1-config-catalog](features/m1-config-catalog/) | `fmt`/`clippy` 零警告，`cargo test` 19/19 通过 | 2026-12-15 |
 | **M2：只读 API 与实时流式下载** | `routes.rs` 中 `libraries`、`health`、`games`（`?library=`/`?q=`/`ETag`/`304`）、`games/{id}`、`download`（流式 ZIP64）、`assets/{slot}` | 待实现 | 待新建 | — | 2026-12-15 |
 | **M3：鉴权 `rescan` 与优雅启动** | `POST /api/v1/admin/rescan`（Bearer 鉴权、锁外重载配置与扫描、原子替换）与 `main.rs` 启动/退出闭环 | 待实现 | 待新建 | — | 2026-12-15 |
 | **M4：内嵌 Web UI（Vue 3 + Fluent Design）** | `web/` 首页库切换与封面墙、搜索/标签筛选、详情页流式下载与手动 Steam 辅助卡片、运维状态区，以及 `web.rs` `rust-embed` 内嵌 | 待实现 | 待新建 | — | 2026-12-15 |
@@ -36,3 +36,4 @@
 ### 2026-12-15
 - 完成项目仓库初始化、开发规范（`AGENTS.md`）、项目定位（[positioning.md](positioning.md)）与初版 MVP 立项规范（[mvp-v1.md](mvp-v1.md)）冻结。
 - 建立本进度追踪文档，M1–M5 均处于 `待实现` 状态；环境前提：待本机安装 Rust 工具链（`rustup` / `cargo`）以执行后续后端编译与测试。
+- 切出 `feature/m1-config-catalog` 分支并完成 M1 设计定稿与阶段 1–4 全部实现（`src/config.rs`、`src/catalog.rs`）；使用本机 Rust 1.94.0 工具链完成 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`（19/19 通过），M1 状态更新为 `已完成`。
