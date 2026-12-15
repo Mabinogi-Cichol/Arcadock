@@ -2,7 +2,7 @@
 
 > 对应设计文档：[design.md](design.md) · 对应立项规范：[docs/mvp-v1.md](../../mvp-v1.md) · 规划分支：`feature/m3-m5-mvp-completion`
 >
-> 当前状态：**施工中**（阶段 1–5 后端与前端已全部完成并提交，进入阶段 6 单二进制发布构建与独立验收）
+> 当前状态：**已完成**（阶段 0–7 全部实施、独立单二进制端到端验收与收尾文档均已完成）
 
 ---
 
@@ -16,8 +16,8 @@
 | 阶段 3：静态内嵌与服务闭环（M3 + M4） | 新增 `core/build.rs`，实现 `core/src/embed.rs`（`../web/dist`）与 `core/src/main.rs` 启动/优雅退出闭环及 W1–W5 测试 | 已完成 | 2026-12-16 |
 | 阶段 4：Web 前端工程与 Fluent 基础框架（M4） | 初始化 `web/`（Vue 3 + Vite + TS + vue-router），搭建 Fluent 样式、API 封装与导航骨架 | 已完成 | 2026-12-16 |
 | 阶段 5：Web 前端核心页面实现（M4） | 实现首页封面墙、沉浸式游戏详情页（含自解析与人工修正侧滑管理面板）与运维状态页 | 已完成 | 2026-12-16 |
-| 阶段 6：单二进制发布构建与端到端验收（M5） | 生产构建 `web/dist/` + `core/` 下 `cargo build --release`，脱离源码目录冷启动与全量验收 | 施工中 | 2026-12-16 |
-| 阶段 7：用户文档与进度收尾（M5） | 更新根目录 `README.md` 与项目进度追踪文档 | 待实现 | — |
+| 阶段 6：单二进制发布构建与端到端验收（M5） | 生产构建 `web/dist/` + `core/` 下 `cargo build --release`，脱离源码目录冷启动与全量验收 | 已完成 | 2026-12-16 |
+| 阶段 7：用户文档与进度收尾（M5） | 更新根目录 `README.md` 与项目进度追踪文档 | 已完成 | 2026-12-16 |
 
 ---
 
@@ -35,11 +35,25 @@
   - 实现 `rust-embed` 静态资源内嵌（`../web/dist`）、SPA fallback 与 `/api/*` JSON `404` 隔离，以及 `Ctrl+C`/`SIGTERM` 优雅退出；
   - 拆分提交设计文档基线（`9bb4dd6`）与阶段 1–3 后端代码（`d94c8ec`）。
 
-- 通过 `codex-worker`（`gpt-6.1-terra`，`thread_id: 01a27aff-67da-7f12-924d-db11b316ddd7`）完成阶段 4–5 `web/` Vue 3 + TypeScript + Fluent Design 2 前端工程与全部页面实现；在宿主机补齐 `web/pnpm-workspace.yaml`（`allowBuilds: esbuild`）并修复 `ToastHost.vue` 单行 SFC 格式后，全量通过 `pnpm install`、`pnpm run typecheck` 与 `pnpm run build`，已提交前端代码（`e1654df`）。
+- 通过 `codex-worker`（`gpt-6.1-terra`，`thread_id: 01a27aff-67da-7f12-924d-db11b316ddd7`）完成阶段 4–5 `web/` Vue 3 + TypeScript + Fluent Design 2 前端工程与全部页面实现；在宿主机补齐 `web/pnpm-workspace.yaml`（`allowBuilds: esbuild`）并修复 `ToastHost.vue` 单行 SFC 格式后，全量通过 `pnpm install`、`pnpm run typecheck` 与 `pnpm run build`，已提交前端代码（`e1654df`）与进度记录（`b949d69`）。
+- 完成阶段 6 单二进制发布构建与独立冷启动端到端验收：`core/target/release/arcadock.exe`（4.23 MB）复制到隔离临时目录脱离源码树运行，全部内嵌 SPA 路由、7 个基础 API、4 个管理修正接口、流式 ZIP64 解压逐字节校验、Token 防日志泄露及游戏源目录只读零污染均一次通过。
+- 完成阶段 7：新增面向终端用户的根目录 `README.md`，更新 `docs/features/README.md` 与 `docs/mvp-v1-progress.md` 完成全部 MVP v1 DoD 勾选。
 
 ---
 
 ## 3. 验证记录
+
+### 阶段 6（单二进制发布构建与独立冷启动验收，2026-12-16）
+- `cd core && cargo fmt --all -- --check`：通过
+- `cd core && cargo clippy --all-targets -- -D warnings`：零警告通过
+- `cd core && cargo test`：**49 passed, 0 failed**
+- `cd core && cargo build --release`：通过，产出 `core/target/release/arcadock.exe`（4,438,528 字节 / 4.23 MB，已内嵌 `web/dist/`）
+- 脱离源码目录独立冷启动端到端验收（`e2e_standalone.py`）：`E2E_STANDALONE_BINARY_OK`
+  - 验证 `/`, `/ops`, `/games/nonexistent` SPA 内嵌返回 `200 OK`、`/api/v1/does-not-exist` 返回 JSON `404`；
+  - 验证多库多目录 + 离线目录容错、`ETag`/`304 Not Modified`、损坏 `meta.json` 上报与 `PUT /meta` 修正后自动清除；
+  - 验证 `GET /executables`、`PUT/DELETE /assets/{slot}` 热更新、`POST /rescan` 鉴权（`401`/`200`）；
+  - 验证 `GET /download` 产出合法 Store 模式 ZIP，解压后嵌套文件与空目录逐字节一致；
+  - 验证日志无 `admin_token` 明文泄露、全流程前后游戏源目录 100% 零写入。
 
 ### 阶段 4–5（`web/` 前端工程与构建，2026-12-16）
 - `cd web && pnpm install`：通过（52 packages）
@@ -55,5 +69,4 @@
 
 ## 4. 待办与遗留问题
 
-- 阶段 4–5：初始化并实现 `web/` Vue 3 + Fluent Design 前端工程与全部页面；
-- 阶段 6–7：单二进制发布构建、独立冷启动端到端验收与根目录 `README.md` 收尾。
+- 无未完成待办；后续可按需要合并 `feature/m3-m5-mvp-completion` 回 `main` 并规划 Phase 2（Lua 刮削插件体系）。
