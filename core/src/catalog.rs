@@ -19,11 +19,98 @@ pub struct Catalog {
     pub duration_ms: u64,
     pub etag: String,
     pub scan_errors: Vec<ScanError>,
+    pub source_paths: Vec<PathBuf>,
 }
 
 impl Catalog {
     pub fn get_game(&self, id: &str) -> Option<&GameRecord> {
         self.games_by_id.get(id).map(|&index| &self.games[index])
+    }
+
+    pub fn reload_game_meta(&mut self, game: GameRecord, errors: Vec<ScanError>) -> &GameRecord {
+        self.scan_errors
+            .retain(|error| error.item_id.as_deref() != Some(&game.id));
+        self.scan_errors.extend(errors);
+        self.scan_errors.sort_unstable();
+        let library = self
+            .libraries
+            .iter_mut()
+            .find(|library| library.id == game.library_id)
+            .expect("indexed game belongs to a library");
+        library.error_count = self
+            .scan_errors
+            .iter()
+            .filter(|error| error.library_id == library.id)
+            .count();
+
+        let old = self.games_by_id[&game.id];
+        if self.games[old].sort_title == game.sort_title {
+            self.games[old] = game;
+            self.recompute_etag();
+            return &self.games[old];
+        }
+
+        self.games.remove(old);
+        let lower = game.sort_title.to_lowercase();
+        let index = self
+            .games
+            .binary_search_by(|other| {
+                (
+                    other.sort_title.to_lowercase().as_str(),
+                    &other.sort_title,
+                    &other.library_id,
+                    &other.id,
+                )
+                    .cmp(&(
+                        lower.as_str(),
+                        &game.sort_title,
+                        &game.library_id,
+                        &game.id,
+                    ))
+            })
+            .expect_err("the updated game has been removed");
+        self.games.insert(index, game);
+        for i in old.min(index)..=old.max(index) {
+            *self
+                .games_by_id
+                .get_mut(&self.games[i].id)
+                .expect("game is indexed") = i;
+        }
+        self.recompute_etag();
+        &self.games[index]
+    }
+
+    fn recompute_etag(&mut self) {
+        let mut digest = Sha256::new();
+        hash_json(&mut digest, &self.libraries);
+        for game in &self.games {
+            hash_json(
+                &mut digest,
+                &(
+                    &game.id,
+                    &game.library_id,
+                    &game.folder_name,
+                    game.source_kind,
+                    game.has_metadata,
+                    &game.title,
+                    &game.sort_title,
+                    &game.version,
+                    &game.summary,
+                    game.size_bytes,
+                    game.file_count,
+                    &game.launch,
+                    &game.steam,
+                    &game.external_ids,
+                ),
+            );
+            digest.update(game.asset_digest);
+        }
+        hash_json(&mut digest, &self.scan_errors);
+        self.etag = format!(
+            "\"catalog-{}-{}\"",
+            self.games.len(),
+            short_hex(&digest.finalize())
+        );
     }
 }
 
@@ -52,6 +139,7 @@ pub enum AssetSlot {
 }
 
 impl AssetSlot {
+    pub const EXTENSIONS: [&str; 4] = ["png", "webp", "jpg", "jpeg"];
     pub const ALL: [Self; 5] = [
         Self::CoverP,
         Self::CoverWide,
@@ -93,6 +181,7 @@ pub struct GameRecord {
     pub steam: SteamConfig,
     pub external_ids: BTreeMap<String, String>,
     pub assets: BTreeMap<AssetSlot, PathBuf>,
+    asset_digest: [u8; 32],
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,15 +216,15 @@ pub struct ScanError {
     pub reason: String,
 }
 
-#[derive(Default, Deserialize)]
-struct RawMetaFile {
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct RawMetaFile {
     schema_version: u32,
     title: Option<String>,
     sort_title: Option<String>,
     version: Option<String>,
     summary: Option<String>,
     #[serde(default)]
-    launch: LaunchConfig,
+    pub launch: LaunchConfig,
     #[serde(default)]
     steam: SteamConfig,
     #[serde(default)]
@@ -242,7 +331,7 @@ pub fn scan(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
                     tracing::warn!(%library_id, item_id = %id, path = %root_path.display(), "duplicate game directory");
                     continue;
                 }
-                let (game, assets) = scan_game(
+                let game = scan_game(
                     library_id,
                     id,
                     folder_name.into_owned(),
@@ -250,7 +339,7 @@ pub fn scan(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
                     data_dir,
                     &mut scan_errors,
                 );
-                games.push((game.sort_title.to_lowercase(), game, assets));
+                games.push((game.sort_title.to_lowercase(), game));
             }
         }
         snapshots.push(LibrarySnapshot {
@@ -261,7 +350,7 @@ pub fn scan(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
             error_count: scan_errors.len() - first_error,
         });
     }
-    games.sort_unstable_by(|(lower_a, a, _), (lower_b, b, _)| {
+    games.sort_unstable_by(|(lower_a, a), (lower_b, b)| {
         (lower_a, &a.sort_title, &a.library_id, &a.id).cmp(&(
             lower_b,
             &b.sort_title,
@@ -270,54 +359,27 @@ pub fn scan(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
         ))
     });
     scan_errors.sort_unstable();
-    let mut digest = Sha256::new();
-    hash_json(&mut digest, &snapshots);
-    let games: Vec<_> = games
-        .into_iter()
-        .map(|(_, game, assets)| {
-            hash_json(
-                &mut digest,
-                &(
-                    &game.id,
-                    &game.library_id,
-                    &game.folder_name,
-                    game.source_kind,
-                    game.has_metadata,
-                    &game.title,
-                    &game.sort_title,
-                    &game.version,
-                    &game.summary,
-                    game.size_bytes,
-                    game.file_count,
-                    &game.launch,
-                    &game.steam,
-                    &game.external_ids,
-                ),
-            );
-            digest.update(assets);
-            game
-        })
-        .collect();
-    hash_json(&mut digest, &scan_errors);
-    let etag = format!(
-        "\"catalog-{}-{}\"",
-        games.len(),
-        short_hex(&digest.finalize())
-    );
+    let games: Vec<_> = games.into_iter().map(|(_, game)| game).collect();
     let games_by_id = games
         .iter()
         .enumerate()
         .map(|(index, game)| (game.id.clone(), index))
         .collect();
-    Catalog {
+    let mut catalog = Catalog {
         libraries: snapshots,
         games,
         games_by_id,
         scanned_at,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        etag,
+        etag: String::new(),
         scan_errors,
-    }
+        source_paths: libraries
+            .iter()
+            .flat_map(|library| library.paths.iter().cloned())
+            .collect(),
+    };
+    catalog.recompute_etag();
+    catalog
 }
 
 fn scan_game(
@@ -327,12 +389,41 @@ fn scan_game(
     root_path: PathBuf,
     data_dir: &Path,
     scan_errors: &mut Vec<ScanError>,
-) -> (GameRecord, [u8; 32]) {
+) -> GameRecord {
     let (size_bytes, file_count) = measure_directory(&root_path, library_id, &id, scan_errors);
-    let meta_dir = data_dir.join("meta").join(&id);
+    let mut game = GameRecord {
+        id,
+        library_id: library_id.to_owned(),
+        folder_name,
+        root_path,
+        source_kind: SourceKind::Directory,
+        size_bytes,
+        file_count,
+        has_metadata: false,
+        title: String::new(),
+        sort_title: String::new(),
+        version: None,
+        summary: None,
+        launch: LaunchConfig::default(),
+        steam: SteamConfig::default(),
+        external_ids: BTreeMap::new(),
+        assets: BTreeMap::new(),
+        asset_digest: [0; 32],
+    };
+    read_game_meta(&mut game, data_dir, scan_errors);
+    game
+}
+
+pub fn read_game_meta(game: &mut GameRecord, data_dir: &Path, scan_errors: &mut Vec<ScanError>) {
+    let meta_dir = data_dir.join("meta").join(&game.id);
     let meta_path = meta_dir.join("meta.json");
     let metadata = read_metadata(&meta_path).unwrap_or_else(|error| {
-        scan_errors.push(scan_error(library_id, Some(&id), &meta_path, error));
+        scan_errors.push(scan_error(
+            &game.library_id,
+            Some(&game.id),
+            &meta_path,
+            error,
+        ));
         None
     });
     let has_metadata = metadata.is_some();
@@ -340,7 +431,7 @@ fn scan_game(
     let title = metadata
         .title
         .filter(|title| !title.trim().is_empty())
-        .unwrap_or_else(|| folder_name.clone());
+        .unwrap_or_else(|| game.folder_name.clone());
     let sort_title = metadata
         .sort_title
         .filter(|title| !title.trim().is_empty())
@@ -358,7 +449,7 @@ fn scan_game(
     let mut asset_digest = Sha256::new();
     let asset_dir = meta_dir.join("assets");
     for slot in AssetSlot::ALL {
-        for ext in ["png", "webp", "jpg", "jpeg"] {
+        for ext in AssetSlot::EXTENSIONS {
             let path = asset_dir.join(format!("{}.{ext}", slot.as_str()));
             if let Ok(meta) = fs::symlink_metadata(&path) {
                 if meta.is_file() {
@@ -373,25 +464,16 @@ fn scan_game(
             }
         }
     }
-    let game = GameRecord {
-        id,
-        library_id: library_id.to_owned(),
-        folder_name,
-        root_path,
-        source_kind: SourceKind::Directory,
-        has_metadata,
-        title,
-        sort_title,
-        version: metadata.version,
-        summary: metadata.summary,
-        size_bytes,
-        file_count,
-        launch: metadata.launch,
-        steam: metadata.steam,
-        external_ids: metadata.external_ids,
-        assets,
-    };
-    (game, asset_digest.finalize().into())
+    game.has_metadata = has_metadata;
+    game.title = title;
+    game.sort_title = sort_title;
+    game.version = metadata.version;
+    game.summary = metadata.summary;
+    game.launch = metadata.launch;
+    game.steam = metadata.steam;
+    game.external_ids = metadata.external_ids;
+    game.assets = assets;
+    game.asset_digest = asset_digest.finalize().into();
 }
 
 fn hash_json(digest: &mut Sha256, value: &impl Serialize) {

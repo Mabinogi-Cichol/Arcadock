@@ -94,6 +94,21 @@ impl fmt::Display for ConfigError {
     }
 }
 
+impl ConfigError {
+    pub fn public_message(&self) -> String {
+        match self {
+            // TOML diagnostics can include the original line, including an admin token.
+            Self::ParseFile(path, error) => {
+                let position = error
+                    .span()
+                    .map_or(String::new(), |span| format!(" at byte {}", span.start));
+                format!("invalid TOML in {}{position}", path.display())
+            }
+            _ => self.to_string(),
+        }
+    }
+}
+
 impl Error for ConfigError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
