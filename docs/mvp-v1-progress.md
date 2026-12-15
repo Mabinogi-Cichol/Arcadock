@@ -12,8 +12,8 @@
 | --- | --- | --- | --- | --- | --- |
 | **M1：多库配置与目录扫描索引** | `config.rs`（`arcadock.toml` + CLI/Env + 单目录快捷模式）与 `catalog.rs`（多库多目录扫描、`item_id`、`data/meta/` 合并、容错、`ETag`） | 已完成 | [m1-config-catalog](features/m1-config-catalog/) | `fmt`/`clippy` 零警告，`cargo test` 19/19 通过 | 2026-12-15 |
 | **M2：只读 API 与实时流式下载** | `routes.rs` 中 `libraries`、`health`、`games`（`?library=`/`?q=`/`ETag`/`304`）、`games/{id}`、`download`（流式 ZIP64）、`assets/{slot}` | 已完成 | [m2-readonly-api-download](features/m2-readonly-api-download/) | `fmt`/`clippy` 零警告，`cargo test` 32/32 通过 | 2026-12-16 |
-| **M3：鉴权 `rescan` 与优雅启动** | 迁移至 `core/` 职责分离结构，实现 `core/src/api` 的 `rescan` 与元数据修正接口、`core/src/main.rs` 启动/退出闭环 | 待确认 | [m3-m5-mvp-completion](features/m3-m5-mvp-completion/) | — | 2026-12-16 |
-| **M4：内嵌 Web UI（Vue 3 + Fluent Design）** | `web/` 首页库切换与封面墙、搜索/标签筛选、沉浸式详情页与侧滑管理面板、运维状态区，以及 `core/src/embed` `rust-embed` 内嵌 `../web/dist` | 待确认 | [m3-m5-mvp-completion](features/m3-m5-mvp-completion/) | — | 2026-12-16 |
+| **M3：鉴权 `rescan` 与优雅启动** | 迁移至 `core/` 职责分离结构，实现 `core/src/api` 的 `rescan` 与元数据修正接口、`core/src/main.rs` 启动/退出闭环 | 已完成 | [m3-m5-mvp-completion](features/m3-m5-mvp-completion/) | `core/` 下 `fmt`/`clippy` 零警告，`cargo test` 49/49 通过 | 2026-12-16 |
+| **M4：内嵌 Web UI（Vue 3 + Fluent Design）** | `web/` 首页库切换与封面墙、搜索/标签筛选、沉浸式详情页与侧滑管理面板、运维状态区，以及 `core/src/embed` `rust-embed` 内嵌 `../web/dist` | 施工中 | [m3-m5-mvp-completion](features/m3-m5-mvp-completion/) | `core/src/embed.rs` 内嵌与 SPA 回退已完成，进入 `web/` 前端施工 | 2026-12-16 |
 | **M5：单二进制发布验收** | 生产构建 `web/dist/` + `core/` 下 `cargo build --release`，脱离源码目录独立启动与端到端全量验收 | 待确认 | [m3-m5-mvp-completion](features/m3-m5-mvp-completion/) | — | 2026-12-16 |
 
 > 状态枚举约定：`待实现` → `设计中` → `待确认` → `施工中` → `已实现（待验收）` → `已完成`。
@@ -42,4 +42,4 @@
 ### 2026-12-16
 - 切出 `feature/m2-readonly-api-download` 分支并完成 M2 阶段 1–4 全部实现（`src/routes.rs` 6 个只读 API、流式 Store ZIP64 下载及 R1–R7 / D1–D6 集成测试）；全量通过 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`（32/32 通过），M2 状态更新为 `已完成`。
 - 将 MVP 剩余阶段（M3–M5）合并起草统一功能设计文档 [m3-m5-mvp-completion](features/m3-m5-mvp-completion/design.md) 并初始化施工记录，M3–M5 状态更新为 `待确认`。
-- 按 [positioning.md](positioning.md) 第 5 节同步更新 `AGENTS.md`、[mvp-v1.md](mvp-v1.md) 与 [m3-m5-mvp-completion/design.md](features/m3-m5-mvp-completion/design.md)，全面对齐 `core/` + `web/` 职责分离结构并规划既有 Rust 代码迁移方案（待确认后施工）。
+- 完成阶段 1–3 后端迁移与实现（提交 `d94c8ec`），`core/` 下 `cargo fmt`/`clippy` 零警告、`cargo test` 49/49 通过，M3 状态更新为 `已完成`，M4 进入前端施工。
