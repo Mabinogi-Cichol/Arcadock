@@ -3,5 +3,6 @@
 | 功能 | 状态 | 设计 | 施工记录 |
 | --- | --- | --- | --- |
 | M1：多库配置与目录扫描索引 | 已完成 | [design.md](m1-config-catalog/design.md) | [progress.md](m1-config-catalog/progress.md) |
+| M2：只读 API 与实时流式下载 | 已完成 | [design.md](m2-readonly-api-download/design.md) | [progress.md](m2-readonly-api-download/progress.md) |
 
 功能目录位于 `docs/features/<feature-name>/`（kebab-case），至少包含 `design.md` 和 `progress.md`，额外的调研、修复计划及验收材料也放在所属功能目录内。新增功能时同步更新本索引，具体完成范围与验证证据以各功能的施工记录为准。
