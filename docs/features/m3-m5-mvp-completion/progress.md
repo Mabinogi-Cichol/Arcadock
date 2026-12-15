@@ -2,7 +2,7 @@
 
 > 对应设计文档：[design.md](design.md) · 对应立项规范：[docs/mvp-v1.md](../../mvp-v1.md) · 规划分支：`feature/m3-m5-mvp-completion`
 >
-> 当前状态：**施工中**（阶段 1–3 后端迁移、管理接口与静态内嵌已完成，进入阶段 4–5 前端施工）
+> 当前状态：**施工中**（阶段 1–5 后端与前端已全部完成并提交，进入阶段 6 单二进制发布构建与独立验收）
 
 ---
 
@@ -14,9 +14,9 @@
 | 阶段 1：工程迁移至 `core/` | 将根目录 `Cargo.toml`/`Cargo.lock`/`src/` 迁入 `core/`，拆分 `distribution` 与 `api`，验证 32/32 零回归 | 已完成 | 2026-12-16 |
 | 阶段 2：管理鉴权、`rescan` 与元数据修正接口（M3） | 扩展 `AppState`，实现 `rescan` 与 4 个 `/api/v1/admin/games/{id}/*` 人工修正接口及 A1–A6、M1–M6 测试 | 已完成 | 2026-12-16 |
 | 阶段 3：静态内嵌与服务闭环（M3 + M4） | 新增 `core/build.rs`，实现 `core/src/embed.rs`（`../web/dist`）与 `core/src/main.rs` 启动/优雅退出闭环及 W1–W5 测试 | 已完成 | 2026-12-16 |
-| 阶段 4：Web 前端工程与 Fluent 基础框架（M4） | 初始化 `web/`（Vue 3 + Vite + TS + vue-router），搭建 Fluent 样式、API 封装与导航骨架 | 施工中 | 2026-12-16 |
-| 阶段 5：Web 前端核心页面实现（M4） | 实现首页封面墙、沉浸式游戏详情页（含自解析与人工修正侧滑管理面板）与运维状态页 | 待实现 | — |
-| 阶段 6：单二进制发布构建与端到端验收（M5） | 生产构建 `web/dist/` + `core/` 下 `cargo build --release`，脱离源码目录冷启动与全量验收 | 待实现 | — |
+| 阶段 4：Web 前端工程与 Fluent 基础框架（M4） | 初始化 `web/`（Vue 3 + Vite + TS + vue-router），搭建 Fluent 样式、API 封装与导航骨架 | 已完成 | 2026-12-16 |
+| 阶段 5：Web 前端核心页面实现（M4） | 实现首页封面墙、沉浸式游戏详情页（含自解析与人工修正侧滑管理面板）与运维状态页 | 已完成 | 2026-12-16 |
+| 阶段 6：单二进制发布构建与端到端验收（M5） | 生产构建 `web/dist/` + `core/` 下 `cargo build --release`，脱离源码目录冷启动与全量验收 | 施工中 | 2026-12-16 |
 | 阶段 7：用户文档与进度收尾（M5） | 更新根目录 `README.md` 与项目进度追踪文档 | 待实现 | — |
 
 ---
@@ -35,9 +35,16 @@
   - 实现 `rust-embed` 静态资源内嵌（`../web/dist`）、SPA fallback 与 `/api/*` JSON `404` 隔离，以及 `Ctrl+C`/`SIGTERM` 优雅退出；
   - 拆分提交设计文档基线（`9bb4dd6`）与阶段 1–3 后端代码（`d94c8ec`）。
 
+- 通过 `codex-worker`（`gpt-6.1-terra`，`thread_id: 01a27aff-67da-7f12-924d-db11b316ddd7`）完成阶段 4–5 `web/` Vue 3 + TypeScript + Fluent Design 2 前端工程与全部页面实现；在宿主机补齐 `web/pnpm-workspace.yaml`（`allowBuilds: esbuild`）并修复 `ToastHost.vue` 单行 SFC 格式后，全量通过 `pnpm install`、`pnpm run typecheck` 与 `pnpm run build`，已提交前端代码（`e1654df`）。
+
 ---
 
 ## 3. 验证记录
+
+### 阶段 4–5（`web/` 前端工程与构建，2026-12-16）
+- `cd web && pnpm install`：通过（52 packages）
+- `cd web && pnpm run typecheck`（`vue-tsc --noEmit`）：零错误通过
+- `cd web && pnpm run build`（`vite build`）：成功产出 `web/dist/index.html`、`web/dist/assets/index-*.css`（10.23 kB / gzip 3.03 kB）与 `web/dist/assets/index-*.js`（123.25 kB / gzip 47.44 kB）
 
 ### 阶段 1–3（`core/` 后端全闭环，2026-12-16）
 - `cd core && cargo fmt --all -- --check`：通过
