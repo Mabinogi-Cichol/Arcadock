@@ -1,0 +1,43 @@
+button, .button, .chip, .nav-item, .library-nav a { transition: background-color var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease, transform var(--dur-press) var(--ease-out-fast), box-shadow var(--dur-fast) ease; }
+button:active:not(:disabled), .button:active, .chip:active { transform: scale(.97); }
+.page-fade-enter-active { transition: opacity 200ms var(--ease-out-expo), transform 200ms var(--ease-out-expo); }
+.page-fade-leave-active { transition: opacity 130ms var(--ease-exit); }
+.page-fade-enter-from { opacity: 0; transform: translateY(6px); }
+.page-fade-leave-to { opacity: 0; }
+.drawer-enter-active, .drawer-leave-active { transition: opacity 220ms ease; }
+.drawer-enter-active .drawer { transition: transform var(--dur-drawer) var(--ease-drawer); }
+.drawer-leave-active .drawer { transition: transform 240ms var(--ease-exit); }
+.drawer-enter-from, .drawer-leave-to { opacity: 0; }
+.drawer-enter-from .drawer, .drawer-leave-to .drawer { transform: translateX(100%); }
+.toast-enter-active, .toast-leave-active, .toast-move { transition: opacity var(--dur-toast) var(--ease-out-expo), transform var(--dur-toast) var(--ease-out-expo); }
+.toast-leave-active { position: absolute; transition-duration: 200ms; }
+.toast-enter-from, .toast-leave-to { opacity: 0; transform: translateY(12px) scale(.96); }
+.fade-scale-enter-active, .fade-scale-leave-active, .fade-slide-enter-active, .fade-slide-leave-active { transition: opacity var(--dur-fast) var(--ease-out-fast), transform var(--dur-fast) var(--ease-out-fast); }
+.fade-scale-enter-from, .fade-scale-leave-to { opacity: 0; transform: scale(.92); }
+.fade-slide-enter-from, .fade-slide-leave-to { opacity: 0; transform: translateY(-4px); }
+.game-grid { transition: opacity var(--dur-fast) ease; }
+.game-grid.is-fetching { opacity: .72; }
+.game-card, .poster img { transition: transform 240ms var(--ease-out-expo), opacity 240ms ease, box-shadow 240ms ease; }
+.game-card .poster img { opacity: 0; }
+.game-card .poster img.loaded { opacity: 1; }
+.game-card:active { transform: scale(.985); }
+.skeleton { position: relative; overflow: hidden; }
+.skeleton::after { content: ''; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(255,255,255,.06), transparent); animation: shimmer 2s linear infinite; }
+@keyframes shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+@keyframes spin { to { transform: rotate(360deg); } }
+.spinning { animation: spin 1s linear infinite; }
+@media (hover: hover) and (pointer: fine) {
+  button:hover, .button:hover { background: var(--control-hover); }
+  .game-card:hover { transform: translateY(-3px); }
+  .game-card:hover .poster img { transform: scale(1.03); }
+  tbody tr:hover { background: var(--layer-secondary); }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: 100ms !important; }
+  .page-fade-enter-from, .drawer-enter-from .drawer, .drawer-leave-to .drawer, .toast-enter-from, .toast-leave-to, .fade-scale-enter-from, .fade-scale-leave-to, .fade-slide-enter-from, .fade-slide-leave-to, .game-card:hover, .game-card:hover .poster img, .game-card:active, button:active:not(:disabled), .button:active { transform: none !important; }
+  .skeleton::after, .spinning { animation: none; }
+}
+.detail-cover { animation: detail-enter 220ms var(--ease-out-expo) both; }
+.detail-copy { animation: detail-enter 220ms var(--ease-out-expo) 40ms both; }
+@keyframes detail-enter { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) { .detail-cover, .detail-copy { animation: none; } }
