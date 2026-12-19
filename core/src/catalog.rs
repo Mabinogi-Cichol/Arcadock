@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::LibraryConfig;
+use crate::config::{LibraryConfig, ScanConfig, ScanMode};
 
 #[derive(Debug, Clone)]
 pub struct Catalog {
@@ -243,6 +243,7 @@ impl Catalog {
                     &game.external_ids,
                 ),
             );
+            hash_json(&mut digest, &(&game.category_path, &game.components));
             digest.update(game.asset_digest);
         }
         hash_json(&mut digest, &self.scan_errors);
@@ -326,6 +327,8 @@ pub struct GameRecord {
     pub id: String,
     pub library_id: String,
     pub folder_name: String,
+    pub category_path: Vec<String>,
+    pub components: Vec<GameComponent>,
     pub root_path: PathBuf,
     pub source_kind: SourceKind,
     pub has_metadata: bool,
@@ -340,6 +343,35 @@ pub struct GameRecord {
     pub external_ids: BTreeMap<String, String>,
     pub assets: BTreeMap<AssetSlot, PathBuf>,
     asset_digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GameComponent {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip)]
+    pub root_path: PathBuf,
+    pub size_bytes: u64,
+    pub file_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScanPreviewItem {
+    pub relative_path: String,
+    pub folder_name: String,
+    pub category_path: Vec<String>,
+    pub matched_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScanPreviewResult {
+    pub total_games: usize,
+    pub ignored_count: usize,
+    pub truncated: bool,
+    pub duration_ms: u64,
+    pub items: Vec<ScanPreviewItem>,
+    pub errors: Vec<ScanError>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -507,55 +539,498 @@ pub fn read_library_cover(data_dir: &Path, library_id: &str) -> (Option<PathBuf>
     (None, [0; 32])
 }
 
+// The preview endpoint is wired in the API phase.
+#[cfg_attr(not(test), expect(dead_code))]
+pub fn preview_library_scan(
+    paths: &[PathBuf],
+    scan: &ScanConfig,
+    limit: usize,
+) -> ScanPreviewResult {
+    let start = Instant::now();
+    let mut items = Vec::new();
+    let discovery = discover_games(paths, scan, "", |found| {
+        if items.len() < limit {
+            items.push(found.item);
+        }
+    });
+    let total_games = discovery.seen_ids.len();
+    let mut errors = discovery.errors;
+    errors.sort_unstable();
+    ScanPreviewResult {
+        total_games,
+        ignored_count: discovery.ignored_count,
+        truncated: total_games > items.len(),
+        duration_ms: start.elapsed().as_millis() as u64,
+        items,
+        errors,
+    }
+}
+
+struct DiscoveredGame {
+    id: String,
+    root_path: PathBuf,
+    item: ScanPreviewItem,
+}
+
+struct Discovery<'a> {
+    scan: &'a ScanConfig,
+    library_id: &'a str,
+    seen_ids: HashSet<String>,
+    ignored_count: usize,
+    errors: Vec<ScanError>,
+}
+
+#[derive(Default)]
+struct DirectoryContents {
+    directories: Vec<PathBuf>,
+    files: Vec<String>,
+    ignored: bool,
+    forced_game: bool,
+}
+
+enum DirectoryMatch {
+    Ignore,
+    Game(String),
+    Category { allow_wrapper: bool },
+}
+
+fn discover_games<'a>(
+    paths: &[PathBuf],
+    scan: &'a ScanConfig,
+    library_id: &'a str,
+    mut emit: impl FnMut(DiscoveredGame),
+) -> Discovery<'a> {
+    let mut discovery = Discovery {
+        scan,
+        library_id,
+        seen_ids: HashSet::new(),
+        ignored_count: 0,
+        errors: Vec::new(),
+    };
+    let mut category = Vec::new();
+    for source in paths {
+        if let Some(contents) = discovery.inspect(source, false) {
+            for path in contents.directories {
+                discovery.visit(path, &mut category, None, &mut emit);
+            }
+        }
+    }
+    discovery
+}
+
+impl Discovery<'_> {
+    fn inspect(&mut self, path: &Path, candidate: bool) -> Option<DirectoryContents> {
+        let mut contents = DirectoryContents::default();
+        let collect_payloads = self.scan.mode == ScanMode::Auto;
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.errors
+                    .push(scan_error(self.library_id, None, path, error));
+                return None;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.errors
+                        .push(scan_error(self.library_id, None, path, error));
+                    continue;
+                }
+            };
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => contents.directories.push(entry.path()),
+                Ok(kind) if candidate => {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    let marker = matches!(name.as_ref(), ".arcadock-ignore" | ".arcadock-game");
+                    if marker && (kind.is_file() || (kind.is_symlink() && entry.path().is_file())) {
+                        contents.ignored |= name == ".arcadock-ignore";
+                        contents.forced_game |= name == ".arcadock-game";
+                    } else if collect_payloads && kind.is_file() {
+                        contents.files.push(name.to_lowercase());
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.errors
+                        .push(scan_error(self.library_id, None, &entry.path(), error))
+                }
+            }
+        }
+        contents.directories.sort_unstable();
+        contents.files.sort_unstable();
+        Some(contents)
+    }
+
+    fn visit(
+        &mut self,
+        path: PathBuf,
+        category: &mut Vec<String>,
+        inspected: Option<DirectoryContents>,
+        emit: &mut impl FnMut(DiscoveredGame),
+    ) {
+        let folder_name = directory_name(&path);
+        let relative_path = relative_name(category, &folder_name);
+        let name = folder_name.to_lowercase();
+        let relative = relative_path.to_lowercase();
+        if self.is_excluded(&name, &relative) {
+            self.ignored_count += 1;
+            return;
+        }
+        let Some(contents) = inspected.or_else(|| self.inspect(&path, true)) else {
+            return;
+        };
+        let depth = category.len() + 1;
+        let mut decision = classify_directory(self.scan, &relative, depth, &contents);
+        let mut probed = None;
+        if matches!(
+            decision,
+            DirectoryMatch::Category {
+                allow_wrapper: true
+            }
+        ) && !contents.files.iter().any(|file| is_payload(file))
+        {
+            let children = contents.directories.iter().filter(|child| {
+                let name = directory_name(child).to_lowercase();
+                !self.is_excluded(&name, &format!("{relative}/{name}"))
+            });
+            if children
+                .clone()
+                .any(|child| same_game_name(&name, &directory_name(child).to_lowercase()))
+            {
+                let mut children = children.peekable();
+                let first = children.next().expect("matching child exists");
+                // Probe only the possible wrapper child. Sibling markers need no directory listing.
+                let child = if children.peek().is_none() {
+                    Some(first)
+                } else {
+                    let mut visible = std::iter::once(first)
+                        .chain(children)
+                        .filter(|child| !child.join(".arcadock-ignore").is_file());
+                    visible.next().filter(|_| visible.next().is_none())
+                };
+                if let Some(child) = child {
+                    let child_name = directory_name(child).to_lowercase();
+                    if same_game_name(&name, &child_name) {
+                        let child_contents = self.inspect(child, true);
+                        if child_contents.as_ref().is_some_and(|contents| {
+                            matches!(
+                                classify_directory(
+                                    self.scan,
+                                    &format!("{relative}/{child_name}"),
+                                    depth + 1,
+                                    contents
+                                ),
+                                DirectoryMatch::Game(_)
+                            )
+                        }) {
+                            decision = DirectoryMatch::Game("wrapped_same_name".into());
+                        }
+                        probed = Some((child.clone(), child_contents));
+                    }
+                }
+            }
+        }
+
+        match decision {
+            DirectoryMatch::Ignore => self.ignored_count += 1,
+            DirectoryMatch::Game(matched_by) => {
+                let id = compute_item_id(self.library_id, &path);
+                if self.seen_ids.insert(id.clone()) {
+                    emit(DiscoveredGame {
+                        id,
+                        root_path: path,
+                        item: ScanPreviewItem {
+                            relative_path,
+                            folder_name,
+                            category_path: category.clone(),
+                            matched_by,
+                        },
+                    });
+                } else {
+                    tracing::warn!(library_id = self.library_id, item_id = %id, path = %path.display(), "duplicate game directory");
+                }
+            }
+            DirectoryMatch::Category { .. } => {
+                category.push(folder_name);
+                for child in contents.directories {
+                    if probed.as_ref().is_some_and(|(path, _)| *path == child) {
+                        if let Some((_, Some(child_contents))) = probed.take() {
+                            self.visit(child, category, Some(child_contents), emit);
+                        }
+                    } else {
+                        self.visit(child, category, None, emit);
+                    }
+                }
+                category.pop();
+            }
+        }
+    }
+
+    fn is_excluded(&self, name: &str, relative: &str) -> bool {
+        name.starts_with('.')
+            || matches!(
+                name,
+                "@eadir" | "#recycle" | "$recycle.bin" | "system volume information" | "__macosx"
+            )
+            || self.scan.exclude_patterns.iter().any(|pattern| {
+                let pattern = pattern.replace('\\', "/").to_lowercase();
+                glob_matches(&pattern, name) || glob_matches(&pattern, relative)
+            })
+    }
+}
+
+fn directory_name(path: &Path) -> String {
+    path.file_name()
+        .expect("directory entry has a name")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn relative_name(category: &[String], name: &str) -> String {
+    if category.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{}/{name}", category.join("/"))
+    }
+}
+
+fn anchored(paths: &[String], relative: &str) -> bool {
+    paths.iter().any(|path| {
+        path.trim()
+            .replace('\\', "/")
+            .to_lowercase()
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .eq(relative.split('/'))
+    })
+}
+
+fn glob_matches(pattern: &str, value: &str) -> bool {
+    let mut pattern = pattern.chars();
+    let mut value = value.chars();
+    let mut star = None;
+    while !value.as_str().is_empty() {
+        let next = value.clone().next();
+        match pattern.next() {
+            Some('*') => star = Some((pattern.clone(), value.clone())),
+            Some(ch) if ch == '?' || Some(ch) == next => {
+                value.next();
+            }
+            _ => {
+                let Some((restart, skipped)) = &mut star else {
+                    return false;
+                };
+                skipped.next();
+                pattern = restart.clone();
+                value = skipped.clone();
+            }
+        }
+    }
+    pattern.all(|ch| ch == '*')
+}
+
+fn same_game_name(parent: &str, child: &str) -> bool {
+    fn normalize(name: &str) -> String {
+        name.chars().filter(|ch| ch.is_alphanumeric()).collect()
+    }
+    let parent = normalize(parent);
+    let child = normalize(child);
+    !parent.is_empty()
+        && !child.is_empty()
+        && (parent.starts_with(&child) || child.starts_with(&parent))
+}
+
+fn classify_directory(
+    scan: &ScanConfig,
+    relative: &str,
+    depth: usize,
+    contents: &DirectoryContents,
+) -> DirectoryMatch {
+    use DirectoryMatch::{Category, Game, Ignore};
+
+    if contents.ignored {
+        return Ignore;
+    }
+    match scan.mode {
+        ScanMode::Flat => return Game("flat".into()),
+        ScanMode::FixedDepth => {
+            let fixed = scan.depth.expect("validated fixed_depth");
+            return if depth == usize::from(fixed) {
+                Game(format!("fixed_depth:{fixed}"))
+            } else {
+                Category {
+                    allow_wrapper: false,
+                }
+            };
+        }
+        ScanMode::Auto => {}
+    }
+    if anchored(&scan.force_game_paths, relative) {
+        return Game("force_game_path".into());
+    }
+    if contents.forced_game {
+        return Game("marker_file".into());
+    }
+    let at_max_depth = depth == usize::from(scan.max_depth);
+    if anchored(&scan.force_category_paths, relative) {
+        return if at_max_depth {
+            Ignore
+        } else {
+            Category {
+                allow_wrapper: false,
+            }
+        };
+    }
+
+    let names: Vec<_> = contents
+        .directories
+        .iter()
+        .map(|path| directory_name(path).to_lowercase())
+        .collect();
+    let has_dir = |name: &str| names.iter().any(|dir| dir == name);
+    let engine = if let Some(name) = names
+        .iter()
+        .find(|name| name.len() > 5 && name.ends_with("_data"))
+    {
+        Some(name.as_str())
+    } else if has_dir("engine") && has_dir("binaries") {
+        Some("engine")
+    } else if has_dir("ps3_game") {
+        Some("ps3_game")
+    } else if has_dir("www") {
+        Some("www")
+    } else if ["content", "data", "engine", "archive", "assets"]
+        .into_iter()
+        .any(has_dir)
+    {
+        ["bin", "binaries", "x64", "x86", "win64", "win32"]
+            .into_iter()
+            .find(|name| has_dir(name))
+    } else {
+        None
+    };
+    if let Some(name) = engine {
+        return Game(format!("engine_dir:{name}"));
+    }
+    if let Some(name) = names
+        .iter()
+        .find(|name| component_kind(scan, name).is_some())
+    {
+        return Game(format!("component_dir:{name}"));
+    }
+    let payloads = || contents.files.iter().filter(|file| is_payload(file));
+    if let Some(ext) = payloads().map(|file| extension(file)).find(|ext| {
+        matches!(
+            *ext,
+            "exe"
+                | "bat"
+                | "cmd"
+                | "sh"
+                | "appimage"
+                | "iso"
+                | "mdf"
+                | "mds"
+                | "cue"
+                | "chd"
+                | "rvz"
+                | "rar"
+                | "7z"
+                | "zip"
+                | "nsp"
+                | "xci"
+                | "nsz"
+                | "cia"
+                | "3ds"
+                | "nds"
+                | "gba"
+                | "sfc"
+                | "smc"
+                | "nes"
+                | "pbp"
+                | "wbfs"
+                | "pak"
+                | "pck"
+                | "xp3"
+                | "arc"
+                | "ald"
+                | "ain"
+                | "rpa"
+                | "rgss3a"
+        )
+    }) {
+        return Game(format!("file_ext:{ext}"));
+    }
+    if names.is_empty() {
+        return if payloads().next().is_some() {
+            Game("leaf_dir".into())
+        } else {
+            Ignore
+        };
+    }
+    if at_max_depth {
+        return Game("max_depth".into());
+    }
+    Category {
+        allow_wrapper: true,
+    }
+}
+
+fn component_kind(scan: &ScanConfig, name: &str) -> Option<Option<&'static str>> {
+    const STANDARD: &[&str] = &[
+        "base",
+        "dlc",
+        "patch",
+        "update",
+        "translation",
+        "mod",
+        "hack",
+        "archive",
+        "extras",
+        "manual",
+        "soundtrack",
+        "ost",
+    ];
+    if scan.use_standard_package_layout {
+        if let Some(slot) = STANDARD.iter().copied().find(|slot| *slot == name) {
+            return Some(Some(slot));
+        }
+    }
+    scan.component_subdirs
+        .iter()
+        .any(|alias| alias.to_lowercase() == name)
+        .then_some(None)
+}
+
+fn extension(name: &str) -> &str {
+    name.rsplit_once('.').map_or("", |(_, ext)| ext)
+}
+
+fn is_payload(name: &str) -> bool {
+    !name.starts_with('.')
+        && name != "thumbs.db"
+        && !matches!(
+            extension(name),
+            "txt" | "md" | "url" | "nfo" | "ini" | "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif"
+        )
+}
+
 pub fn scan_single_library(
     library: &LibraryConfig,
     data_dir: &Path,
 ) -> (LibrarySnapshot, Vec<GameRecord>, Vec<ScanError>) {
     let mut games = Vec::new();
     let mut scan_errors = Vec::new();
-    let mut seen_ids = HashSet::new();
     let mut total_size_bytes = 0u64;
     let library_id = &library.id;
-    for source in &library.paths {
-        for entry in read_entries(source, library_id, None, &mut scan_errors) {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    scan_errors.push(scan_error(library_id, None, source, error));
-                    continue;
-                }
-            };
-            let name = entry.file_name();
-            let folder_name = name.to_string_lossy();
-            if folder_name.starts_with('.') {
-                continue;
-            }
-            let root_path = entry.path();
-            match fs::symlink_metadata(&root_path) {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(_) => continue,
-                Err(error) => {
-                    scan_errors.push(scan_error(library_id, None, &root_path, error));
-                    continue;
-                }
-            }
-            let id = compute_item_id(library_id, &root_path);
-            if !seen_ids.insert(id.clone()) {
-                tracing::warn!(%library_id, item_id = %id, path = %root_path.display(), "duplicate game directory");
-                continue;
-            }
-            let game = scan_game(
-                library_id,
-                id,
-                folder_name.into_owned(),
-                root_path,
-                data_dir,
-                &mut scan_errors,
-            );
-            total_size_bytes = total_size_bytes.saturating_add(game.size_bytes);
-            games.push(game);
-        }
-    }
+    let discovery = discover_games(&library.paths, &library.scan, library_id, |found| {
+        let game = scan_game(library, found, data_dir, &mut scan_errors);
+        total_size_bytes = total_size_bytes.saturating_add(game.size_bytes);
+        games.push(game);
+    });
+    scan_errors.extend(discovery.errors);
     sort_games(&mut games);
     scan_errors.sort_unstable();
     let preview_covers = compute_preview_covers(&games, library_id);
@@ -646,18 +1121,24 @@ pub fn scan(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
 }
 
 fn scan_game(
-    library_id: &str,
-    id: String,
-    folder_name: String,
-    root_path: PathBuf,
+    library: &LibraryConfig,
+    found: DiscoveredGame,
     data_dir: &Path,
     scan_errors: &mut Vec<ScanError>,
 ) -> GameRecord {
-    let (size_bytes, file_count) = measure_directory(&root_path, library_id, &id, scan_errors);
+    let DiscoveredGame {
+        id,
+        root_path,
+        item,
+    } = found;
+    let (size_bytes, file_count, components) =
+        measure_directory(&root_path, library, &id, scan_errors);
     let mut game = GameRecord {
         id,
-        library_id: library_id.to_owned(),
-        folder_name,
+        library_id: library.id.clone(),
+        folder_name: item.folder_name,
+        category_path: item.category_path,
+        components,
         root_path,
         source_kind: SourceKind::Directory,
         size_bytes,
@@ -776,14 +1257,18 @@ fn read_entries(
 
 fn measure_directory(
     root: &Path,
-    library_id: &str,
+    library: &LibraryConfig,
     id: &str,
     errors: &mut Vec<ScanError>,
-) -> (u64, u64) {
-    let mut directories = vec![root.to_path_buf()];
+) -> (u64, u64, Vec<GameComponent>) {
+    let library_id = &library.id;
+    let mut directories = vec![(root.to_path_buf(), None)];
+    let mut components: Vec<GameComponent> = Vec::new();
+    let component_layout =
+        library.scan.use_standard_package_layout || !library.scan.component_subdirs.is_empty();
     let mut size = 0u64;
     let mut count = 0;
-    while let Some(directory) = directories.pop() {
+    while let Some((directory, component_index)) = directories.pop() {
         for entry in read_entries(&directory, library_id, Some(id), errors) {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -804,13 +1289,33 @@ fn measure_directory(
                 continue;
             }
             if file_type.is_dir() {
-                directories.push(entry.path());
+                let path = entry.path();
+                let mut index = component_index;
+                if component_layout && directory == root {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if let Some(kind) = component_kind(&library.scan, &name.to_lowercase()) {
+                        index = Some(components.len());
+                        components.push(GameComponent {
+                            name,
+                            kind: kind.map(str::to_owned),
+                            root_path: path.clone(),
+                            size_bytes: 0,
+                            file_count: 0,
+                        });
+                    }
+                }
+                directories.push((path, index));
             } else if file_type.is_file() {
                 // On Windows, DirEntry::metadata reuses FindNextFileW data with no extra SMB round-trip.
                 match entry.metadata() {
                     Ok(meta) => {
                         size = size.saturating_add(meta.len());
                         count += 1;
+                        if let Some(index) = component_index {
+                            let component = &mut components[index];
+                            component.size_bytes = component.size_bytes.saturating_add(meta.len());
+                            component.file_count += 1;
+                        }
                     }
                     Err(error) => {
                         errors.push(scan_error(library_id, Some(id), &entry.path(), error));
@@ -819,7 +1324,8 @@ fn measure_directory(
             }
         }
     }
-    (size, count)
+    components.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    (size, count, components)
 }
 
 fn read_metadata(path: &Path) -> io::Result<Option<RawMetaFile>> {
@@ -879,7 +1385,10 @@ mod tests {
             id: id.into(),
             name: format!("库 {id}"),
             paths: paths.iter().map(|path| path.to_path_buf()).collect(),
-            scan: Default::default(),
+            scan: ScanConfig {
+                mode: ScanMode::Flat,
+                ..ScanConfig::default()
+            },
         }
     }
 
@@ -891,6 +1400,390 @@ mod tests {
 
     fn meta_dir(data: &Path, library_id: &str, game: &Path) -> PathBuf {
         mkdir(&data.join("meta"), &compute_item_id(library_id, game))
+    }
+
+    fn write_fixture(root: &Path, relative: &str, bytes: &[u8]) {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    fn preview(root: &Path, config: &ScanConfig) -> ScanPreviewResult {
+        let result = preview_library_scan(&[root.to_path_buf()], config, usize::MAX);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        result
+    }
+
+    #[test]
+    fn adaptive_flat_and_fixed_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_fixture(root, "Game/start.exe", b"x");
+        for (mode, reason) in [(ScanMode::Flat, "flat"), (ScanMode::Auto, "file_ext:exe")] {
+            let result = preview(
+                root,
+                &ScanConfig {
+                    mode,
+                    ..ScanConfig::default()
+                },
+            );
+            assert_eq!(
+                result.items,
+                [ScanPreviewItem {
+                    relative_path: "Game".into(),
+                    folder_name: "Game".into(),
+                    category_path: vec![],
+                    matched_by: reason.into(),
+                }]
+            );
+        }
+
+        write_fixture(root, "Genre/Game2/nested/start.exe", b"x");
+        write_fixture(root, "HiddenGroup/Game3/start.exe", b"x");
+        write_fixture(root, "HiddenGroup/.arcadock-ignore", b"");
+        let config = ScanConfig {
+            mode: ScanMode::FixedDepth,
+            depth: Some(2),
+            ..ScanConfig::default()
+        };
+        let result = preview(root, &config);
+        assert_eq!(result.ignored_count, 1);
+        assert_eq!(
+            result.items,
+            [ScanPreviewItem {
+                relative_path: "Genre/Game2".into(),
+                folder_name: "Game2".into(),
+                category_path: vec!["Genre".into()],
+                matched_by: "fixed_depth:2".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn adaptive_auto_mixed_layout_and_exclusions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for path in [
+            "Standalone/game.exe",
+            "PC/RPG/Title/image.iso",
+            "PC/Other/release.rar",
+            "PC/@eaDir/Discard/game.exe",
+            "#Recycle/Discard/game.exe",
+            "PC/SkipMe/Discard/game.exe",
+            "Cache1/Discard/game.exe",
+            "Cache12/game.exe",
+            ".hidden/Discard/game.exe",
+        ] {
+            write_fixture(root, path, b"x");
+        }
+        let config = ScanConfig {
+            exclude_patterns: vec!["pC/sk*me".into(), "CaChe?".into()],
+            ..ScanConfig::default()
+        };
+        let result = preview(root, &config);
+        assert_eq!(result.ignored_count, 5);
+        assert_eq!(
+            result
+                .items
+                .iter()
+                .map(|item| item.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            ["Cache12", "PC/Other", "PC/RPG/Title", "Standalone"]
+        );
+        assert_eq!(result.items[2].category_path, ["PC", "RPG"]);
+    }
+
+    #[test]
+    fn adaptive_auto_objective_signatures_and_payloads() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for path in [
+            "Unity/Example_Data",
+            "Unreal/Engine",
+            "Unreal/Binaries",
+            "PS3/PS3_GAME",
+            "RpgMaker/www",
+            "TwoDirs/bin",
+            "TwoDirs/content",
+            "ArchiveRuntime/x64",
+            "ArchiveRuntime/Archive",
+            "PCGroup/ActualGame",
+        ] {
+            mkdir(root, path);
+        }
+        for path in [
+            "Exe/game.EXE",
+            "Iso/image.iso",
+            "Rom/game.nsp",
+            "Rar/release.rar",
+            "PCGroup/readme.txt",
+            "PCGroup/cover.jpg",
+            "PCGroup/ActualGame/data.bin",
+            "DocsOnly/notes.txt",
+            "DocsOnly/icon.jpg",
+            "HiddenPayload/.secret.exe",
+        ] {
+            write_fixture(root, path, b"x");
+        }
+        let result = preview(root, &ScanConfig::default());
+        let actual = result
+            .items
+            .iter()
+            .map(|item| (item.relative_path.as_str(), item.matched_by.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            actual,
+            BTreeMap::from([
+                ("ArchiveRuntime", "engine_dir:x64"),
+                ("Exe", "file_ext:exe"),
+                ("Iso", "file_ext:iso"),
+                ("PCGroup/ActualGame", "leaf_dir"),
+                ("PS3", "engine_dir:ps3_game"),
+                ("Rar", "file_ext:rar"),
+                ("Rom", "file_ext:nsp"),
+                ("RpgMaker", "engine_dir:www"),
+                ("TwoDirs", "engine_dir:bin"),
+                ("Unity", "engine_dir:example_data"),
+                ("Unreal", "engine_dir:engine"),
+            ])
+        );
+        assert_eq!(result.ignored_count, 2);
+    }
+
+    #[test]
+    fn adaptive_component_layout_is_opt_in_and_measured_by_direct_subdirectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = mkdir(temp.path(), "source");
+        for (path, bytes) in [
+            ("Patch/Readme.txt", &b""[..]),
+            ("OST/Cover.jpg", &b""[..]),
+            ("Vendor/Release/Hack/nested/a.bin", &b"abc"[..]),
+            ("Vendor/Release/Hack/b.bin", &b"de"[..]),
+            ("Vendor/Release/Base/a.bin", &b"fghi"[..]),
+            ("Vendor/Release/extras/nested/Hack/a.bin", &b"j"[..]),
+            ("裸足少女/プリンセスハートリンク/本体/game.exe", &b"123"[..]),
+            (
+                "裸足少女/プリンセスハートリンク/补丁/sub/patch.bin",
+                &b"45"[..],
+            ),
+            (
+                "裸足少女/プリンセスハートリンク/附加内容/cover.jpg",
+                &b"6"[..],
+            ),
+        ] {
+            write_fixture(&root, path, bytes);
+        }
+        mkdir(&root, "裸足少女/プリンセスハートリンク/原始资源");
+        let default = preview(&root, &ScanConfig::default());
+        assert!(default.items.iter().all(|item| {
+            !["Patch", "OST", "Release", "プリンセスハートリンク"]
+                .contains(&item.folder_name.as_str())
+        }));
+
+        let mut lib = library("pc", &[&root]);
+        lib.scan = ScanConfig {
+            use_standard_package_layout: true,
+            ..ScanConfig::default()
+        };
+        let data = temp.path().join("data");
+        let standard = preview(&root, &lib.scan);
+        assert!(standard
+            .items
+            .iter()
+            .any(|item| item.relative_path == "Vendor/Release"
+                && item.matched_by == "component_dir:base"));
+        let (_, games, errors) = scan_single_library(&lib, &data);
+        assert!(errors.is_empty());
+        let game = games
+            .iter()
+            .find(|game| game.folder_name == "Release")
+            .unwrap();
+        assert_eq!(game.category_path, ["Vendor"]);
+        assert_eq!((game.size_bytes, game.file_count), (10, 4));
+        assert_eq!(
+            game.components
+                .iter()
+                .map(|component| (
+                    component.name.as_str(),
+                    component.kind.as_deref(),
+                    component.size_bytes,
+                    component.file_count,
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("Base", Some("base"), 4, 1),
+                ("Hack", Some("hack"), 5, 2),
+                ("extras", Some("extras"), 1, 1),
+            ]
+        );
+        assert_eq!(
+            game.components[1].root_path,
+            root.join("Vendor/Release/Hack")
+        );
+
+        lib.scan = ScanConfig {
+            component_subdirs: ["本体", "补丁", "原始资源", "附加内容"]
+                .map(String::from)
+                .to_vec(),
+            ..ScanConfig::default()
+        };
+        let custom = preview(&root, &lib.scan);
+        assert!(custom.items.iter().any(|item| item.relative_path
+            == "裸足少女/プリンセスハートリンク"
+            && item.matched_by.starts_with("component_dir:")));
+        let mut catalog = scan(&[lib], &data);
+        let game = catalog
+            .games
+            .iter()
+            .find(|game| game.folder_name == "プリンセスハートリンク")
+            .unwrap();
+        assert_eq!(game.category_path, ["裸足少女"]);
+        assert_eq!(game.components.len(), 4);
+        for (name, size, count) in [
+            ("本体", 3, 1),
+            ("补丁", 2, 1),
+            ("原始资源", 0, 0),
+            ("附加内容", 1, 1),
+        ] {
+            let component = game
+                .components
+                .iter()
+                .find(|entry| entry.name == name)
+                .unwrap();
+            assert_eq!(
+                (
+                    component.kind.as_deref(),
+                    component.size_bytes,
+                    component.file_count
+                ),
+                (None, size, count)
+            );
+            let serialized = serde_json::to_value(component).unwrap();
+            assert!(serialized.get("root_path").is_none());
+            assert!(serialized.get("kind").is_none());
+        }
+        let initial = catalog.etag.clone();
+        let index = catalog
+            .games
+            .iter()
+            .position(|entry| entry.folder_name == "プリンセスハートリンク")
+            .unwrap();
+        catalog.games[index].category_path.push("Changed".into());
+        catalog.recompute_etag();
+        assert_ne!(catalog.etag, initial);
+        let category_etag = catalog.etag.clone();
+        catalog.games[index].components[0].file_count += 1;
+        catalog.recompute_etag();
+        assert_ne!(catalog.etag, category_etag);
+    }
+
+    #[test]
+    fn adaptive_wrappers_markers_anchors_and_max_depth() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for path in [
+            "Sekiro/Sekiro/sekiro.exe",
+            "Clannad/Clannad_HD/game.exe",
+            "Clannad/IgnoreMe/game.exe",
+            "Clannad/IgnoreMe/.arcadock-ignore",
+            "裸足少女/プリンセスハートリンク/launch.exe",
+            "Ignore/.arcadock-ignore",
+            "Ignore/.arcadock-game",
+            "Ignore/Child/game.exe",
+            "Mark/.arcadock-game",
+            "Mark/Nested/game.exe",
+            "Override/Both/.arcadock-game",
+            "Category/launch.exe",
+            "Category/Child/game.exe",
+            "Depth/Inner/Bundle/deep.exe",
+            "Stop/Inner/Bundle/deep.exe",
+        ] {
+            write_fixture(root, path, b"original");
+        }
+        fn files(root: &Path, dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+            let mut result = BTreeMap::new();
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    result.extend(files(root, &path));
+                } else {
+                    result.insert(
+                        path.strip_prefix(root).unwrap().to_path_buf(),
+                        fs::read(path).unwrap(),
+                    );
+                }
+            }
+            result
+        }
+
+        let before = files(root, root);
+        let config = ScanConfig {
+            max_depth: 2,
+            force_game_paths: vec!["./OVERRIDE\\Both/".into(), "Ignore".into()],
+            force_category_paths: vec!["Category".into(), "MARK".into(), "Stop/Inner".into()],
+            ..ScanConfig::default()
+        };
+        let result = preview(root, &config);
+        assert_eq!(result.ignored_count, 2);
+        let actual = result
+            .items
+            .iter()
+            .map(|item| (item.relative_path.as_str(), item.matched_by.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            actual,
+            BTreeMap::from([
+                ("Category/Child", "file_ext:exe"),
+                ("Clannad", "wrapped_same_name"),
+                ("Depth/Inner", "max_depth"),
+                ("Mark", "marker_file"),
+                ("Override/Both", "force_game_path"),
+                ("Sekiro", "wrapped_same_name"),
+                ("裸足少女/プリンセスハートリンク", "file_ext:exe"),
+            ])
+        );
+        let mut lib = library("pc", &[root]);
+        lib.scan = config;
+        assert_eq!(
+            scan_single_library(&lib, &root.join("absent-data")).1.len(),
+            actual.len()
+        );
+        assert_eq!(files(root, root), before);
+    }
+
+    #[test]
+    fn adaptive_preview_matches_formal_scan_and_keeps_count_when_truncated() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = mkdir(temp.path(), "source");
+        let data = temp.path().join("data");
+        let missing = temp.path().join("offline");
+        write_fixture(&root, "Group/Game/game.nsp", b"x");
+        write_fixture(&root, "Flat/game.exe", b"x");
+        let game = root.join("Flat");
+        fs::write(meta_dir(&data, "pc", &game).join("meta.json"), "{broken").unwrap();
+        let alias = root.join("../source");
+        let mut lib = library("pc", &[&root, &alias, &missing]);
+        lib.scan = ScanConfig::default();
+        let full = preview_library_scan(&lib.paths, &lib.scan, 10);
+        let (_, games, formal_errors) = scan_single_library(&lib, &data);
+        assert_eq!(full.total_games, 2);
+        assert_eq!(full.errors.len(), 1);
+        assert_eq!(formal_errors.len(), 2);
+        assert!(!full.truncated);
+        for item in &full.items {
+            assert!(games
+                .iter()
+                .any(|game| game.root_path == root.join(&item.relative_path)
+                    && game.folder_name == item.folder_name
+                    && game.category_path == item.category_path));
+        }
+        for limit in [0, 1, 2] {
+            let limited = preview_library_scan(&lib.paths, &lib.scan, limit);
+            assert_eq!(limited.total_games, full.total_games);
+            assert_eq!(limited.items, full.items[..limit]);
+            assert_eq!(limited.errors, full.errors);
+            assert_eq!(limited.truncated, limit < full.total_games);
+        }
     }
 
     #[test]
