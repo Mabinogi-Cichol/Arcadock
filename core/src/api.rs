@@ -17,8 +17,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::catalog::{self, AssetSlot, Catalog, GameRecord, RawMetaFile};
-use crate::config::AppConfig;
+use crate::catalog::{self, AssetSlot, Catalog, GameRecord, LibrarySnapshot, RawMetaFile};
+use crate::config::{dedup_library_paths, AppConfig, ConfigError, LibraryConfig};
 use crate::distribution::{self, ZipLimits};
 
 #[derive(Clone)]
@@ -60,6 +60,16 @@ pub fn api_router(state: AppState) -> Router {
         .merge(
             Router::new()
                 .route("/api/v1/admin/rescan", post(rescan))
+                .route("/api/v1/admin/session", get(admin_session))
+                .route(
+                    "/api/v1/admin/libraries",
+                    get(admin_libraries).post(create_library),
+                )
+                .route(
+                    "/api/v1/admin/libraries/{id}",
+                    put(update_library).delete(delete_library),
+                )
+                .route("/api/v1/admin/fs/dirs", get(admin_dirs))
                 .route("/api/v1/admin/games/{id}/executables", get(get_executables))
                 .route("/api/v1/admin/games/{id}/meta", put(put_meta))
                 .route(
@@ -80,6 +90,12 @@ pub(crate) enum ApiError {
     AdminDisabled,
     Unauthorized,
     ConfigReloadFailed(String),
+    InvalidLibrary,
+    LastLibraryForbidden,
+    DirNotFound,
+    ConfigReadOnly,
+    LibraryExists,
+    ConfigSaveFailed,
     InvalidMeta,
     InvalidImage,
     PayloadTooLarge,
@@ -113,6 +129,36 @@ impl IntoResponse for ApiError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "CONFIG_RELOAD_FAILED",
                 message.as_str(),
+            ),
+            Self::InvalidLibrary => (
+                StatusCode::BAD_REQUEST,
+                "INVALID_LIBRARY",
+                "invalid library ID, name or paths",
+            ),
+            Self::LastLibraryForbidden => (
+                StatusCode::BAD_REQUEST,
+                "LAST_LIBRARY_FORBIDDEN",
+                "at least one library is required",
+            ),
+            Self::DirNotFound => (
+                StatusCode::NOT_FOUND,
+                "DIR_NOT_FOUND",
+                "directory not found",
+            ),
+            Self::ConfigReadOnly => (
+                StatusCode::CONFLICT,
+                "CONFIG_READONLY",
+                "library configuration is read-only",
+            ),
+            Self::LibraryExists => (
+                StatusCode::CONFLICT,
+                "LIBRARY_EXISTS",
+                "library ID already exists",
+            ),
+            Self::ConfigSaveFailed => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "CONFIG_SAVE_FAILED",
+                "could not save library configuration",
             ),
             Self::InvalidMeta => (
                 StatusCode::BAD_REQUEST,
@@ -160,6 +206,7 @@ async fn health(State(state): State<AppState>) -> Response {
         let catalog = state.read_catalog();
         json!({
             "status": "ok",
+            "admin_enabled": state.admin_digest.is_some(),
             "library_count": catalog.libraries.len(),
             "game_count": catalog.games.len(),
             "scanned_at": catalog.scanned_at,
@@ -402,25 +449,276 @@ async fn rescan(State(state): State<AppState>) -> Result<Response, ApiError> {
             ApiError::ConfigReloadFailed(message)
         })?;
         let catalog = catalog::scan(&libraries, &state.config.data_dir);
-        let summary = json!({
-            "library_count": catalog.libraries.len(),
-            "game_count": catalog.games.len(),
-            "scanned_at": catalog.scanned_at,
-            "duration_ms": catalog.duration_ms,
-            "etag": catalog.etag,
-            "scan_errors": catalog.scan_errors,
-        });
-        let old = std::mem::replace(
-            &mut *state
-                .catalog
-                .write()
-                .unwrap_or_else(PoisonError::into_inner),
-            catalog,
-        );
-        drop(old);
+        let summary = scan_summary(&catalog);
+        replace_catalog(&state, catalog);
         Ok(json_response(summary))
     })
     .await
+}
+
+fn scan_summary(catalog: &Catalog) -> Value {
+    json!({
+        "library_count": catalog.libraries.len(),
+        "game_count": catalog.games.len(),
+        "scanned_at": catalog.scanned_at,
+        "duration_ms": catalog.duration_ms,
+        "etag": catalog.etag,
+        "scan_errors": catalog.scan_errors,
+    })
+}
+
+fn replace_catalog(state: &AppState, catalog: Catalog) {
+    let old = std::mem::replace(
+        &mut *state
+            .catalog
+            .write()
+            .unwrap_or_else(PoisonError::into_inner),
+        catalog,
+    );
+    drop(old);
+}
+
+async fn admin_session(State(state): State<AppState>) -> Response {
+    json_response(json!({
+        "authenticated": true,
+        "config_mode": state.config.config_mode(),
+        "config_writable": state.config.is_writable(),
+        "data_dir": state.config.data_dir.to_string_lossy(),
+    }))
+}
+
+async fn admin_libraries(State(state): State<AppState>) -> Result<Response, ApiError> {
+    run_admin(state, |state| {
+        let libraries = state
+            .config
+            .read_raw_libraries()
+            .map_err(|error| ApiError::ConfigReloadFailed(error.public_message()))?;
+        let snapshots = state.read_catalog().libraries.clone();
+        Ok(json_response(json!({
+            "config_mode": state.config.config_mode(),
+            "config_writable": state.config.is_writable(),
+            "libraries": library_rows(&state.config, &libraries, &snapshots),
+        })))
+    })
+    .await
+}
+
+fn library_rows(
+    config: &AppConfig,
+    libraries: &[LibraryConfig],
+    snapshots: &[LibrarySnapshot],
+) -> Vec<Value> {
+    let snapshots: BTreeMap<_, _> = snapshots.iter().map(|lib| (&lib.id, lib)).collect();
+    libraries
+        .iter()
+        .map(|library| {
+            let snapshot = snapshots.get(&library.id);
+            let paths: Vec<_> = library
+                .paths
+                .iter()
+                .map(|raw| {
+                    let resolved = config.resolve_library_path(raw);
+                    let metadata = fs::metadata(&resolved);
+                    let is_dir = metadata.as_ref().is_ok_and(fs::Metadata::is_dir);
+                    json!({
+                        "raw": raw.to_string_lossy(),
+                        "resolved": resolved.to_string_lossy(),
+                        "exists": metadata.is_ok(),
+                        "is_dir": is_dir,
+                        "readable": is_dir && fs::read_dir(&resolved).is_ok(),
+                    })
+                })
+                .collect();
+            json!({
+                "id": library.id,
+                "name": library.name,
+                "game_count": snapshot.map_or(0, |lib| lib.game_count),
+                "error_count": snapshot.map_or(0, |lib| lib.error_count),
+                "paths": paths,
+            })
+        })
+        .collect()
+}
+
+async fn create_library(
+    State(state): State<AppState>,
+    payload: Result<Json<LibraryConfig>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    change_libraries(state, StatusCode::CREATED, move |libraries| {
+        let Json(library) = payload.map_err(|_| ApiError::InvalidLibrary)?;
+        if libraries.iter().any(|lib| lib.id == library.id) {
+            return Err(ApiError::LibraryExists);
+        }
+        libraries.push(library);
+        Ok(())
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct LibraryUpdate {
+    name: String,
+    paths: Vec<PathBuf>,
+}
+
+const LIBRARY_NOT_FOUND: ApiError = ApiError::NotFound("library not found");
+
+async fn update_library(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    payload: Result<Json<LibraryUpdate>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    change_libraries(state, StatusCode::OK, move |libraries| {
+        let library = libraries
+            .iter_mut()
+            .find(|lib| lib.id == id)
+            .ok_or(LIBRARY_NOT_FOUND)?;
+        let Json(update) = payload.map_err(|_| ApiError::InvalidLibrary)?;
+        library.name = update.name;
+        library.paths = update.paths;
+        Ok(())
+    })
+    .await
+}
+
+async fn delete_library(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    change_libraries(state, StatusCode::OK, move |libraries| {
+        let index = libraries
+            .iter()
+            .position(|lib| lib.id == id)
+            .ok_or(LIBRARY_NOT_FOUND)?;
+        if libraries.len() == 1 {
+            return Err(ApiError::LastLibraryForbidden);
+        }
+        libraries.remove(index);
+        Ok(())
+    })
+    .await
+}
+
+async fn change_libraries(
+    state: AppState,
+    status: StatusCode,
+    change: impl FnOnce(&mut Vec<LibraryConfig>) -> Result<(), ApiError> + Send + 'static,
+) -> Result<Response, ApiError> {
+    run_admin(state, move |state| {
+        let config = &state.config;
+        if !config.is_writable() {
+            return Err(ApiError::ConfigReadOnly);
+        }
+        let mut libraries = config.read_raw_libraries().map_err(library_save_error)?;
+        change(&mut libraries)?;
+        for library in &mut libraries {
+            dedup_library_paths(&library.id, &mut library.paths);
+        }
+        let resolved = config
+            .save_libraries(libraries.clone())
+            .map_err(library_save_error)?;
+        // The catalog lock is only needed for the swap, never for the scan or path probes.
+        let catalog = catalog::scan(&resolved, &config.data_dir);
+        let mut body = scan_summary(&catalog);
+        let snapshots = catalog.libraries.clone();
+        replace_catalog(&state, catalog);
+        body["libraries"] = json!(library_rows(config, &libraries, &snapshots));
+        body["config_mode"] = json!(config.config_mode());
+        body["config_writable"] = json!(config.is_writable());
+        Ok((status, json_response(body)).into_response())
+    })
+    .await
+}
+
+fn library_save_error(error: ConfigError) -> ApiError {
+    match error {
+        ConfigError::ReadOnly => ApiError::ConfigReadOnly,
+        ConfigError::MissingLibraries
+        | ConfigError::InvalidLibraryId(_)
+        | ConfigError::DuplicateLibraryId(_)
+        | ConfigError::EmptyLibraryName(_)
+        | ConfigError::EmptyLibraryPaths(_)
+        | ConfigError::BlankLibraryPath(_) => ApiError::InvalidLibrary,
+        _ => {
+            tracing::warn!(%error, "library configuration save failed");
+            ApiError::ConfigSaveFailed
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct DirsQuery {
+    path: Option<String>,
+}
+
+async fn admin_dirs(Query(query): Query<DirsQuery>) -> Result<Response, ApiError> {
+    tokio::task::spawn_blocking(move || browse_dirs(query.path.as_deref().unwrap_or_default()))
+        .await
+        .map_err(|_| ApiError::Internal)?
+}
+
+fn directory_entry(name: &str, path: &FsPath) -> Value {
+    json!({
+        "name": name,
+        "path": path.to_string_lossy(),
+        "readable": fs::read_dir(path).is_ok(),
+    })
+}
+
+fn browse_dirs(path: &str) -> Result<Response, ApiError> {
+    if path.is_empty() {
+        #[cfg(unix)]
+        let entries = vec![directory_entry("/", FsPath::new("/"))];
+        #[cfg(windows)]
+        let entries: Vec<_> = (b'A'..=b'Z')
+            .filter_map(|letter| {
+                let root = format!("{}:\\", char::from(letter));
+                let path = FsPath::new(&root);
+                path.is_dir().then(|| directory_entry(&root, path))
+            })
+            .collect();
+        return Ok(json_response(json!({
+            "current": null,
+            "parent": null,
+            "entries": entries,
+        })));
+    }
+
+    let path = FsPath::new(path);
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Err(ApiError::DirNotFound),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err(ApiError::DirNotFound);
+        }
+        Err(_) => return Err(ApiError::Internal),
+    }
+    let current = catalog::normalize_path(path);
+    let path = FsPath::new(&current);
+    let mut directories = Vec::new();
+    for entry in fs::read_dir(path).map_err(|_| ApiError::Internal)? {
+        let entry = entry.map_err(|_| ApiError::Internal)?;
+        let file_type = entry.file_type().map_err(|_| ApiError::Internal)?;
+        if file_type.is_dir() && !file_type.is_symlink() {
+            directories.push(entry.file_name());
+        }
+    }
+    directories.sort_unstable();
+    let entries: Vec<_> = directories
+        .iter()
+        .take(500)
+        .map(|name| directory_entry(&name.to_string_lossy(), &path.join(name)))
+        .collect();
+    Ok(json_response(json!({
+        "current": current,
+        "parent": path.parent().map(FsPath::to_string_lossy),
+        "entries": entries,
+    })))
 }
 
 async fn get_executables(
@@ -1253,6 +1551,9 @@ mod tests {
     }
     const RESCAN: &str = "/api/v1/admin/rescan";
     const TOKEN: &str = "Bearer fixture-token";
+    const SESSION: &str = "/api/v1/admin/session";
+    const ADMIN_LIBRARIES: &str = "/api/v1/admin/libraries";
+    const ADMIN_DIRS: &str = "/api/v1/admin/fs/dirs";
 
     struct AdminFixture {
         temp: TempDir,
@@ -1336,6 +1637,398 @@ mod tests {
 
     async fn assert_error(response: Response, status: StatusCode, code: &str) {
         assert_eq!(json_body(response, status).await["error"]["code"], code);
+    }
+
+    #[tokio::test]
+    async fn console_routes_require_admin_and_report_config_mode() {
+        let fixture = AdminFixture::new();
+        let disabled = fixture.router(false, false);
+        let health = json_body(
+            get(disabled.clone(), "/api/v1/health").await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(health["admin_enabled"], false);
+        assert_error(
+            get(disabled, SESSION).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ADMIN_DISABLED",
+        )
+        .await;
+
+        let router = fixture.router(true, false);
+        let health = json_body(get(router.clone(), "/api/v1/health").await, StatusCode::OK).await;
+        assert_eq!(health["admin_enabled"], true);
+        let library_url = format!("{ADMIN_LIBRARIES}/local");
+        for (method, url) in [
+            ("GET", SESSION),
+            ("GET", ADMIN_LIBRARIES),
+            ("POST", ADMIN_LIBRARIES),
+            ("PUT", &library_url),
+            ("DELETE", &library_url),
+            ("GET", ADMIN_DIRS),
+        ] {
+            assert_error(
+                admin_request(router.clone(), method, url, None, "").await,
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+            )
+            .await;
+        }
+
+        for (router, mode, writable) in [
+            (router, "file", true),
+            (fixture.router(true, true), "single_repo", false),
+        ] {
+            let response = admin_request(router, "GET", SESSION, Some(TOKEN), "").await;
+            assert_eq!(
+                json_body(response, StatusCode::OK).await,
+                json!({
+                    "authenticated": true,
+                    "config_mode": mode,
+                    "config_writable": writable,
+                    "data_dir": fixture.data.to_string_lossy(),
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_libraries_combines_scan_counts_and_live_path_health() {
+        let fixture = AdminFixture::new();
+        fs::write(fixture.temp.path().join("file"), "fixture").unwrap();
+        fs::write(
+            &fixture.config_path,
+            "[[libraries]]\nid = 'local'\nname = 'Games'\npaths = ['repo', 'offline', 'file']",
+        )
+        .unwrap();
+        let response = admin_request(
+            fixture.router(true, false),
+            "GET",
+            ADMIN_LIBRARIES,
+            Some(TOKEN),
+            "",
+        )
+        .await;
+        let body = json_body(response, StatusCode::OK).await;
+        assert_eq!(body["config_mode"], "file");
+        assert_eq!(body["config_writable"], true);
+        let library = &body["libraries"][0];
+        assert_eq!(library["id"], "local");
+        assert_eq!(library["name"], "Games");
+        assert_eq!(library["game_count"], 1);
+        assert_eq!(library["error_count"], 2);
+        for (index, raw, exists, is_dir) in [
+            (0, "repo", true, true),
+            (1, "offline", false, false),
+            (2, "file", true, false),
+        ] {
+            assert_eq!(
+                library["paths"][index],
+                json!({
+                    "raw": raw,
+                    "resolved": fixture.temp.path().join(raw).to_string_lossy(),
+                    "exists": exists,
+                    "is_dir": is_dir,
+                    "readable": is_dir,
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn library_writes_persist_and_immediately_replace_the_public_catalog() {
+        let fixture = AdminFixture::new();
+        let added = mkdir(fixture.temp.path(), "second/added");
+        let updated = mkdir(fixture.temp.path(), "third/updated");
+        let added_id = compute_item_id("extra", &added);
+        let updated_id = compute_item_id("extra", &updated);
+        let meta = mkdir(&fixture.data.join("meta"), &updated_id).join("meta.json");
+        fs::write(&meta, r#"{"schema_version":1,"title":"Retained metadata"}"#).unwrap();
+        let router = fixture.router(true, false);
+        let url = format!("{ADMIN_LIBRARIES}/extra");
+        for (method, path, payload, status, library_count, game_id) in [
+            (
+                "POST",
+                ADMIN_LIBRARIES,
+                r#"{"id":"extra","name":"Added","paths":["second","second"]}"#,
+                StatusCode::CREATED,
+                2,
+                Some(added_id.as_str()),
+            ),
+            (
+                "PUT",
+                &url,
+                r#"{"name":"Updated","paths":["third"]}"#,
+                StatusCode::OK,
+                2,
+                Some(updated_id.as_str()),
+            ),
+            ("DELETE", &url, "", StatusCode::OK, 1, None),
+        ] {
+            let response = admin_request(router.clone(), method, path, Some(TOKEN), payload).await;
+            let body = json_body(response, status).await;
+            assert_eq!(body["config_mode"], "file");
+            assert_eq!(body["config_writable"], true);
+            assert_eq!(body["library_count"], library_count);
+            assert_eq!(body["game_count"], library_count);
+            assert!(body["scanned_at"].as_str().unwrap().ends_with('Z'));
+            assert!(body["duration_ms"].as_u64().is_some());
+            assert_eq!(body["scan_errors"], json!([]));
+            assert_eq!(body["libraries"].as_array().unwrap().len(), library_count);
+            if method == "POST" {
+                assert_eq!(body["libraries"][1]["name"], "Added");
+                assert_eq!(body["libraries"][1]["paths"].as_array().unwrap().len(), 1);
+                assert_eq!(body["libraries"][1]["paths"][0]["raw"], "second");
+            } else if method == "PUT" {
+                assert_eq!(body["libraries"][1]["id"], "extra");
+                assert_eq!(body["libraries"][1]["name"], "Updated");
+                assert_eq!(body["libraries"][1]["paths"][0]["raw"], "third");
+            }
+            let persisted = fixture.router(true, false);
+            for instance in [router.clone(), persisted] {
+                let response = get(instance, GAMES).await;
+                let games = json_body(response, StatusCode::OK).await;
+                let games = games["games"].as_array().unwrap();
+                assert_eq!(games.len(), library_count);
+                for id in [&added_id, &updated_id] {
+                    assert_eq!(
+                        games.iter().any(|game| game["id"] == id.as_str()),
+                        game_id == Some(id.as_str()),
+                    );
+                }
+            }
+            let response = get(router.clone(), GAMES).await;
+            assert_eq!(
+                response.headers()[header::ETAG],
+                body["etag"].as_str().unwrap()
+            );
+        }
+        assert!(added.is_dir());
+        assert!(updated.is_dir());
+        assert!(meta.is_file());
+    }
+
+    #[tokio::test]
+    async fn invalid_library_writes_leave_config_and_index_intact() {
+        let fixture = AdminFixture::new();
+        let router = fixture.router(true, false);
+        let before = fs::read(&fixture.config_path).unwrap();
+        let etag = get(router.clone(), GAMES).await.headers()[header::ETAG].clone();
+        let local = format!("{ADMIN_LIBRARIES}/local");
+        let missing = format!("{ADMIN_LIBRARIES}/missing");
+        for (method, url, payload, status, code) in [
+            (
+                "POST",
+                ADMIN_LIBRARIES,
+                r#"{"id":"local","name":"","paths":[]}"#,
+                StatusCode::CONFLICT,
+                "LIBRARY_EXISTS",
+            ),
+            (
+                "POST",
+                ADMIN_LIBRARIES,
+                r#"{"id":"Invalid","name":"Games","paths":["repo"]}"#,
+                StatusCode::BAD_REQUEST,
+                "INVALID_LIBRARY",
+            ),
+            (
+                "POST",
+                ADMIN_LIBRARIES,
+                r#"{"id":"extra","name":"  ","paths":["repo"]}"#,
+                StatusCode::BAD_REQUEST,
+                "INVALID_LIBRARY",
+            ),
+            (
+                "PUT",
+                &local,
+                r#"{"name":"Games","paths":["  "]}"#,
+                StatusCode::BAD_REQUEST,
+                "INVALID_LIBRARY",
+            ),
+            (
+                "PUT",
+                &local,
+                r#"{"name":"Games","paths":[]}"#,
+                StatusCode::BAD_REQUEST,
+                "INVALID_LIBRARY",
+            ),
+            (
+                "PUT",
+                &missing,
+                r#"{"name":"Games","paths":["repo"]}"#,
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+            ),
+            ("DELETE", &missing, "", StatusCode::NOT_FOUND, "NOT_FOUND"),
+            (
+                "DELETE",
+                &local,
+                "",
+                StatusCode::BAD_REQUEST,
+                "LAST_LIBRARY_FORBIDDEN",
+            ),
+        ] {
+            assert_error(
+                admin_request(router.clone(), method, url, Some(TOKEN), payload).await,
+                status,
+                code,
+            )
+            .await;
+        }
+        assert_eq!(fs::read(&fixture.config_path).unwrap(), before);
+        assert_eq!(get(router, GAMES).await.headers()[header::ETAG], etag);
+    }
+
+    #[tokio::test]
+    async fn library_save_failure_preserves_index_and_redacts_config_contents() {
+        let fixture = AdminFixture::new();
+        let router = fixture.router(true, false);
+        let etag = get(router.clone(), GAMES).await.headers()[header::ETAG].clone();
+        let invalid = "admin_token = 'fixture-token' junk";
+        fs::write(&fixture.config_path, invalid).unwrap();
+        let response = admin_request(
+            router.clone(),
+            "POST",
+            ADMIN_LIBRARIES,
+            Some(TOKEN),
+            r#"{"id":"extra","name":"Games","paths":["repo"]}"#,
+        )
+        .await;
+        let body = json_body(response, StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert_eq!(body["error"]["code"], "CONFIG_SAVE_FAILED");
+        assert!(!body.to_string().contains("fixture-token"));
+        assert_eq!(fs::read_to_string(&fixture.config_path).unwrap(), invalid);
+        assert_eq!(get(router, GAMES).await.headers()[header::ETAG], etag);
+    }
+
+    #[tokio::test]
+    async fn single_repo_library_routes_are_read_only() {
+        let fixture = AdminFixture::new();
+        let router = fixture.router(true, true);
+        let response = admin_request(router.clone(), "GET", ADMIN_LIBRARIES, Some(TOKEN), "").await;
+        let body = json_body(response, StatusCode::OK).await;
+        assert_eq!(body["config_mode"], "single_repo");
+        assert_eq!(body["config_writable"], false);
+        assert_eq!(body["libraries"][0]["id"], "default");
+        assert_eq!(body["libraries"][0]["game_count"], 1);
+        assert_eq!(
+            body["libraries"][0]["paths"][0]["raw"],
+            fixture.temp.path().join("repo").to_string_lossy().as_ref()
+        );
+        for (method, url) in [
+            ("POST", ADMIN_LIBRARIES),
+            ("PUT", "/api/v1/admin/libraries/default"),
+            ("DELETE", "/api/v1/admin/libraries/default"),
+        ] {
+            assert_error(
+                admin_request(router.clone(), method, url, Some(TOKEN), "").await,
+                StatusCode::CONFLICT,
+                "CONFIG_READONLY",
+            )
+            .await;
+        }
+    }
+
+    async fn browse_as_admin(router: Router, path: &FsPath) -> Response {
+        let encoded: String = path
+            .to_str()
+            .unwrap()
+            .bytes()
+            .map(|byte| format!("%{byte:02X}"))
+            .collect();
+        admin_request(
+            router,
+            "GET",
+            &format!("{ADMIN_DIRS}?path={encoded}"),
+            Some(TOKEN),
+            "",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn directory_browser_returns_roots_and_rejects_missing_or_file_paths() {
+        let fixture = AdminFixture::new();
+        let router = fixture.router(true, false);
+        let empty = format!("{ADMIN_DIRS}?path=");
+        for url in [ADMIN_DIRS, &empty] {
+            let response = admin_request(router.clone(), "GET", url, Some(TOKEN), "").await;
+            let body = json_body(response, StatusCode::OK).await;
+            assert_eq!(body["current"], Value::Null);
+            assert_eq!(body["parent"], Value::Null);
+            let roots = body["entries"].as_array().unwrap();
+            #[cfg(unix)]
+            assert_eq!(
+                roots,
+                &[json!({"name": "/", "path": "/", "readable": true})]
+            );
+            #[cfg(windows)]
+            {
+                let drive = fixture.temp.path().ancestors().last().unwrap();
+                assert!(roots
+                    .iter()
+                    .any(|root| root["path"] == drive.to_string_lossy().as_ref()));
+            }
+        }
+        for path in [
+            fixture.temp.path().join("missing"),
+            fixture.config_path.clone(),
+            fixture.config_path.join("child"),
+        ] {
+            assert_error(
+                browse_as_admin(router.clone(), &path).await,
+                StatusCode::NOT_FOUND,
+                "DIR_NOT_FOUND",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_browser_sorts_and_limits_regular_subdirectories() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+
+        let fixture = AdminFixture::new();
+        let folder = mkdir(fixture.temp.path(), "browse here");
+        for index in (0..502).rev() {
+            mkdir(&folder, &format!("dir-{index:03}"));
+        }
+        fs::write(folder.join("a-file"), b"fixture").unwrap();
+        let link = folder.join("a-link");
+        if let Err(error) = symlink_dir(folder.join("dir-000"), &link) {
+            assert!(
+                cfg!(windows) && error.raw_os_error() == Some(1314),
+                "{error}"
+            );
+            eprintln!("skipping directory symlink fixture: {error}");
+        }
+        let response = browse_as_admin(fixture.router(true, false), &folder).await;
+        let body = json_body(response, StatusCode::OK).await;
+        let current = catalog::normalize_path(&folder);
+        assert_eq!(body["current"], current);
+        assert_eq!(
+            body["parent"],
+            FsPath::new(&current)
+                .parent()
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        );
+        let entries = body["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 500);
+        for (index, entry) in entries.iter().enumerate() {
+            let name = format!("dir-{index:03}");
+            assert_eq!(entry["name"], name);
+            assert_eq!(
+                entry["path"],
+                FsPath::new(&current).join(name).to_string_lossy().as_ref()
+            );
+            assert_eq!(entry["readable"], true);
+        }
     }
 
     #[tokio::test]
