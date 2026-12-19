@@ -24,7 +24,7 @@
 - [x] 阶段 1：`core/src/config.rs` 新增 `ScanMode`、`ScanConfig`、`validate_scan_config` 并补齐单测。
 - [x] 阶段 2：`core/src/catalog.rs` 实现三层扫描引擎（`auto`/`flat`/`fixed_depth`）、只读标记文件支持、`category_path` 提取、`GameComponent` 单遍统计与 `preview_library_scan` 并补齐单测。
 - [x] 阶段 3：`core/src/api.rs` 扩展游戏 `category_path`/`components` 与 `?category=` 筛选、`?component=` 按组件单独下载、库 CRUD 读写 `scan` 配置及新增 `POST /api/v1/admin/libraries/scan-preview` 并补齐集成测试。
-- [ ] 阶段 4：`web/` 实现 `LibraryEditorDialog.vue` 扫描规则配置与预览面板，以及 `LibraryView.vue` / `GameDetailView.vue`（含组件明细与单组件下载） / `GameCard.vue` 的分类展示与筛选。
+- [x] 阶段 4：`web/` 实现 `LibraryEditorDialog.vue` 扫描规则配置与预览面板，以及 `LibraryView.vue` / `GameDetailView.vue`（含组件明细与单组件下载） / `GameCard.vue` 的分类展示与筛选。
 - [ ] 阶段 5：编写 `docs/wiki/` 用户 Wiki 文档、新增 `.github/workflows/sync-wiki.yml` 并同步首版 Wiki 至 GitHub 仓库 Wiki 页。
 - [ ] 验证：`core/` 通过 `cargo fmt`、`cargo clippy`、`cargo test`；`web/` 通过 `typecheck` 与 `build`；核对 Wiki 文档与 CI 同步配置。
 
@@ -38,3 +38,6 @@
 - **阶段 3（HTTP API、组件下载与预览端点，Codex `gpt-6.2-sol` / `01a28fa4-f1fd-7303-8187-6cbfda3c902c`）**：
   - 改动：`core/src/api.rs`（游戏列表/详情新增 `category_path`、详情新增 `components`、列表支持 `?category=` 前缀筛选与 ETag 维度、下载支持 `?component=<name>` 严格内存索引查找与防路径穿越、`admin/libraries` CRUD 读写 `scan` 配置并在变更时异步重扫、新增 `POST /api/v1/admin/libraries/scan-preview`、适配旧空目录夹具并补齐新功能集成测试）；`core/src/catalog.rs`（仅移除 `preview_library_scan` 上已失效的 `#[expect(dead_code)]` 属性）。
   - 验证：`cargo fmt --manifest-path core/Cargo.toml --all -- --check` 通过；`cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings` 通过；`cargo test --manifest-path core/Cargo.toml` 全部通过（98 passed, 0 failed）。
+- **阶段 4（Web 前端配置预览、分类筛选与组件明细下载，Codex `gpt-6.2-sol` / `01a28fad-84cc-76c2-8cb0-49ba46f85454`）**：
+  - 改动：`web/src/api.ts`（新增扫描/组件/预览类型与方法）、`web/src/components/LibraryEditorDialog.vue`（默认折叠扫描规则摘要 + 自定义展开面板 + 内联干跑预览）、`web/src/views/LibraryView.vue`（按库内分类汇总的前缀筛选与 URL 同步）、`web/src/views/GameDetailView.vue`（可跳转分类面包屑 + 组件明细面板 + 单项下载入口）、`web/src/components/GameCard.vue`（列表视图紧凑展示分类路径）。
+  - 验证：`npm --prefix web run typecheck` 通过（零错误）；`npm --prefix web run build` 通过（1.71s）；`git diff --check` 通过。
