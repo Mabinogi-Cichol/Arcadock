@@ -15,7 +15,7 @@ mime_guess = "2"
 mlua = { version = "0.10", features = ["lua54", "vendored", "async", "serialize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "socks"] }
-rust-embed = "8"
+rust-embed = { version = "8", features = ["debug-embed"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

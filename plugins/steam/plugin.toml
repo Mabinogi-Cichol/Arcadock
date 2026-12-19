@@ -1,0 +1,41 @@
+api_version = 1
+id = "steam"
+name = "Steam"
+version = "1.0.0"
+description = "Steam Store 元数据和官方图片，支持 SteamGridDB 增强。"
+author = "Arcadock"
+capabilities = ["metadata", "artwork"]
+external_id_key = "steam"
+allowed_hosts = [
+  "store.steampowered.com",
+  "cdn.akamai.steamstatic.com",
+  "shared.akamai.steamstatic.com",
+  "shared.fastly.steamstatic.com",
+  "cdn.cloudflare.steamstatic.com",
+  "www.steamgriddb.com",
+  "cdn2.steamgriddb.com",
+]
+
+[[settings]]
+key = "region"
+label = "商店区域"
+type = "select"
+default = "cn"
+options = [
+  { value = "cn", label = "中国区 (cn)" },
+  { value = "hk", label = "港区 (hk)" },
+  { value = "us", label = "美区 (us)" },
+  { value = "jp", label = "日区 (jp)" },
+]
+
+[[settings]]
+key = "use_steamgriddb"
+label = "启用 SteamGridDB 艺术图增强"
+type = "boolean"
+default = false
+
+[[settings]]
+key = "steamgriddb_api_key"
+label = "SteamGridDB API Key"
+type = "secret"
+default = ""

@@ -76,7 +76,7 @@ pub struct PluginTestResult {
 pub struct PluginRuntime {
     plugin_id: String,
     script: String,
-    http: PluginHttpClient,
+    pub(super) http: PluginHttpClient,
     secret_keys: Vec<String>,
     timeout: Duration,
 }
@@ -107,6 +107,29 @@ impl PluginRuntime {
         query: &str,
     ) -> mlua::Result<Vec<SearchCandidate>> {
         self.call("search", ctx, Some(&query)).await
+    }
+
+    pub(super) async fn validate_script(&self) -> mlua::Result<()> {
+        let lua = self.sandbox(Default::default())?;
+        let deadline = Instant::now() + self.timeout;
+        let module: Table = tokio::time::timeout(
+            self.timeout,
+            run_function(
+                &lua,
+                lua.load(&self.script)
+                    .set_name("main.lua")
+                    .set_mode(ChunkMode::Text)
+                    .into_function()?,
+                (),
+                deadline,
+            ),
+        )
+        .await
+        .map_err(|_| mlua::Error::runtime(TIMEOUT_MESSAGE))??;
+        module.raw_get::<Function>("search")?;
+        module.raw_get::<Function>("fetch")?;
+        module.raw_get::<Option<Function>>("test")?;
+        Ok(())
     }
 
     pub async fn call_fetch(
@@ -246,10 +269,12 @@ impl PluginRuntime {
         let json = lua.create_table()?;
         json.raw_set(
             "decode",
-            lua.create_function(|lua, input: mlua::String| {
-                let value: serde_json::Value =
-                    serde_json::from_slice(&input.as_bytes()).map_err(mlua::Error::external)?;
-                lua.to_value(&value)
+            lua.create_function(|lua, (input, allow_error): (mlua::String, Option<bool>)| {
+                match serde_json::from_slice::<serde_json::Value>(&input.as_bytes()) {
+                    Ok(value) => lua.to_value(&value),
+                    Err(_) if allow_error == Some(true) => Ok(Value::Nil),
+                    Err(error) => Err(mlua::Error::external(error)),
+                }
             })?,
         )?;
         json.raw_set(
@@ -319,6 +344,14 @@ struct LuaHttpRequest {
     method: String,
     url: String,
     #[serde(flatten)]
+    options: LuaHttpOptions,
+}
+
+#[derive(Default, Deserialize)]
+struct LuaHttpOptions {
+    #[serde(default)]
+    allow_error: bool,
+    #[serde(flatten)]
     options: HttpOptions,
 }
 
@@ -327,12 +360,20 @@ async fn lua_request(
     client: &PluginHttpClient,
     method: &str,
     url: &str,
-    opts: HttpOptions,
+    opts: LuaHttpOptions,
 ) -> mlua::Result<Table> {
-    let response = client
-        .send_request(method, url, opts)
-        .await
-        .map_err(mlua::Error::runtime)?;
+    let response = match client.send_request(method, url, opts.options).await {
+        Ok(response) => response,
+        Err(reason) if opts.allow_error => {
+            let table = lua.create_table()?;
+            table.raw_set("status", 0)?;
+            table.raw_set("headers", lua.create_table()?)?;
+            table.raw_set("body", "")?;
+            table.raw_set("error", reason)?;
+            return Ok(table);
+        }
+        Err(reason) => return Err(mlua::Error::runtime(reason)),
+    };
     let headers = lua.create_table()?;
     for (name, value) in &response.headers {
         headers.raw_set(name.as_str(), lua.create_string(value.as_bytes())?)?;

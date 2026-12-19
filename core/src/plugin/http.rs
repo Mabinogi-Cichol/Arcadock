@@ -37,7 +37,12 @@ pub struct PluginHttpClient {
     allowed_hosts: Vec<String>,
     timeout: Duration,
     direct: bool,
+    #[cfg(test)]
+    pub(super) mock: Option<MockTransport>,
 }
+
+#[cfg(test)]
+type MockTransport = fn(&str, &str, HttpOptions) -> Result<HttpResponse, &'static str>;
 
 impl PluginHttpClient {
     pub fn new(
@@ -63,6 +68,8 @@ impl PluginHttpClient {
             allowed_hosts,
             timeout,
             direct,
+            #[cfg(test)]
+            mock: None,
         })
     }
 
@@ -72,6 +79,10 @@ impl PluginHttpClient {
         url: &str,
         options: HttpOptions,
     ) -> Result<HttpResponse, &'static str> {
+        #[cfg(test)]
+        if let Some(mock) = self.mock {
+            return mock(method, url, options);
+        }
         let method = Method::from_bytes(method.as_bytes()).map_err(|_| "invalid HTTP method")?;
         let response = self.request(method, url, options).await?;
         Ok(HttpResponse {
@@ -82,6 +93,17 @@ impl PluginHttpClient {
     }
 
     pub async fn download_image(&self, url: &str) -> Result<(Vec<u8>, &'static str), &'static str> {
+        #[cfg(test)]
+        if self.mock.is_some() {
+            let response = self
+                .send_request("GET", url, HttpOptions::default())
+                .await?;
+            if !(200..300).contains(&response.status) || response.body.len() > MAX_IMAGE_BYTES {
+                return Err("invalid image response");
+            }
+            let extension = image_extension(&response.body).ok_or("unsupported image format")?;
+            return Ok((response.body, extension));
+        }
         let response = self
             .request(Method::GET, url, HttpOptions::default())
             .await?;
