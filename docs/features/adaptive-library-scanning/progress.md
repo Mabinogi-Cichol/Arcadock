@@ -22,7 +22,7 @@
 
 ### 待办（设计确认后执行）
 - [x] 阶段 1：`core/src/config.rs` 新增 `ScanMode`、`ScanConfig`、`validate_scan_config` 并补齐单测。
-- [ ] 阶段 2：`core/src/catalog.rs` 实现三层扫描引擎（`auto`/`flat`/`fixed_depth`）、只读标记文件支持、`category_path` 提取、`GameComponent` 单遍统计与 `preview_library_scan` 并补齐单测。
+- [x] 阶段 2：`core/src/catalog.rs` 实现三层扫描引擎（`auto`/`flat`/`fixed_depth`）、只读标记文件支持、`category_path` 提取、`GameComponent` 单遍统计与 `preview_library_scan` 并补齐单测。
 - [ ] 阶段 3：`core/src/api.rs` 扩展游戏 `category_path`/`components` 与 `?category=` 筛选、`?component=` 按组件单独下载、库 CRUD 读写 `scan` 配置及新增 `POST /api/v1/admin/libraries/scan-preview` 并补齐集成测试。
 - [ ] 阶段 4：`web/` 实现 `LibraryEditorDialog.vue` 扫描规则配置与预览面板，以及 `LibraryView.vue` / `GameDetailView.vue`（含组件明细与单组件下载） / `GameCard.vue` 的分类展示与筛选。
 - [ ] 阶段 5：编写 `docs/wiki/` 用户 Wiki 文档、新增 `.github/workflows/sync-wiki.yml` 并同步首版 Wiki 至 GitHub 仓库 Wiki 页。
@@ -32,3 +32,6 @@
 - **阶段 1（配置模型与校验，Codex `gpt-6.2-sol` / `01a28f9c-2601-7c33-ae57-0a6b8bb66316`）**：
   - 改动：`core/src/config.rs`（新增 `ScanMode`、`ScanConfig`、`validate_scan_config`、`ConfigError::InvalidScanConfig` 并补充 5 项单测）、`core/src/catalog.rs` 与 `core/src/api.rs` 仅补齐 `LibraryConfig` 字面量默认 `scan` 字段。
   - 验证：`cargo fmt --manifest-path core/Cargo.toml --all -- --check` 通过；`cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings` 通过；`cargo test --manifest-path core/Cargo.toml -- config::tests` 通过（17 passed, 0 failed）。
+- **阶段 2（自适应扫描引擎与预览，Codex `gpt-6.2-sol` / `01a28f9e-c491-7fd1-9886-0d99034d25c2`）**：
+  - 改动：`core/src/catalog.rs`（新增 `GameComponent`、`ScanPreviewItem`、`ScanPreviewResult`、`preview_library_scan`，实现 `auto`/`flat`/`fixed_depth` 共用判定逻辑、5 级规则链、`.arcadock-ignore`/`.arcadock-game` 只读支持、`category_path` 提取、`GameComponent` 单遍统计与 `recompute_etag()` 联动，并新增 6 项拓扑与一致性单测）。
+  - 验证：`cargo fmt --manifest-path core/Cargo.toml --all -- --check` 通过；`cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings` 通过；`cargo test --manifest-path core/Cargo.toml -- catalog::tests` 通过（20 passed, 0 failed；`s11` 符号链接断言因 Windows 权限限制跳过）。注：既有 `api::tests` 中有 22 项测试夹具依赖旧的空目录收录行为，将在阶段 3 统一适配。
