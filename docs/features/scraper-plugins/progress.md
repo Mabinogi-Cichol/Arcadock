@@ -18,7 +18,7 @@
 - [x] 阶段 1：`core/` 引入 `mlua` 与 `reqwest`，扩展 `LibraryConfig.scraper`，实现 `plugin/manifest.rs`、`plugin/settings.rs`、`plugin/http.rs`、`plugin/runtime.rs` 并补齐单测。
 - [x] 阶段 2：编写官方 `plugins/steam/{plugin.toml,main.lua}` 与 `plugins/vndb/{plugin.toml,main.lua}` 并通过 `rust-embed` 内嵌，实现 `plugin/writer.rs`（名称清洗、相似度判定、两档合并策略、原子落盘与索引刷新）与 `plugin/mod.rs` 并补齐单测。
 - [x] 阶段 3：实现 `plugin/jobs.rs`（同库防重入、单游戏互斥、低并发限流、取消），在 `core/src/api.rs` 挂载插件与刮削 API 路由并补齐集成测试。
-- [ ] 阶段 4：`web/` 实现控制台「刮削插件」面板、`LibraryEditorDialog.vue` 刮削编排区、批量刮削入口与 `GameScrapeDialog.vue` 单游戏搜索匹配弹窗。
+- [x] 阶段 4：`web/` 实现控制台「刮削插件」面板、`LibraryEditorDialog.vue` 刮削编排区、批量刮削入口与 `GameScrapeDialog.vue` 单游戏搜索匹配弹窗。
 - [ ] 阶段 5：完成 `core/`（`cargo fmt`、`cargo clippy`、`cargo test`）与 `web/`（`typecheck`、`build`）全量校验及单二进制内嵌核验，更新文档状态。
 
 ### 阶段记录
@@ -32,3 +32,7 @@
 - **阶段 3（HTTP API 与整库批量任务，Codex `gpt-6.2-sol` / `01a2900c-6751-70e2-aec5-c9ac918645c9`，commit `b71815d`）**：
   - 改动：新建 `core/src/plugin/jobs.rs`（内存态批量任务调度、同库防重入、并发度 2、`429`/`5xx` 短退避重试最多 2 次、`watch` 取消与最近 20 条终态淘汰）、修改 `core/src/api.rs`（挂载 12 个受 `require_auth` + `require_admin` + `csrf_protect` 保护的刮削管理路由并扩展 `admin/libraries` 读写校验 `scraper` 字段）、`core/src/plugin/{mod,http,runtime,settings}.rs` 与 `core/src/main.rs`（结构化透传可重试 HTTP 状态、脱敏插件输出与代理 URL 凭据、启动注入）。
   - 验证：`cargo fmt --manifest-path core/Cargo.toml --all -- --check` 通过；`cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings` 通过；`cargo test --manifest-path core/Cargo.toml` 通过（123 passed, 0 failed）。
+- **阶段 4（Web 前端全链路 UI，Codex `gpt-6.2-sol` / `01a2901a-e6f3-71c2-a012-abda94cd8cd6`，commit `bdad98b`）**：
+  - 改动：`web/src/api.ts`、`web/src/views/ConsoleView.vue`（「刮削插件」分区、代理与超时设置、插件启停/参数/测试/重载、任务进度轮询取消与明细）、`web/src/components/LibraryEditorDialog.vue`（可折叠「元数据刮削」配置区）、新建 `web/src/components/LibraryScrapeDialog.vue` 与 `web/src/views/LibraryView.vue`（整库批量刮削入口）、新建 `web/src/components/GameScrapeDialog.vue` 与 `web/src/views/GameDetailView.vue` / `web/src/components/GameManageDrawer.vue`（单游戏在线刮削弹窗与即时刷新）、`web/src/components/FluentIcon.vue`。
+  - 备注：后端暂未在任务摘要返回 `mode` 字段，前端不强行猜测并省略该标签；自动匹配与手动应用各自按真实响应字段展示结果。
+  - 验证：`npm --prefix web run typecheck` 通过（零错误）；`npm --prefix web run build` 通过（1.26s）。
