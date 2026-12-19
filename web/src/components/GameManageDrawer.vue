@@ -1,20 +1,23 @@
 <script setup lang="ts">
 import FluentIcon from './FluentIcon.vue'
+import AdminAuthBanner from './AdminAuthBanner.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, type Detail, type Executable, type Meta, type Slot } from '../api'
-import { catalog, refreshCatalog, toast, errorMessage } from '../state/catalog'
+import { catalog, refreshCatalog, toast, errorMessage, verifyAdminToken, lockAdmin } from '../state/catalog'
 import { buildLaunchOptions, copyText } from '../utils/steam'
 const props = defineProps<{ game: Detail; stamp: number }>()
 const emit = defineEmits<{ close: []; updated: [game: Detail] }>()
 const slots: { key: Slot; size: string }[] = [{key:'cover_p',size:'600 × 900'}, {key:'cover_wide',size:'920 × 430'}, {key:'hero',size:'1920 × 620'}, {key:'logo',size:'透明图'}, {key:'icon',size:'图标'}]
 function initial(): Meta { const g = props.game; return { title: g.has_metadata ? g.title : '', sort_title: g.sort_title, version: g.version || '', summary: g.summary || '', launch: { ...g.launch }, steam: { tags: [...g.steam.tags], proton: { ...g.steam.proton, env: { ...g.steam.proton.env } } }, external_ids: { ...g.external_ids } } }
-const form = ref<Meta>(initial()), tags = ref(props.game.steam.tags.join(', ')), env = ref(Object.entries(props.game.steam.proton.env).map(([key,value]) => ({key,value}))), candidates = ref<Executable[]>([]), selected = ref(''), busy = ref(false), candidateError = ref('')
+const form = ref<Meta>(initial()), tags = ref(props.game.steam.tags.join(', ')), env = ref(Object.entries(props.game.steam.proton.env).map(([key,value]) => ({key,value}))), candidates = ref<Executable[]>([]), selected = ref(''), busy = ref(false), candidateError = ref(''), deleteSlot = ref<Slot | null>(null)
 const proton = computed(() => ({...form.value.steam.proton, env: Object.fromEntries(env.value.filter(e => e.key).map(e => [e.key,e.value]))}))
 const preview = computed(() => buildLaunchOptions(form.value.launch, proton.value))
 function reset() { form.value = initial(); tags.value = props.game.steam.tags.join(', '); env.value = Object.entries(props.game.steam.proton.env).map(([key,value]) => ({key,value})); selected.value = '' }
-function requireToken() { if (!catalog.adminToken.trim()) { toast('请先填写 Admin Token'); return false } return true }
-async function loadCandidates() { if (!catalog.adminToken.trim()) { candidates.value = []; return } try { candidates.value = (await api.executables(props.game.id, catalog.adminToken)).executables; candidateError.value = '' } catch(e) { candidates.value = []; candidateError.value = errorMessage(e) } }
-watch(() => catalog.adminToken, loadCandidates, { immediate:true })
+function requireToken() { if (!catalog.adminVerified) { toast('请先验证管理员令牌'); return false } return true }
+async function loadCandidates() { if (!catalog.adminVerified) { candidates.value = []; return } try { candidates.value = (await api.executables(props.game.id, catalog.adminToken)).executables; candidateError.value = '' } catch(e) { candidates.value = []; candidateError.value = errorMessage(e) } }
+watch(() => catalog.adminVerified, verified => { if (verified) loadCandidates(); else candidates.value = [] }, { immediate: true })
+watch(() => props.game, reset)
+const metaPath = computed(() => catalog.adminSession ? `${catalog.adminSession.data_dir.replace(/[\\/]+$/, '')}/meta/${props.game.id}/` : `<data_dir>/meta/${props.game.id}/`)
 function choose() { const choice = candidates.value.find(c => c.path === selected.value); if (choice) { form.value.launch.exe = choice.path; form.value.launch.working_dir = choice.working_dir } }
 async function copy(text: string) { try { await copyText(text); toast('已复制') } catch(e) { toast(errorMessage(e)) } }
 async function save() { if (!requireToken() || busy.value) return; busy.value = true; try { const meta = {...form.value, steam:{...form.value.steam, tags:tags.value.split(/[,，]/).map(t => t.trim()).filter(Boolean), proton:proton.value}}; const game = await api.saveMeta(props.game.id, catalog.adminToken, meta); emit('updated', game); await refreshCatalog(); toast('配置已保存') } catch(e) { toast(`保存失败：${errorMessage(e)}`) } finally { busy.value = false } }
@@ -23,6 +26,124 @@ function upload(slot: Slot, event: Event) { const input = event.target as HTMLIn
 const visible = ref(true)
 function close() { visible.value = false }
 function onKey(e: KeyboardEvent) { if (e.key === 'Escape') close() }
-onMounted(() => { document.addEventListener('keydown', onKey); document.body.classList.add('drawer-open') })
+onMounted(() => { document.addEventListener('keydown', onKey); document.body.classList.add('drawer-open'); if (!catalog.adminVerified && catalog.adminToken && catalog.adminEnabled !== false) verifyAdminToken().catch(() => lockAdmin()) })
 onUnmounted(() => { document.removeEventListener('keydown', onKey); document.body.classList.remove('drawer-open') })
-</script><template><Transition name="drawer" :duration="{ enter: 320, leave: 240 }" appear @after-leave="emit('close')"><div v-if="visible" class="drawer-overlay" @click.self="close"><aside class="drawer" role="dialog" aria-modal="true" aria-label="预配置与素材管理"><header class="drawer-header"><div><h2>预配置与素材管理</h2><span class="muted">{{ game.title }}</span></div><button class="icon-button close" aria-label="关闭" @click="close"><FluentIcon name="close" /></button></header><div class="drawer-body"><label>Admin Token<input v-model="catalog.adminToken" type="password" autocomplete="off" placeholder="输入令牌以使用管理操作"></label><p class="muted small">未填写时仍可查看和复制配置。</p><div class="copy-row"><span>item_id：{{ game.id }}</span><button @click="copy(game.id)"><FluentIcon name="copy" /> 复制</button></div><div class="copy-row"><span>&lt;data_dir&gt;/meta/{{ game.id }}/</span><button @click="copy(`<data_dir>/meta/${game.id}/`)"><FluentIcon name="copy" /> 复制</button></div><section class="drawer-section"><h3>基础信息</h3><label>标题<input v-model="form.title" placeholder="留空时使用文件夹名"></label><label>排序标题<input v-model="form.sort_title"></label><label>版本<input v-model="form.version"></label><label>标签 <span class="muted">（逗号分隔）</span><input v-model="tags"></label><label>简介<textarea v-model="form.summary" rows="4"></textarea></label></section><section class="drawer-section"><h3>启动项与 Steam 预配置</h3><label>自动发现可执行文件<select v-model="selected" @change="choose"><option value="">选择候选文件</option><option v-for="c in candidates" :key="c.path" :value="c.path">{{ c.path }}</option></select></label><p v-if="candidateError" class="error small">候选文件加载失败：{{ candidateError }} <button class="text-button" @click="loadCandidates">重试</button></p><button v-if="!catalog.adminToken" @click="loadCandidates(); requireToken()">拉取候选文件</button><label>launch.exe<input v-model="form.launch.exe"></label><label>working_dir<input v-model="form.launch.working_dir"></label><label>launch.args<input v-model="form.launch.args"></label><label>Proton 工具<input v-model="form.steam.proton.tool"></label><div class="field-label">Proton 环境变量</div><div v-for="(entry,i) in env" :key="i" class="env-row"><input v-model="entry.key" aria-label="环境变量名称" placeholder="名称"><input v-model="entry.value" aria-label="环境变量值" placeholder="值"><button aria-label="删除环境变量" @click="env.splice(i,1)"><FluentIcon name="close" /></button></div><button @click="env.push({key:'',value:''})"><FluentIcon name="plus" /> 添加环境变量</button><label>自定义 LaunchOptions<input v-model="form.steam.proton.launch_options" placeholder="留空则自动拼装"></label><div class="copy-row"><span>LaunchOptions 实时预览</span><button @click="copy(preview)"><FluentIcon name="copy" /> 复制</button></div><pre>{{ preview || '暂无启动参数' }}</pre><div class="actions end"><button @click="reset">重置修改</button><button class="primary" :disabled="busy" @click="save">保存配置</button></div></section><section class="drawer-section"><h3>艺术图槽位</h3><div v-for="slot in slots" :key="slot.key" class="asset-row"><div class="asset-preview"><img v-if="game.assets[slot.key]" :src="`${game.assets[slot.key]}?v=${stamp}`" :alt="slot.key"><span v-else>未提供</span></div><div class="asset-content"><strong>{{ slot.key }}</strong><small class="muted">{{ slot.size }}</small><div class="asset-actions"><label class="upload button">{{ game.assets[slot.key] ? '替换' : '上传' }}<input type="file" accept="image/png,image/jpeg,image/webp" @change="upload(slot.key, $event)"></label><a v-if="game.assets[slot.key]" :href="`${game.assets[slot.key]}?v=${stamp}`" download class="button">下载</a><button v-if="game.assets[slot.key]" :disabled="busy" @click="asset(slot.key)">删除</button></div></div></div></section></div></aside></div></Transition></template>
+</script>
+<template>
+  <Transition name="drawer" :duration="{ enter: 320, leave: 240 }" appear @after-leave="emit('close')">
+    <div v-if="visible" class="drawer-overlay" @click.self="close">
+      <aside class="drawer" role="dialog" aria-modal="true" aria-label="预配置与素材管理">
+        <header class="drawer-header">
+          <div>
+            <h2>预配置与素材管理</h2>
+            <span class="muted">{{ game.title }}</span>
+          </div>
+          <button class="icon-button close" aria-label="关闭" @click="close">
+            <FluentIcon name="close" />
+          </button>
+        </header>
+        <div class="drawer-body">
+          <AdminAuthBanner v-if="!catalog.adminVerified" />
+          <p class="muted small">未验证时仍可查看和复制配置。</p>
+          <div class="copy-row">
+            <span>item_id：{{ game.id }}</span>
+            <button @click="copy(game.id)">
+              <FluentIcon name="copy" /> 复制</button>
+          </div>
+          <div class="copy-row">
+            <span>{{ metaPath }}</span>
+            <button @click="copy(metaPath)">
+              <FluentIcon name="copy" /> 复制</button>
+          </div>
+          <section class="drawer-section">
+            <h3>基础信息</h3>
+            <label>标题<input v-model="form.title" placeholder="留空时使用文件夹名">
+            </label>
+            <label>排序标题<input v-model="form.sort_title">
+            </label>
+            <label>版本<input v-model="form.version">
+            </label>
+            <label>标签 <span class="muted">（逗号分隔）</span>
+            <input v-model="tags">
+          </label>
+          <label>简介<textarea v-model="form.summary" rows="4">
+          </textarea>
+        </label>
+      </section>
+      <section class="drawer-section">
+        <h3>启动项与 Steam 预配置</h3>
+        <label>自动发现可执行文件<select v-model="selected" @change="choose">
+          <option value="">选择候选文件</option>
+          <option v-for="c in candidates" :key="c.path" :value="c.path">{{ c.path }}</option>
+        </select>
+      </label>
+      <p v-if="candidateError" class="error small">候选文件加载失败：{{ candidateError }} <button class="text-button" @click="loadCandidates">重试</button>
+    </p>
+    <button @click="requireToken() && loadCandidates()">刷新候选</button>
+    <label>launch.exe<input v-model="form.launch.exe">
+    </label>
+    <button @click="copy(form.launch.exe || '')">
+      <FluentIcon name="copy" /> 复制 launch.exe</button>
+    <label>working_dir<input v-model="form.launch.working_dir">
+    </label>
+    <button @click="copy(form.launch.working_dir)">
+      <FluentIcon name="copy" /> 复制 working_dir</button>
+    <label>launch.args<input v-model="form.launch.args">
+    </label>
+    <label>Proton 工具<input v-model="form.steam.proton.tool">
+    </label>
+    <button @click="copy(form.steam.proton.tool || '')">
+      <FluentIcon name="copy" /> 复制 Proton 工具</button>
+    <div class="field-label">Proton 环境变量</div>
+    <div v-for="(entry,i) in env" :key="i" class="env-row">
+      <input v-model="entry.key" aria-label="环境变量名称" placeholder="名称">
+      <input v-model="entry.value" aria-label="环境变量值" placeholder="值">
+      <button aria-label="删除环境变量" @click="env.splice(i,1)">
+        <FluentIcon name="close" />
+      </button>
+    </div>
+    <button @click="env.push({key:'',value:''})">
+      <FluentIcon name="plus" /> 添加环境变量</button>
+    <label>自定义 LaunchOptions<input v-model="form.steam.proton.launch_options" placeholder="留空则自动拼装">
+    </label>
+    <div class="copy-row">
+      <span>LaunchOptions 实时预览</span>
+      <button @click="copy(preview)">
+        <FluentIcon name="copy" /> 复制</button>
+    </div>
+    <pre>{{ preview || '暂无启动参数' }}</pre>
+    <div class="actions end">
+      <button @click="reset">重置修改</button>
+      <button class="primary" :disabled="busy" @click="save">保存配置</button>
+    </div>
+  </section>
+  <section class="drawer-section">
+    <h3>艺术图槽位</h3>
+    <div v-for="slot in slots" :key="slot.key" class="asset-row">
+      <div class="asset-preview">
+        <img v-if="game.assets[slot.key]" :src="`${game.assets[slot.key]}?v=${stamp}`" :alt="slot.key">
+        <span v-else>未提供</span>
+      </div>
+      <div class="asset-content">
+        <strong>{{ slot.key }}</strong>
+        <small class="muted">{{ slot.size }}</small>
+        <div class="asset-actions">
+          <label :class="['upload', 'button', { disabled: busy || !catalog.adminVerified }]">{{ game.assets[slot.key] ? '替换' : '上传' }}<input type="file" :disabled="busy || !catalog.adminVerified" accept="image/png,image/jpeg,image/webp" @change="upload(slot.key, $event)">
+          </label>
+          <a v-if="game.assets[slot.key]" :href="`${game.assets[slot.key]}?v=${stamp}`" download class="button">下载</a>
+          <template v-if="game.assets[slot.key]">
+            <button v-if="deleteSlot !== slot.key" :disabled="busy || !catalog.adminVerified" @click="deleteSlot = slot.key">删除</button>
+            <template v-else>
+              <button :disabled="busy" @click="asset(slot.key); deleteSlot = null">确认删除</button>
+              <button @click="deleteSlot = null">取消</button>
+            </template>
+          </template>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+</aside>
+</div>
+</Transition>
+</template>

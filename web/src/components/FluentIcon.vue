@@ -7,7 +7,17 @@ defineProps<{ name: string }>()
     <template v-if="name === 'brand'"><path d="M10 2 17 10 10 18 3 10Z"/><path d="m7 10 3-3 3 3-3 3Z"/></template>
     <template v-else-if="name === 'all'"><rect x="3" y="3" width="6" height="6" rx="1"/><rect x="11" y="3" width="6" height="6" rx="1"/><rect x="3" y="11" width="6" height="6" rx="1"/><rect x="11" y="11" width="6" height="6" rx="1"/></template>
     <template v-else-if="name === 'library'"><path d="M3 4h14v12H3zM6 4v12M8 7h6"/></template>
-    <template v-else-if="name === 'settings'"><circle cx="10" cy="10" r="3"/><path d="M10 2v2M10 16v2M2 10h2M16 10h2M4.3 4.3l1.4 1.4m8.6 8.6 1.4 1.4m0-11.4-1.4 1.4m-8.6 8.6-1.4 1.4"/></template>
+    <template v-else-if="name === 'settings'"><path d="m8.3 2-.4 1.8-1.4.6-1.6-1-1.5 1.5 1 1.6-.6 1.4L2 8.3v3.4l1.8.4.6 1.4-1 1.6 1.5 1.5 1.6-1 1.4.6.4 1.8h3.4l.4-1.8 1.4-.6 1.6 1 1.5-1.5-1-1.6.6-1.4 1.8-.4V8.3l-1.8-.4-.6-1.4 1-1.6-1.5-1.5-1.6 1-1.4-.6L11.7 2Z"/><circle cx="10" cy="10" r="2.5"/></template>
+    <path v-else-if="name === 'dashboard'" d="M3 15a7 7 0 1 1 14 0M5 15h10M10 13l3-4M10 4v1M5 7l1 1m9-1-1 1"/>
+    <path v-else-if="name === 'folder'" d="M2.5 5a1 1 0 0 1 1-1H8l2 2h6.5a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-13a1 1 0 0 1-1-1Z"/>
+    <path v-else-if="name === 'trash'" d="M4 5h12M8 3h4M6 5l1 12h6l1-12M9 8v6m2-6v6"/>
+    <path v-else-if="name === 'edit'" d="m4 13-1 4 4-1 9-9-3-3Zm8-8 3 3"/>
+    <path v-else-if="name === 'lock'" d="M5 9h10v8H5zM7 9V6a3 3 0 0 1 6 0v3"/>
+    <path v-else-if="name === 'unlock'" d="M5 9h10v8H5zM7 9V6a3 3 0 0 1 6 0"/>
+    <path v-else-if="name === 'alert'" d="M10 2 18 17H2ZM10 7v4m0 3h.01"/>
+    <path v-else-if="name === 'server'" d="M3 3h14v6H3zm0 8h14v6H3zm3-5h.01M6 14h.01"/>
+    <template v-else-if="name === 'check-circle'"><circle cx="10" cy="10" r="7"/><path d="m6.5 10 2.5 2.5 4.5-5"/></template>
+    <path v-else-if="name === 'chevron-right'" d="m8 4 6 6-6 6"/>
     <template v-else-if="name === 'sun'"><circle cx="10" cy="10" r="3.5"/><path d="M10 2v2m0 12v2M2 10h2m12 0h2M4.3 4.3l1.4 1.4m8.6 8.6 1.4 1.4m0-11.4-1.4 1.4m-8.6 8.6-1.4 1.4"/></template>
     <path v-else-if="name === 'moon'" d="M16.5 12.4A7 7 0 0 1 7.6 3.5a7 7 0 1 0 8.9 8.9Z"/>
     <template v-else-if="name === 'search'"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m12.5 12.5 4 4"/></template>

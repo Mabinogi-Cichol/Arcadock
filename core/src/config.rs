@@ -2,12 +2,13 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::net::{AddrParseError, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::Parser;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Serialize};
 
 #[derive(Parser, Default)]
 pub struct CliArgs {
@@ -23,23 +24,33 @@ pub struct CliArgs {
     pub admin_token: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
-    #[serde(default, deserialize_with = "deserialize_listen")]
-    listen: Option<SocketAddr>,
+    listen: Option<String>,
     data_dir: Option<PathBuf>,
     admin_token: Option<String>,
     #[serde(default)]
     libraries: Vec<LibraryConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryConfig {
     pub id: String,
     pub name: String,
     pub paths: Vec<PathBuf>,
+}
+
+pub(crate) fn dedup_library_paths(id: &str, paths: &mut Vec<PathBuf>) {
+    let mut seen = HashSet::new();
+    paths.retain(|path| {
+        let unique = seen.insert(path.as_os_str().to_os_string());
+        if !unique {
+            tracing::warn!(library_id = %id, path = %path.display(), "duplicate library path");
+        }
+        unique
+    });
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,8 +74,11 @@ pub enum ConfigError {
     ConflictingSource,
     CurrentDirectory(io::Error),
     ReadFile(PathBuf, io::Error),
-    ParseFile(PathBuf, Box<toml::de::Error>),
+    ParseFile(PathBuf, Option<usize>),
     InvalidListen(AddrParseError),
+    ReadOnly,
+    SerializeFile,
+    WriteFile(PathBuf, io::Error),
     MissingLibraries,
     InvalidLibraryId(String),
     DuplicateLibraryId(String),
@@ -80,10 +94,17 @@ impl fmt::Display for ConfigError {
             Self::ConflictingSource => write!(f, "--config and --repo-dir are mutually exclusive"),
             Self::CurrentDirectory(error) => write!(f, "cannot get working directory: {error}"),
             Self::ReadFile(path, error) => write!(f, "cannot read {}: {error}", path.display()),
-            Self::ParseFile(path, error) => {
-                write!(f, "invalid TOML in {}: {error}", path.display())
+            Self::ParseFile(path, position) => {
+                write!(f, "invalid TOML in {}", path.display())?;
+                if let Some(position) = position {
+                    write!(f, " at byte {position}")?;
+                }
+                Ok(())
             }
             Self::InvalidListen(error) => write!(f, "invalid listen address: {error}"),
+            Self::ReadOnly => write!(f, "library configuration is read-only"),
+            Self::SerializeFile => write!(f, "cannot serialize library configuration"),
+            Self::WriteFile(path, error) => write!(f, "cannot write {}: {error}", path.display()),
             Self::MissingLibraries => write!(f, "at least one library is required"),
             Self::InvalidLibraryId(id) => write!(f, "invalid library ID {id:?}"),
             Self::DuplicateLibraryId(id) => write!(f, "duplicate library ID {id:?}"),
@@ -96,37 +117,23 @@ impl fmt::Display for ConfigError {
 
 impl ConfigError {
     pub fn public_message(&self) -> String {
-        match self {
-            // TOML diagnostics can include the original line, including an admin token.
-            Self::ParseFile(path, error) => {
-                let position = error
-                    .span()
-                    .map_or(String::new(), |span| format!(" at byte {}", span.start));
-                format!("invalid TOML in {}{position}", path.display())
-            }
-            _ => self.to_string(),
-        }
+        self.to_string()
     }
 }
 
 impl Error for ConfigError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::CurrentDirectory(error) | Self::ReadFile(_, error) => Some(error),
-            Self::ParseFile(_, error) => Some(error.as_ref()),
+            Self::CurrentDirectory(error)
+            | Self::ReadFile(_, error)
+            | Self::WriteFile(_, error) => Some(error),
             Self::InvalidListen(error) => Some(error),
             _ => None,
         }
     }
 }
 
-fn deserialize_listen<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<SocketAddr>, D::Error> {
-    parse_listen(Option::<String>::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-}
-
-fn parse_listen(value: Option<String>) -> Result<Option<SocketAddr>, AddrParseError> {
+fn parse_listen(value: Option<&str>) -> Result<Option<SocketAddr>, AddrParseError> {
     value
         .filter(|value| !value.trim().is_empty())
         .map(|value| value.parse())
@@ -143,11 +150,11 @@ pub fn load_from_cli(cli: CliArgs) -> Result<AppConfig, ConfigError> {
     let cwd = std::env::current_dir().map_err(ConfigError::CurrentDirectory)?;
     let config = cli.config.filter(|path| !path_is_blank(path));
     let repo_dir = cli.repo_dir.filter(|path| !path_is_blank(path));
-    let (source, file) = match (config, repo_dir) {
+    let (source, file, file_listen) = match (config, repo_dir) {
         (Some(config), None) => {
             let path = cwd.join(config);
-            let file = read_config_file(&path)?;
-            (ConfigSource::File(path), file)
+            let (file, listen) = read_config_file(&path)?;
+            (ConfigSource::File(path), file, listen)
         }
         (None, Some(repo_dir)) => {
             let path = cwd.join(repo_dir);
@@ -155,7 +162,7 @@ pub fn load_from_cli(cli: CliArgs) -> Result<AppConfig, ConfigError> {
                 libraries: single_library(&path),
                 ..FileConfig::default()
             };
-            (ConfigSource::SingleRepo(path), file)
+            (ConfigSource::SingleRepo(path), file, None)
         }
         (Some(_), Some(_)) => return Err(ConfigError::ConflictingSource),
         (None, None) => return Err(ConfigError::MissingSource),
@@ -163,9 +170,9 @@ pub fn load_from_cli(cli: CliArgs) -> Result<AppConfig, ConfigError> {
 
     Ok(AppConfig {
         source,
-        listen: parse_listen(cli.listen)
+        listen: parse_listen(cli.listen.as_deref())
             .map_err(ConfigError::InvalidListen)?
-            .or(file.listen)
+            .or(file_listen)
             .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 8080))),
         data_dir: cli
             .data_dir
@@ -184,9 +191,51 @@ pub fn load_from_cli(cli: CliArgs) -> Result<AppConfig, ConfigError> {
 impl AppConfig {
     pub fn reload_libraries(&self) -> Result<Vec<LibraryConfig>, ConfigError> {
         match &self.source {
-            ConfigSource::File(path) => Ok(read_config_file(path)?.libraries),
+            ConfigSource::File(path) => Ok(read_config_file(path)?.0.libraries),
             ConfigSource::SingleRepo(path) => Ok(single_library(path)),
         }
+    }
+
+    pub fn config_mode(&self) -> &'static str {
+        match self.source {
+            ConfigSource::File(_) => "file",
+            ConfigSource::SingleRepo(_) => "single_repo",
+        }
+    }
+
+    pub fn is_writable(&self) -> bool {
+        matches!(self.source, ConfigSource::File(_))
+    }
+
+    pub fn read_raw_libraries(&self) -> Result<Vec<LibraryConfig>, ConfigError> {
+        match &self.source {
+            ConfigSource::File(path) => Ok(read_raw_config_file(path)?.libraries),
+            ConfigSource::SingleRepo(path) => Ok(single_library(path)),
+        }
+    }
+
+    pub(crate) fn resolve_library_path(&self, path: &Path) -> PathBuf {
+        match &self.source {
+            ConfigSource::File(config) => config_base(config).join(path),
+            ConfigSource::SingleRepo(_) => path.to_path_buf(),
+        }
+    }
+
+    pub fn save_libraries(
+        &self,
+        mut libraries: Vec<LibraryConfig>,
+    ) -> Result<Vec<LibraryConfig>, ConfigError> {
+        let ConfigSource::File(path) = &self.source else {
+            return Err(ConfigError::ReadOnly);
+        };
+        validate_libraries(&mut libraries)?;
+        let mut file = read_raw_config_file(path)?;
+        file.libraries = libraries.clone();
+        let content = toml::to_string_pretty(&file).map_err(|_| ConfigError::SerializeFile)?;
+        replace_config(path, content.as_bytes())
+            .map_err(|error| ConfigError::WriteFile(path.clone(), error))?;
+        expand_library_paths(config_base(path), &mut libraries);
+        Ok(libraries)
     }
 }
 
@@ -198,27 +247,63 @@ fn single_library(path: &Path) -> Vec<LibraryConfig> {
     }]
 }
 
-fn read_config_file(path: &Path) -> Result<FileConfig, ConfigError> {
+fn read_raw_config_file(path: &Path) -> Result<FileConfig, ConfigError> {
     let contents =
         fs::read_to_string(path).map_err(|error| ConfigError::ReadFile(path.into(), error))?;
-    let mut file: FileConfig = toml::from_str(&contents)
-        .map_err(|error| ConfigError::ParseFile(path.into(), Box::new(error)))?;
+    // TOML diagnostics can contain the source line with the admin token.
+    toml::from_str(&contents)
+        .map_err(|error| ConfigError::ParseFile(path.into(), error.span().map(|span| span.start)))
+}
+
+fn read_config_file(path: &Path) -> Result<(FileConfig, Option<SocketAddr>), ConfigError> {
+    let mut file = read_raw_config_file(path)?;
+    let listen = parse_listen(file.listen.as_deref()).map_err(ConfigError::InvalidListen)?;
     validate_libraries(&mut file.libraries)?;
 
-    let base = path
-        .parent()
-        .expect("absolute config file path has a parent");
-    for library in &mut file.libraries {
-        for library_path in &mut library.paths {
-            *library_path = base.join(&*library_path);
-        }
-    }
+    let base = config_base(path);
+    expand_library_paths(base, &mut file.libraries);
     file.data_dir = file
         .data_dir
         .filter(|path| !path_is_blank(path))
         .map(|path| base.join(path));
     file.admin_token = file.admin_token.filter(|token| !token.trim().is_empty());
-    Ok(file)
+    Ok((file, listen))
+}
+
+fn config_base(path: &Path) -> &Path {
+    path.parent()
+        .expect("absolute config file path has a parent")
+}
+
+fn expand_library_paths(base: &Path, libraries: &mut [LibraryConfig]) {
+    for library in libraries {
+        for path in &mut library.paths {
+            *path = base.join(&*path);
+        }
+    }
+}
+
+fn replace_config(path: &Path, contents: &[u8]) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let mut temp = path.as_os_str().to_owned();
+    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    temp.push(format!(".{}.{sequence}.tmp", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp)?;
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    // rename replaces an existing file on Windows too. Keep the original until the swap.
+    let result = written.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 fn validate_libraries(libraries: &mut [LibraryConfig]) -> Result<(), ConfigError> {
@@ -246,14 +331,7 @@ fn validate_libraries(libraries: &mut [LibraryConfig]) -> Result<(), ConfigError
         if library.paths.iter().any(|path| path_is_blank(path)) {
             return Err(ConfigError::BlankLibraryPath(library.id.clone()));
         }
-        let mut paths = HashSet::new();
-        library.paths.retain(|path| {
-            let unique = paths.insert(path.as_os_str().to_os_string());
-            if !unique {
-                tracing::warn!(library_id = %library.id, path = %path.display(), "duplicate library path");
-            }
-            unique
-        });
+        dedup_library_paths(&library.id, &mut library.paths);
     }
     Ok(())
 }
@@ -508,5 +586,109 @@ paths = ["indie"]
             config.reload_libraries(),
             Err(ConfigError::ParseFile(..))
         ));
+    }
+
+    #[test]
+    fn save_libraries_preserves_raw_startup_fields_and_resolves_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        for (listen, data_dir, token) in [
+            ("[0:0:0:0:0:0:0:1]:9001", "./file-data", " fixture-secret "),
+            ("  ", "  ", "  "),
+        ] {
+            let path = write_config(
+                &dir,
+                &format!("listen = {listen:?}\ndata_dir = {data_dir:?}\nadmin_token = {token:?}\n{LIBRARY}"),
+            );
+            let config = load_from_cli(CliArgs {
+                config: Some(path.clone()),
+                listen: Some("127.0.0.1:9002".into()),
+                data_dir: Some(dir.path().join("override")),
+                admin_token: Some("override-token".into()),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(config.config_mode(), "file");
+            assert!(config.is_writable());
+            let mut libraries = config.read_raw_libraries().unwrap();
+            assert_eq!(
+                libraries[0].paths,
+                [PathBuf::from("games"), "other".into(), "games".into()]
+            );
+            libraries[0].name = "Updated".into();
+            let resolved = config.save_libraries(libraries).unwrap();
+            let saved = read_raw_config_file(&path).unwrap();
+            assert_eq!(saved.listen.as_deref(), Some(listen));
+            assert_eq!(saved.data_dir.as_deref(), Some(Path::new(data_dir)));
+            assert!(saved.admin_token.as_deref() == Some(token));
+            assert_eq!(saved.libraries[0].name, "Updated");
+            assert_eq!(
+                saved.libraries[0].paths,
+                [PathBuf::from("games"), "other".into()]
+            );
+            assert_eq!(
+                resolved[0].paths,
+                [dir.path().join("games"), dir.path().join("other")]
+            );
+            assert_eq!(config.reload_libraries().unwrap(), resolved);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn save_libraries_rejects_single_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = load_from_cli(CliArgs {
+            repo_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(config.config_mode(), "single_repo");
+        assert!(!config.is_writable());
+        let libraries = config.read_raw_libraries().unwrap();
+        assert_eq!(libraries, single_library(dir.path()));
+        assert!(matches!(
+            config.save_libraries(libraries),
+            Err(ConfigError::ReadOnly)
+        ));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn validation_failure_leaves_config_file_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(&dir, LIBRARY);
+        let config = load_file(path.clone()).unwrap();
+        let mut libraries = config.read_raw_libraries().unwrap();
+        libraries[0].paths.push("  ".into());
+        assert!(matches!(
+            config.save_libraries(libraries),
+            Err(ConfigError::BlankLibraryPath(_))
+        ));
+        assert_eq!(fs::read_to_string(path).unwrap(), LIBRARY);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_replacement_removes_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("arcadock.toml");
+        fs::create_dir(&target).unwrap();
+        assert!(replace_config(&target, b"fixture").is_err());
+        assert!(target.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn parse_errors_do_not_display_admin_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(&dir, "admin_token = 'fixture-secret' junk");
+        let error = read_raw_config_file(&path).err().unwrap();
+        for message in [
+            error.to_string(),
+            error.public_message(),
+            format!("{error:?}"),
+        ] {
+            assert!(!message.contains("fixture-secret"));
+        }
     }
 }

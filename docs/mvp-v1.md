@@ -22,13 +22,13 @@
 ### 1.3 Out-of-Scope（明确延后）
 
 - 插件化多源刮削体系（参考 Jellyfin 思路、基于 Lua 脚本插件拉取元数据与封面并写入 `data/meta/`，延后至 Phase 2）。
-- 本地桌面/Steam Deck 客户端程序（延后至 Phase 3）。
-- 自动写入 Steam `shortcuts.vdf`、`grid/` 与 Proton `config.vdf`（延后至 Phase 3；本版仅在 `meta.json` 保留兼容字段并在 Web 端提供复制辅助）。
-- 预先打包的压缩包归档源支持（如 `.tar.zst` / `.zip` 作为游戏源形态，架构预留 `source_kind` 扩展，延后至 Phase 4）。
+- 本地桌面/Steam Deck 客户端程序（延后至 Phase 4）。
+- 自动写入 Steam `shortcuts.vdf`、`grid/` 与 Proton `config.vdf`（延后至 Phase 4；本版仅在 `meta.json` 保留兼容字段并在 Web 端提供复制辅助）。
+- 预先打包的压缩包归档源支持（如 `.tar.zst` / `.zip` 作为游戏源形态，架构预留 `source_kind` 扩展，延后至 Phase 3）。
 - Web 端上传游戏本体或修改游戏源目录文件（仅允许通过管理接口对独立的 `<data_dir>/meta/<item_id>/` 进行元数据与封面人工修正）。
-- 类似 Jellyfin 的私有轻量化用户与游戏库权限控制（仅超管可访问控制台、按用户分配不同游戏库访问权限，延后至 Phase 4；本版 MVP 仅以单一 `ARCADOCK_ADMIN_TOKEN` 保护管理接口）。
+- 类似 Jellyfin 的私有轻量化用户与游戏库权限控制（仅超管可访问控制台、按用户分配不同游戏库访问权限，延后至 Phase 3；本版 MVP 仅以单一 `ARCADOCK_ADMIN_TOKEN` 保护管理接口）。
 - 数据库、HTTPS 证书签发（外网访问交由用户反向代理处理）。
-- 游戏版本升级保护、卸载清理，以及其他平台（主机/掌机等）游戏 ROM 托管规范与模拟器元数据适配（延后至 Phase 4）。
+- 游戏版本升级保护、卸载清理，以及其他平台（主机/掌机等）游戏 ROM 托管规范与模拟器元数据适配（延后至 Phase 3）。
 
 ---
 
@@ -149,7 +149,7 @@ paths = [
 
 ### 3.3 `meta.json` v1 Schema 定义
 
-`meta.json` 为**完全可选的渐进增强文件**（移除用户主键 `id`），面向 Phase 1 展示、Phase 2 Lua 刮削落盘与 Phase 3 客户端侧载统一设计：
+`meta.json` 为**完全可选的渐进增强文件**（移除用户主键 `id`），面向 Phase 1 展示、Phase 2 Lua 刮削落盘与 Phase 4 客户端侧载统一设计：
 
 | 字段路径 | 类型 | 必填 | 说明与约束 |
 | --- | --- | --- | --- |
@@ -323,7 +323,7 @@ paths = [
 
 - **顶部视觉与基础信息**：优先展示 `hero` 背景图与 `logo`（缺失时平滑降级为纯色背景 + 文本标题），展示所属游戏库、文件夹名、版本、总大小与文件数、标签与简介。
 - **一键流式下载**：直链 `/api/v1/games/{id}/download`，触发服务端实时流式无压缩 ZIP64 打包下载。
-- **手动配置辅助卡片**（面向尚未推出 Phase 3 客户端时的 Steam 手动入库）：
+- **手动配置辅助卡片**（面向尚未推出 Phase 4 客户端时的 Steam 手动入库）：
   - 展示该游戏对应的 `item_id`（便于手动往 `data/meta/<item_id>/` 补齐元数据或封面）；
   - 一键复制 `launch.exe`（及 `working_dir`）；
   - 一键复制自动拼装好的 Proton `LaunchOptions`（拼装规则：`<KEY=VAL ...> %command% <launch.args>`；若 `steam.proton.launch_options` 非空则直接展示其值，同时展示推荐 `steam.proton.tool`）；

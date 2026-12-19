@@ -17,10 +17,10 @@ button, .button { border: 1px solid var(--control-border); background: var(--con
 :root[data-theme=light] button, :root[data-theme=light] .button { box-shadow: inset 0 -1px 0 var(--control-highlight); }
 button:active, .button:active { box-shadow: none; background: var(--control-pressed); }
 input:not([type=checkbox]), textarea, select, .search { border: 1px solid var(--control-border); border-bottom: 1px solid var(--control-highlight); }
-input:not([type=checkbox]):focus, textarea:focus, select:focus, .search:focus-within { outline: none; border-bottom: 2px solid var(--accent); }
+input:not([type=checkbox]):focus, textarea:focus, select:focus, .search:focus-within { outline: none; box-shadow: inset 0 -2px 0 var(--accent); }
 .search input, .search input:focus { border: 0; }
 .drawer-overlay { background: rgba(0, 0, 0, .38); }
-.drawer, .toast {
+.drawer, .toast, .modal-surface {
   position: relative; isolation: isolate; background: var(--acrylic-bg);
   backdrop-filter: blur(30px) saturate(180%); border: 1px solid var(--stroke-subtle);
   box-shadow: inset 0 1px 0 var(--stroke-elevation), var(--shadow);
@@ -29,5 +29,5 @@ input:not([type=checkbox]):focus, textarea:focus, select:focus, .search:focus-wi
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8'%3E%3Cpath fill='%23000' fill-opacity='.03' d='M0 0h1v1H0zm4 1h1v1H4zM2 3h1v1H2zm5 1h1v1H7zM1 6h1v1H1zm4 1h1v1H4z'/%3E%3Cpath fill='%23fff' fill-opacity='.03' d='M2 1h1v1H2zm4 2h1v1H6zM0 4h1v1H0zm3 1h1v1H3zm4 2h1v1H7z'/%3E%3C/svg%3E");
 }
 .drawer::before, .toast::before, .drawer::after, .toast::after { content: none; }
-@supports not (backdrop-filter: blur(1px)) { .drawer, .toast { background: var(--acrylic-fallback); background-image: none; } }
-@media (prefers-reduced-transparency: reduce) { .drawer, .toast { background: var(--acrylic-fallback); background-image: none; backdrop-filter: none; } }
+@supports not (backdrop-filter: blur(1px)) { .drawer, .toast, .modal-surface { background: var(--acrylic-fallback); background-image: none; } }
+@media (prefers-reduced-transparency: reduce) { .drawer, .toast, .modal-surface { background: var(--acrylic-fallback); background-image: none; backdrop-filter: none; } }
