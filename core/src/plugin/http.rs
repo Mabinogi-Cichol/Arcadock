@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,12 +38,13 @@ pub struct PluginHttpClient {
     allowed_hosts: Vec<String>,
     timeout: Duration,
     direct: bool,
+    transient_status: Arc<AtomicU16>,
     #[cfg(test)]
     pub(super) mock: Option<MockTransport>,
 }
 
 #[cfg(test)]
-type MockTransport = fn(&str, &str, HttpOptions) -> Result<HttpResponse, &'static str>;
+pub(crate) type MockTransport = fn(&str, &str, HttpOptions) -> Result<HttpResponse, &'static str>;
 
 impl PluginHttpClient {
     pub fn new(
@@ -68,6 +70,7 @@ impl PluginHttpClient {
             allowed_hosts,
             timeout,
             direct,
+            transient_status: Arc::default(),
             #[cfg(test)]
             mock: None,
         })
@@ -81,12 +84,16 @@ impl PluginHttpClient {
     ) -> Result<HttpResponse, &'static str> {
         #[cfg(test)]
         if let Some(mock) = self.mock {
-            return mock(method, url, options);
+            let response = mock(method, url, options)?;
+            self.record_status(response.status);
+            return Ok(response);
         }
         let method = Method::from_bytes(method.as_bytes()).map_err(|_| "invalid HTTP method")?;
         let response = self.request(method, url, options).await?;
+        let status = response.status().as_u16();
+        self.record_status(status);
         Ok(HttpResponse {
-            status: response.status().as_u16(),
+            status,
             headers: response.headers().clone(),
             body: read_body(response, MAX_BODY_BYTES).await?,
         })
@@ -107,12 +114,24 @@ impl PluginHttpClient {
         let response = self
             .request(Method::GET, url, HttpOptions::default())
             .await?;
+        self.record_status(response.status().as_u16());
         if !response.status().is_success() {
             return Err("image request returned an unsuccessful HTTP status");
         }
         let body = read_body(response, MAX_IMAGE_BYTES).await?;
         let extension = image_extension(&body).ok_or("unsupported image format")?;
         Ok((body, extension))
+    }
+
+    fn record_status(&self, status: u16) {
+        if status == 429 || (500..600).contains(&status) {
+            self.transient_status.store(status, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn take_transient_status(&self) -> Option<u16> {
+        let status = self.transient_status.swap(0, Ordering::Relaxed);
+        (status != 0).then_some(status)
     }
 
     async fn request(

@@ -25,9 +25,14 @@ use crate::auth::{
 };
 use crate::catalog::{self, AssetSlot, Catalog, GameRecord, LibrarySnapshot, RawMetaFile};
 use crate::config::{
-    dedup_library_paths, validate_scan_config, AppConfig, ConfigError, LibraryConfig, ScanConfig,
+    dedup_library_paths, validate_scan_config, validate_scraper_config, AppConfig, ConfigError,
+    LibraryConfig, ScanConfig, ScrapeMode, ScraperConfig,
 };
 use crate::distribution::{self, ZipLimits};
+use crate::plugin::{
+    jobs::ScrapeJobManager, run_local, runtime::FetchRequest, settings::NetworkSettings,
+    ScraperManager, SettingsError,
+};
 
 const SESSION_COOKIE_NAME: &str = "arcadock_session";
 const REMEMBER_ME_MAX_AGE_SECS: u64 = 34_560_000;
@@ -121,6 +126,8 @@ pub struct AppState {
     pub config: Arc<AppConfig>,
     pub catalog: Arc<RwLock<Catalog>>,
     pub auth: Arc<AuthStore>,
+    pub scraper: Arc<ScraperManager>,
+    pub scrape_jobs: Arc<ScrapeJobManager>,
     pub rescan_lock: Arc<Mutex<()>>,
     pub scanning_libraries: Arc<RwLock<BTreeSet<String>>>,
     admin_digest: Option<[u8; 32]>,
@@ -133,9 +140,16 @@ impl AppState {
             .as_deref()
             .filter(|token| !token.trim().is_empty())
             .map(|token| Sha256::digest(token).into());
+        let catalog = Arc::new(RwLock::new(catalog));
+        let scraper = Arc::new(ScraperManager::new(
+            config.data_dir.clone(),
+            catalog.clone(),
+        ));
         Self {
             config,
-            catalog: Arc::new(RwLock::new(catalog)),
+            catalog,
+            scraper,
+            scrape_jobs: Arc::default(),
             auth,
             rescan_lock: Arc::new(Mutex::new(())),
             scanning_libraries: Arc::new(RwLock::new(BTreeSet::new())),
@@ -281,6 +295,33 @@ pub fn api_router(state: AppState) -> Router {
             "/api/v1/admin/users/{id}/reset-password",
             post(admin_reset_user_password),
         )
+        .route("/api/v1/admin/plugins", get(admin_plugins))
+        .route("/api/v1/admin/plugins/settings", put(update_plugin_network))
+        .route("/api/v1/admin/plugins/{id}", put(update_plugin))
+        .route("/api/v1/admin/plugins/{id}/test", post(test_plugin))
+        .route("/api/v1/admin/plugins/reload", post(reload_plugins))
+        .route(
+            "/api/v1/admin/games/{id}/scrape/search",
+            post(search_scraper_game),
+        )
+        .route(
+            "/api/v1/admin/games/{id}/scrape/apply",
+            post(apply_scraper_game),
+        )
+        .route(
+            "/api/v1/admin/games/{id}/scrape/auto",
+            post(auto_scraper_game),
+        )
+        .route(
+            "/api/v1/admin/libraries/{id}/scrape",
+            post(start_scrape_job),
+        )
+        .route("/api/v1/admin/scrape/jobs", get(list_scrape_jobs))
+        .route("/api/v1/admin/scrape/jobs/{job_id}", get(get_scrape_job))
+        .route(
+            "/api/v1/admin/scrape/jobs/{job_id}/cancel",
+            post(cancel_scrape_job),
+        )
         .route_layer(middleware::from_fn(require_admin))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
@@ -296,6 +337,9 @@ pub(crate) enum ApiError {
     NotFound(&'static str),
     BadQuery,
     BadRequest(&'static str),
+    Conflict(&'static str),
+    ScrapeFailed,
+    InvalidScraperConfig(String),
     Internal,
     Unauthorized,
     Forbidden,
@@ -357,6 +401,17 @@ impl IntoResponse for ApiError {
                 "invalid games query",
             ),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", message),
+            Self::Conflict(message) => (StatusCode::CONFLICT, "CONFLICT", message),
+            Self::ScrapeFailed => (
+                StatusCode::BAD_GATEWAY,
+                "SCRAPE_FAILED",
+                "plugin operation failed",
+            ),
+            Self::InvalidScraperConfig(ref message) => (
+                StatusCode::BAD_REQUEST,
+                "INVALID_SCRAPER_CONFIG",
+                message.as_str(),
+            ),
             Self::InvalidScanConfig(ref message) => (
                 StatusCode::BAD_REQUEST,
                 "INVALID_SCAN_CONFIG",
@@ -1498,6 +1553,350 @@ async fn admin_libraries(State(state): State<AppState>) -> Result<Response, ApiE
     .map_err(|_| ApiError::Internal)?
 }
 
+const PLUGIN_NOT_FOUND: ApiError = ApiError::NotFound("plugin not found");
+const JOB_NOT_FOUND: ApiError = ApiError::NotFound("scrape job not found");
+
+fn scrape_payload<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
+    payload
+        .map(|Json(value)| value)
+        .map_err(|_| ApiError::BadRequest("invalid scraper request"))
+}
+
+impl From<SettingsError> for ApiError {
+    fn from(error: SettingsError) -> Self {
+        match error {
+            SettingsError::UnknownPlugin => PLUGIN_NOT_FOUND,
+            SettingsError::Invalid => Self::BadRequest("invalid plugin settings"),
+            SettingsError::Save => Self::Internal,
+        }
+    }
+}
+
+async fn admin_plugins(State(state): State<AppState>) -> Response {
+    state.scraper.initialize().await;
+    json_response(state.scraper.plugin_report(true))
+}
+
+async fn update_plugin_network(
+    State(state): State<AppState>,
+    payload: Result<Json<NetworkSettings>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let network = scrape_payload(payload)?;
+    state.scraper.initialize().await;
+    let network =
+        run_local(move || async move { state.scraper.update_network_settings(network).await })
+            .await
+            .map_err(|_| ApiError::Internal)??;
+    Ok(json_response(json!({ "network": network })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdatePluginRequest {
+    enabled: Option<bool>,
+    #[serde(default)]
+    values: BTreeMap<String, Value>,
+}
+
+async fn update_plugin(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<UpdatePluginRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
+    let request = scrape_payload(payload)?;
+    state.scraper.initialize().await;
+    let settings = run_local(move || async move {
+        state
+            .scraper
+            .update_plugin_settings(&id, request.enabled, request.values)
+            .await
+    })
+    .await
+    .map_err(|_| ApiError::Internal)??;
+    Ok(json_response(json!({ "settings": settings })))
+}
+
+async fn test_plugin(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
+    state.scraper.initialize().await;
+    if !state.scraper.has_plugin(&id) {
+        return Err(PLUGIN_NOT_FOUND);
+    }
+    let started = Instant::now();
+    let result = run_local(move || async move {
+        state
+            .scraper
+            .test_plugin(&id, &ScraperConfig::default().language)
+            .await
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    let (ok, message) = match result {
+        Ok(result) => (result.ok, result.message),
+        Err(_) => (false, "plugin test failed".to_owned()),
+    };
+    Ok(json_response(
+        json!({ "ok": ok, "message": message, "duration_ms": started.elapsed().as_millis() }),
+    ))
+}
+
+async fn reload_plugins(State(state): State<AppState>) -> Result<Response, ApiError> {
+    state.scraper.initialize().await;
+    run_local(move || async move {
+        state
+            .scraper
+            .reload()
+            .await
+            .map_err(|_| ApiError::Internal)?;
+        Ok(json_response(state.scraper.plugin_report(false)))
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?
+}
+
+async fn library_scraper_config(state: &AppState, id: String) -> Result<ScraperConfig, ApiError> {
+    let config = state.config.clone();
+    tokio::task::spawn_blocking(move || {
+        config
+            .reload_libraries()
+            .map_err(|error| ApiError::ConfigReloadFailed(error.public_message()))?
+            .into_iter()
+            .find(|library| library.id == id)
+            .map(|library| library.scraper)
+            .ok_or(LIBRARY_NOT_FOUND)
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?
+}
+
+async fn game_scraper_config(state: &AppState, id: &str) -> Result<ScraperConfig, ApiError> {
+    let library_id = state
+        .read_catalog()
+        .get_game(id)
+        .ok_or(GAME_NOT_FOUND)?
+        .library_id
+        .clone();
+    library_scraper_config(state, library_id).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScrapeSearchRequest {
+    plugin_id: String,
+    query: Option<String>,
+}
+
+async fn search_scraper_game(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<ScrapeSearchRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
+    let request = scrape_payload(payload)?;
+    let config = game_scraper_config(&state, &id).await?;
+    state.scraper.initialize().await;
+    if !state.scraper.has_plugin(&request.plugin_id) {
+        return Err(PLUGIN_NOT_FOUND);
+    }
+    let result = run_local(move || async move {
+        state
+            .scraper
+            .search_game(
+                &id,
+                &request.plugin_id,
+                &config.language,
+                request.query.as_deref(),
+            )
+            .await
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?
+    .map_err(|_| ApiError::ScrapeFailed)?;
+    Ok(json_response(json!(result)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScrapeApplyRequest {
+    plugin_id: String,
+    external_id: String,
+    mode: Option<ScrapeMode>,
+    want_artwork: Option<bool>,
+}
+
+async fn apply_scraper_game(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<ScrapeApplyRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
+    let request = scrape_payload(payload)?;
+    if request.external_id.trim().is_empty() {
+        return Err(ApiError::BadRequest("external_id must not be blank"));
+    }
+    let config = game_scraper_config(&state, &id).await?;
+    state.scraper.initialize().await;
+    if !state.scraper.has_plugin(&request.plugin_id) {
+        return Err(PLUGIN_NOT_FOUND);
+    }
+    let fetch = FetchRequest {
+        id: request.external_id,
+        want_artwork: request.want_artwork.unwrap_or(true),
+        slots: AssetSlot::ALL
+            .iter()
+            .map(|slot| slot.as_str().into())
+            .collect(),
+    };
+    let result = run_local(move || async move {
+        state
+            .scraper
+            .apply_game(
+                &id,
+                &request.plugin_id,
+                &config.language,
+                &fetch,
+                request.mode.unwrap_or(config.default_mode),
+            )
+            .await
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?
+    .map_err(|_| ApiError::ScrapeFailed)?;
+    Ok(json_response(json!({
+        "game": game_details(&result.game),
+        "updated_fields": result.updated_fields,
+        "updated_assets": result.updated_assets.iter().map(|slot| slot.as_str()).collect::<Vec<_>>(),
+        "warnings": result.warnings,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScrapeAutoRequest {
+    plugin_id: Option<String>,
+    mode: Option<ScrapeMode>,
+}
+
+async fn auto_scraper_game(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<ScrapeAutoRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
+    let request = scrape_payload(payload)?;
+    let config = game_scraper_config(&state, &id).await?;
+    state.scraper.initialize().await;
+    if request
+        .plugin_id
+        .as_deref()
+        .is_some_and(|id| !state.scraper.has_plugin(id))
+    {
+        return Err(PLUGIN_NOT_FOUND);
+    }
+    let result = run_local(move || async move {
+        state
+            .scraper
+            .auto_scrape_game(&id, &config, request.plugin_id.as_deref(), request.mode)
+            .await
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    let Ok(result) = result else {
+        return Ok(json_response(
+            json!({ "status": "failed", "warnings": ["scrape failed"] }),
+        ));
+    };
+    let mut warnings = result.warnings;
+    let mut body = json!({ "status": result.status });
+    if let (Some((plugin, matched, _)), Some((_, _, last))) =
+        (result.applied.first(), result.applied.last())
+    {
+        body["plugin_id"] = json!(plugin);
+        body["matched_id"] = json!(matched);
+        body["game"] = game_details(&last.game);
+    }
+    warnings.extend(
+        result
+            .applied
+            .into_iter()
+            .flat_map(|(_, _, applied)| applied.warnings),
+    );
+    body["warnings"] = json!(warnings);
+    Ok(json_response(body))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartScrapeRequest {
+    mode: Option<ScrapeMode>,
+    plugin_ids: Option<Vec<String>>,
+}
+
+async fn start_scrape_job(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<StartScrapeRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
+    let request = scrape_payload(payload)?;
+    let mut config = library_scraper_config(&state, id.clone()).await?;
+    if !config.enabled {
+        return Err(ApiError::BadRequest(
+            "bulk scraping is disabled for this library",
+        ));
+    }
+    state.scraper.initialize().await;
+    if let Some(providers) = request.plugin_ids {
+        config.providers = providers;
+        validate_scraper_config(&id, &mut config).map_err(library_save_error)?;
+        if config
+            .providers
+            .iter()
+            .any(|id| !state.scraper.has_plugin(id))
+        {
+            return Err(PLUGIN_NOT_FOUND);
+        }
+    }
+    let item_ids = state
+        .read_catalog()
+        .games
+        .iter()
+        .filter(|game| game.library_id == id)
+        .map(|game| game.id.clone())
+        .collect();
+    let job = state
+        .scrape_jobs
+        .start_library_job(state.scraper, id, item_ids, config, request.mode)
+        .map_err(|_| ApiError::Conflict("library already has an active scrape job"))?;
+    Ok((StatusCode::ACCEPTED, json_response(json!({ "job": job }))).into_response())
+}
+
+async fn list_scrape_jobs(State(state): State<AppState>) -> Response {
+    json_response(json!({ "jobs": state.scrape_jobs.list_jobs() }))
+}
+
+async fn get_scrape_job(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
+    let job = state.scrape_jobs.get_job(&id).ok_or(JOB_NOT_FOUND)?;
+    Ok(json_response(json!({ "job": job })))
+}
+
+async fn cancel_scrape_job(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
+    let job = state.scrape_jobs.cancel_job(&id).ok_or(JOB_NOT_FOUND)?;
+    Ok(json_response(json!({ "job": job })))
+}
+
 #[derive(Deserialize)]
 struct ScanPreviewRequest {
     paths: Vec<PathBuf>,
@@ -1571,6 +1970,7 @@ fn library_rows(
                 "scanning": state.is_library_scanning(&library.id),
                 "paths": paths,
                 "scan": library.scan,
+                "scraper": library.scraper,
             })
         })
         .collect()
@@ -1585,6 +1985,7 @@ struct CreateLibraryRequest {
     paths: Vec<PathBuf>,
     #[serde(default)]
     scan: ScanConfig,
+    scraper: Option<ScraperConfig>,
 }
 
 fn generate_library_id(existing: &[LibraryConfig]) -> String {
@@ -1622,12 +2023,14 @@ async fn create_library(
         if libraries.iter().any(|lib| lib.id == id) {
             return Err(ApiError::LibraryExists);
         }
+        let mut scraper = request.scraper.unwrap_or_default();
+        validate_scraper_config(&id, &mut scraper).map_err(library_save_error)?;
         libraries.push(LibraryConfig {
             id: id.clone(),
             name: request.name,
             paths: request.paths,
             scan: request.scan,
-            scraper: crate::config::ScraperConfig::default(),
+            scraper,
         });
         Ok(LibraryChangeOp::Upsert(id))
     })
@@ -1639,6 +2042,7 @@ struct LibraryUpdate {
     name: String,
     paths: Vec<PathBuf>,
     scan: Option<ScanConfig>,
+    scraper: Option<ScraperConfig>,
 }
 
 const LIBRARY_NOT_FOUND: ApiError = ApiError::NotFound("library not found");
@@ -1654,6 +2058,10 @@ async fn update_library(
             .find(|lib| lib.id == id)
             .ok_or(LIBRARY_NOT_FOUND)?;
         let Json(update) = payload.map_err(|_| ApiError::InvalidLibrary)?;
+        if let Some(mut scraper) = update.scraper {
+            validate_scraper_config(&id, &mut scraper).map_err(library_save_error)?;
+            library.scraper = scraper;
+        }
         let mut new_paths = update.paths;
         dedup_library_paths(&id, &mut new_paths);
         let scan = update.scan.unwrap_or_else(|| library.scan.clone());
@@ -1764,6 +2172,7 @@ async fn change_libraries(
 fn library_save_error(error: ConfigError) -> ApiError {
     match error {
         ConfigError::InvalidScanConfig(message) => ApiError::InvalidScanConfig(message),
+        ConfigError::InvalidScraperConfig(message) => ApiError::InvalidScraperConfig(message),
         ConfigError::ReadOnly => ApiError::ConfigReadOnly,
         ConfigError::MissingLibraries
         | ConfigError::InvalidLibraryId(_)
@@ -2995,6 +3404,10 @@ mod tests {
         }
 
         fn router(&self, enabled: bool, single_repo: bool) -> Router {
+            crate::build_app(self.state(enabled, single_repo))
+        }
+
+        fn state(&self, enabled: bool, single_repo: bool) -> AppState {
             let config = config::load_from_cli(config::CliArgs {
                 config: (!single_repo).then(|| self.config_path.clone()),
                 repo_dir: single_repo.then(|| self.temp.path().join("repo")),
@@ -3005,7 +3418,7 @@ mod tests {
             .unwrap();
             let catalog = scan(&config.libraries, &config.data_dir);
             let auth = Arc::new(AuthStore::load(&config.data_dir).unwrap());
-            crate::build_app(AppState::new(Arc::new(config), catalog, auth))
+            AppState::new(Arc::new(config), catalog, auth)
         }
 
         fn edit_url(&self, suffix: &str) -> String {
@@ -3043,6 +3456,409 @@ mod tests {
 
     async fn assert_error(response: Response, status: StatusCode, code: &str) {
         assert_eq!(json_body(response, status).await["error"]["code"], code);
+    }
+
+    const ADMIN_PLUGINS: &str = "/api/v1/admin/plugins";
+    const SCRAPE_JOBS: &str = "/api/v1/admin/scrape/jobs";
+
+    #[tokio::test]
+    async fn scraper_routes_enforce_auth_admin_and_csrf() {
+        let fixture = Fixture::new("Scrape permissions");
+        let admin = fixture.setup_admin_cookie().await;
+        let response = request_with_cookie(
+            fixture.router(),
+            "POST",
+            "/api/v1/admin/users",
+            Some(&admin),
+            r#"{"username":"viewer","password":"viewer-password-1","role":"user","library_access":{"mode":"all","library_ids":[]}}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = request_with_cookie(
+            fixture.router(),
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            r#"{"username":"viewer","password":"viewer-password-1"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let user = cookie_pair_from_response(&response);
+        let game = format!("/api/v1/admin/games/{}/scrape", fixture.id);
+        for (method, path) in [
+            ("GET", ADMIN_PLUGINS.to_owned()),
+            ("PUT", format!("{ADMIN_PLUGINS}/settings")),
+            ("PUT", format!("{ADMIN_PLUGINS}/steam")),
+            ("POST", format!("{ADMIN_PLUGINS}/steam/test")),
+            ("POST", format!("{ADMIN_PLUGINS}/reload")),
+            ("POST", format!("{game}/search")),
+            ("POST", format!("{game}/apply")),
+            ("POST", format!("{game}/auto")),
+            ("POST", format!("{ADMIN_LIBRARIES}/pc/scrape")),
+            ("GET", SCRAPE_JOBS.to_owned()),
+            ("GET", format!("{SCRAPE_JOBS}/example")),
+            ("POST", format!("{SCRAPE_JOBS}/example/cancel")),
+        ] {
+            assert_error(
+                request_with_cookie(fixture.router(), method, &path, None, "{}").await,
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+            )
+            .await;
+            assert_error(
+                request_with_cookie(fixture.router(), method, &path, Some(&user), "{}").await,
+                StatusCode::FORBIDDEN,
+                "FORBIDDEN",
+            )
+            .await;
+            if method != "GET" {
+                let response = fixture
+                    .router()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(&path)
+                            .header(header::COOKIE, &admin)
+                            .header("sec-fetch-site", "cross-site")
+                            .body(Body::from("{}"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_error(response, StatusCode::FORBIDDEN, "CSRF_REJECTED").await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scraper_settings_redact_credentials_and_survive_reload() {
+        let fixture = AdminFixture::new();
+        let router = fixture.router(true, false);
+        let send =
+            |method, path, body| admin_request(router.clone(), method, path, Some(TOKEN), body);
+        let initial = json_body(send("GET", ADMIN_PLUGINS, "").await, StatusCode::OK).await;
+        assert_eq!(initial["plugins"][0]["manifest"]["id"], "steam");
+        assert_eq!(initial["plugins"][1]["manifest"]["id"], "vndb");
+        assert_eq!(initial["errors"], json!([]));
+        assert_eq!(initial["network"]["request_timeout_secs"], 15);
+        let network_url = "/api/v1/admin/plugins/settings";
+        for invalid in [
+            r#"{"proxy_url":"ftp://bad.example"}"#,
+            r#"{"request_timeout_secs":61}"#,
+        ] {
+            assert_error(
+                send("PUT", network_url, invalid).await,
+                StatusCode::BAD_REQUEST,
+                "BAD_REQUEST",
+            )
+            .await;
+        }
+        let network = json_body(send("PUT", network_url,
+            r#"{"proxy_url":"http://proxy-login:proxy-password@example.com:8080?auth=private","request_timeout_secs":9}"#,
+        ).await, StatusCode::OK).await;
+        assert_eq!(network["network"]["proxy_url"], "http://example.com:8080/");
+        assert_eq!(network["network"]["request_timeout_secs"], 9);
+        let settings = |value: &Value| value["settings"]["values"]["steamgriddb_api_key"].clone();
+        const STEAM: &str = "/api/v1/admin/plugins/steam";
+        for (request, has_value) in [
+            (
+                r#"{"values":{"steamgriddb_api_key":"private-steam-key"}}"#,
+                true,
+            ),
+            (r#"{"enabled":false}"#, true),
+            (
+                r#"{"enabled":true,"values":{"steamgriddb_api_key":null}}"#,
+                true,
+            ),
+        ] {
+            let result = json_body(send("PUT", STEAM, request).await, StatusCode::OK).await;
+            assert_eq!(settings(&result), json!({ "has_value": has_value }));
+            assert!(!result.to_string().contains("private-steam-key"));
+        }
+        assert_not_found(send("PUT", "/api/v1/admin/plugins/missing", "{}").await).await;
+        let reloaded = json_body(
+            send("POST", "/api/v1/admin/plugins/reload", "").await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(settings(&reloaded["plugins"][0]), json!({"has_value":true}));
+        assert_eq!(reloaded["errors"], json!([]));
+        assert!(!reloaded.to_string().contains("private-steam-key"));
+        let listing = json_body(send("GET", ADMIN_PLUGINS, "").await, StatusCode::OK).await;
+        assert_eq!(listing["network"], network["network"]);
+        let result = json_body(
+            send("PUT", STEAM, r#"{"values":{"steamgriddb_api_key":""}}"#).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(settings(&result), json!({"has_value":false}));
+    }
+
+    #[tokio::test]
+    async fn admin_libraries_validates_preserves_and_persists_scraper_config() {
+        let fixture = AdminFixture::new();
+        let router = fixture.router(true, false);
+        let send =
+            |method, path, body| admin_request(router.clone(), method, path, Some(TOKEN), body);
+        let created = json_body(
+            send(
+                "POST",
+                ADMIN_LIBRARIES,
+                r#"{
+            "id":"vn","name":"VN","paths":["repo"],
+            "scraper":{"enabled":false,"providers":["vndb","vndb"],"language":" japanese "}
+        }"#,
+            )
+            .await,
+            StatusCode::CREATED,
+        )
+        .await;
+        let expected = json!({"enabled":false, "providers":["vndb"], "language":"japanese", "default_mode":"fill_missing"});
+        assert_eq!(created["libraries"][1]["scraper"], expected);
+        assert_error(
+            send(
+                "PUT",
+                "/api/v1/admin/libraries/vn",
+                r#"{"name":"VN","paths":["repo"],"scraper":{"providers":[]}}"#,
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+            "INVALID_SCRAPER_CONFIG",
+        )
+        .await;
+        let preserve = json_body(
+            send(
+                "PUT",
+                "/api/v1/admin/libraries/vn",
+                r#"{"name":"VN renamed","paths":["repo"]}"#,
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(preserve["libraries"][1]["scraper"], expected);
+        let update = json_body(send("PUT", "/api/v1/admin/libraries/vn",
+            r#"{"name":"VN","paths":["repo"],"scraper":{"providers":["vndb","steam"],"default_mode":"replace_all"}}"#).await,
+            StatusCode::OK).await;
+        assert_eq!(
+            update["libraries"][1]["scraper"]["providers"],
+            json!(["vndb", "steam"])
+        );
+        let get = json_body(send("GET", ADMIN_LIBRARIES, "").await, StatusCode::OK).await;
+        assert_eq!(
+            get["libraries"][1]["scraper"],
+            update["libraries"][1]["scraper"]
+        );
+        assert_eq!(
+            get["libraries"][1]["scraper"]["default_mode"],
+            "replace_all"
+        );
+    }
+
+    fn scraper_override(fixture: &AdminFixture, source: &str) {
+        let dir = mkdir(&fixture.data, "plugins/steam");
+        fs::write(
+            dir.join("plugin.toml"),
+            include_str!("../../plugins/steam/plugin.toml"),
+        )
+        .unwrap();
+        fs::write(dir.join("main.lua"), source).unwrap();
+    }
+
+    fn scraper_mock_response(status: u16, body: Value) -> crate::plugin::http::HttpResponse {
+        crate::plugin::http::HttpResponse {
+            status,
+            body: body.to_string().into_bytes(),
+            headers: HeaderMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn scraper_game_search_apply_auto_and_test_use_mock_http() {
+        let fixture = AdminFixture::new();
+        let cleaned = mkdir(fixture.root.parent().unwrap(), "Moon (v1.2)");
+        let cleaned_id = compute_item_id("local", &cleaned);
+        scraper_override(
+            &fixture,
+            r#"
+            local function get(path)
+                local response = arcadock.http.get("https://store.steampowered.com/" .. path)
+                return arcadock.json.decode(response.body)
+            end
+            return {
+                search = function(ctx, query)
+                    return {{id=get("search").id, title=query, subtitle=ctx.settings.steamgriddb_api_key}}
+                end,
+                fetch = function(ctx, request)
+                    return {external_id=request.id, metadata={title=get("fetch").title,
+                        summary=ctx.settings.steamgriddb_api_key}}
+                end,
+                test = function(ctx)
+                    return {ok=get("test").ok, message=ctx.settings.steamgriddb_api_key}
+                end
+            }
+        "#,
+        );
+        let state = fixture.state(true, false);
+        *state.scraper.mock.lock().unwrap() = Some(|_, url, _| {
+            Ok(scraper_mock_response(
+                200,
+                if url.ends_with("/search") {
+                    json!({"id":"123"})
+                } else if url.ends_with("/fetch") {
+                    json!({"title":"Fetched"})
+                } else {
+                    assert!(url.ends_with("/test"));
+                    json!({"ok":true})
+                },
+            ))
+        });
+        let router = crate::build_app(state);
+        let send =
+            |method, path, body| admin_request(router.clone(), method, path, Some(TOKEN), body);
+        assert_eq!(
+            send(
+                "PUT",
+                "/api/v1/admin/plugins/steam",
+                r#"{"values":{"steamgriddb_api_key":"private-test-secret"}}"#
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        let test = json_body(
+            send("POST", "/api/v1/admin/plugins/steam/test", "").await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(test["ok"], true);
+        assert_eq!(test["message"], "[redacted]");
+        assert!(test["duration_ms"].is_u64());
+
+        let search_path = format!("/api/v1/admin/games/{cleaned_id}/scrape/search");
+        let search = json_body(
+            send("POST", &search_path, r#"{"plugin_id":"steam"}"#).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(search["query"], "Moon");
+        assert_eq!(search["candidates"][0]["id"], "123");
+        assert_eq!(search["candidates"][0]["subtitle"], "[redacted]");
+        let path = fixture.edit_url("scrape/apply");
+        let apply = json_body(send("POST", &path,
+            r#"{"plugin_id":"steam","external_id":"456","mode":"replace_all","want_artwork":false}"#).await, StatusCode::OK).await;
+        assert_eq!(apply["game"]["title"], "Fetched");
+        assert_eq!(apply["game"]["summary"], "[redacted]");
+        assert_eq!(apply["game"]["external_ids"]["steam"], "456");
+        assert_eq!(apply["updated_assets"], json!([]));
+        assert!(apply["updated_fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("title")));
+        let path = format!("/api/v1/admin/games/{cleaned_id}/scrape/auto");
+        let auto = json_body(send("POST", &path, "{}").await, StatusCode::OK).await;
+        assert_eq!(auto["status"], "succeeded");
+        assert_eq!(auto["plugin_id"], "steam");
+        assert_eq!(auto["matched_id"], "123");
+        assert_eq!(auto["game"]["external_ids"]["steam"], "123");
+    }
+
+    #[tokio::test]
+    async fn scrape_jobs_retry_real_statuses_and_support_conflict_and_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+        static PHASE: AtomicUsize = AtomicUsize::new(0);
+        let fixture = AdminFixture::new();
+        scraper_override(
+            &fixture,
+            r#"
+            return {
+                search = function(ctx, query)
+                    local response = arcadock.http.get("https://store.steampowered.com/search")
+                    if response.status ~= 200 then error("source temporarily unavailable") end
+                    return {{id="123",title=query}}
+                end,
+                fetch = function(ctx, request)
+                    local response = arcadock.http.get("https://store.steampowered.com/fetch")
+                    if response.status ~= 200 then error("try again: HTTP 429") end
+                    return {external_id=request.id, metadata={title="scraped"}}
+                end,
+            }
+        "#,
+        );
+        let state = fixture.state(true, false);
+        *state.scraper.mock.lock().unwrap() = Some(|_, _, _| {
+            let attempt = ATTEMPTS.fetch_add(1, SeqCst);
+            let status = match PHASE.load(SeqCst) {
+                1 => 429,
+                2 => 503,
+                3 => 400,
+                _ if attempt == 0 => 429,
+                _ if attempt == 1 => 503,
+                _ => 200,
+            };
+            Ok(scraper_mock_response(status, json!({})))
+        });
+        let router = crate::build_app(state);
+        let send =
+            |method, path, body| admin_request(router.clone(), method, path, Some(TOKEN), body);
+        let start = "/api/v1/admin/libraries/local/scrape";
+        let created = json_body(
+            send("POST", start, r#"{"plugin_ids":["steam"]}"#).await,
+            StatusCode::ACCEPTED,
+        )
+        .await;
+        let first = created["job"]["id"].as_str().unwrap();
+        let detail = format!("{SCRAPE_JOBS}/{first}");
+        let completed = wait_for_scrape_job(&router, &detail, "completed").await;
+        assert_eq!(ATTEMPTS.load(SeqCst), 4);
+        assert_eq!(completed["items"][0]["status"], "succeeded");
+
+        PHASE.store(1, SeqCst);
+        let created = json_body(send("POST", start, "{}").await, StatusCode::ACCEPTED).await;
+        let second = created["job"]["id"].as_str().unwrap();
+        assert_error(
+            send("POST", start, "{}").await,
+            StatusCode::CONFLICT,
+            "CONFLICT",
+        )
+        .await;
+        let list = json_body(send("GET", SCRAPE_JOBS, "").await, StatusCode::OK).await;
+        assert_eq!(list["jobs"][0]["id"], second);
+        assert_eq!(list["jobs"][1]["id"], first);
+        assert!(list["jobs"][0].get("items").is_none());
+        let detail = format!("{SCRAPE_JOBS}/{second}");
+        let cancel = format!("{detail}/cancel");
+        let cancelled = json_body(send("POST", &cancel, "").await, StatusCode::OK).await;
+        assert_eq!(cancelled["job"]["id"], second);
+        let terminal = wait_for_scrape_job(&router, &detail, "cancelled").await;
+        assert!(terminal["items"].as_array().unwrap().len() <= 1);
+
+        for (phase, attempts) in [(2, 3), (3, 1)] {
+            PHASE.store(phase, SeqCst);
+            ATTEMPTS.store(0, SeqCst);
+            let created = json_body(send("POST", start, "{}").await, StatusCode::ACCEPTED).await;
+            let id = created["job"]["id"].as_str().unwrap();
+            let failed =
+                wait_for_scrape_job(&router, &format!("{SCRAPE_JOBS}/{id}"), "completed").await;
+            assert_eq!(failed["items"][0]["status"], "failed");
+            assert_eq!(ATTEMPTS.load(SeqCst), attempts);
+        }
+    }
+
+    async fn wait_for_scrape_job(router: &Router, url: &str, terminal: &str) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let response = admin_request(router.clone(), "GET", url, Some(TOKEN), "").await;
+                let body = json_body(response, StatusCode::OK).await;
+                if body["job"]["status"] == terminal {
+                    return body["job"].clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("job reached expected status")
     }
 
     #[tokio::test]

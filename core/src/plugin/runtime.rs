@@ -144,7 +144,7 @@ impl PluginRuntime {
         self.call("test", ctx, None::<&()>).await
     }
 
-    async fn call<A: Serialize, R: DeserializeOwned>(
+    async fn call<A: Serialize, R: DeserializeOwned + Serialize>(
         &self,
         hook: &str,
         ctx: &PluginContext,
@@ -192,6 +192,11 @@ impl PluginRuntime {
         match result {
             Ok(Err(error)) if !secrets.is_empty() => {
                 Err(mlua::Error::runtime(redact(&error.to_string(), &secrets)))
+            }
+            Ok(Ok(value)) if !secrets.is_empty() => {
+                let mut value = serde_json::to_value(value).map_err(mlua::Error::external)?;
+                redact_value(&mut value, &secrets);
+                serde_json::from_value(value).map_err(mlua::Error::external)
             }
             Ok(result) => result,
             Err(_) => Err(mlua::Error::runtime(TIMEOUT_MESSAGE)),
@@ -383,6 +388,20 @@ async fn lua_request(
     table.raw_set("headers", headers)?;
     table.raw_set("body", lua.create_string(&response.body)?)?;
     Ok(table)
+}
+
+fn redact_value(value: &mut serde_json::Value, secrets: &[String]) {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => *text = redact(text, secrets),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|value| redact_value(value, secrets)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|value| redact_value(value, secrets)),
+        _ => {}
+    }
 }
 
 fn redact(message: &str, secrets: &[String]) -> String {

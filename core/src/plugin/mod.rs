@@ -1,7 +1,5 @@
-// The host is connected to the server in a later stage.
-#![allow(dead_code)]
-
 pub mod http;
+pub mod jobs;
 pub mod manifest;
 pub mod runtime;
 pub mod settings;
@@ -9,18 +7,19 @@ pub mod writer;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
 
 use crate::catalog::{AssetSlot, Catalog, GameRecord};
 use crate::config::{ScrapeMode, ScraperConfig};
 
-use manifest::PluginManifest;
+use manifest::{PluginManifest, PluginSettingType};
 use runtime::{FetchRequest, PluginContext, PluginRuntime, PluginTestResult, SearchCandidate};
 use settings::{NetworkSettings, PluginSettings, PluginSettingsEntry};
 use writer::{
@@ -38,7 +37,7 @@ pub enum PluginSource {
     External,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct PluginLoadError {
     pub id: String,
     pub source: PluginSource,
@@ -46,8 +45,8 @@ pub struct PluginLoadError {
 }
 
 #[derive(Serialize)]
-pub struct PluginInfo<'a> {
-    pub manifest: &'a PluginManifest,
+pub struct PluginInfo {
+    pub manifest: PluginManifest,
     pub source: PluginSource,
     pub settings: PluginSettingsEntry,
 }
@@ -58,6 +57,7 @@ struct LoadedPlugin {
     script: String,
 }
 
+#[derive(Serialize)]
 pub struct SearchResult {
     pub query: String,
     pub candidates: Vec<SearchCandidate>,
@@ -77,32 +77,111 @@ pub struct AutoScrapeResult {
     pub status: AutoScrapeStatus,
     pub applied: Vec<(String, String, ApplyResult)>,
     pub warnings: Vec<String>,
+    pub transient_status: Option<u16>,
+}
+
+#[derive(Debug)]
+pub enum SettingsError {
+    UnknownPlugin,
+    Invalid,
+    Save,
+}
+
+#[derive(Debug)]
+pub struct ScrapeError {
+    pub transient_status: Option<u16>,
+}
+
+impl From<String> for ScrapeError {
+    fn from(_: String) -> Self {
+        Self {
+            transient_status: None,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct PluginRegistry {
+    plugins: BTreeMap<String, Arc<LoadedPlugin>>,
+    settings: PluginSettings,
+    errors: Vec<PluginLoadError>,
+}
+
+impl PluginRegistry {
+    fn plugin(&self, id: &str) -> Result<&LoadedPlugin, String> {
+        self.plugins
+            .get(id)
+            .map(Arc::as_ref)
+            .ok_or_else(|| format!("unknown plugin {id:?}"))
+    }
+}
+
+// Lua futures are local to the blocking worker. HTTP and timers still use the server runtime.
+pub async fn run_local<F, Fut, T>(operation: F) -> Result<T, tokio::task::JoinError>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = T>,
+    T: Send + 'static,
+{
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || handle.block_on(operation())).await
 }
 
 pub struct ScraperManager {
     data_dir: PathBuf,
     catalog: Arc<RwLock<Catalog>>,
-    plugins: BTreeMap<String, LoadedPlugin>,
-    settings: PluginSettings,
-    errors: Vec<PluginLoadError>,
+    registry: RwLock<Arc<PluginRegistry>>,
+    mutation: AsyncMutex<()>,
+    initialized: OnceCell<()>,
+    #[cfg(test)]
+    pub(crate) mock: Mutex<Option<http::MockTransport>>,
     item_locks: Mutex<BTreeMap<String, Weak<AsyncMutex<()>>>>,
 }
 
 impl ScraperManager {
-    pub async fn load(data_dir: PathBuf, catalog: Arc<RwLock<Catalog>>) -> io::Result<Self> {
-        let mut manager = Self {
+    pub fn new(data_dir: PathBuf, catalog: Arc<RwLock<Catalog>>) -> Self {
+        Self {
             data_dir,
             catalog,
-            plugins: BTreeMap::new(),
-            settings: PluginSettings::default(),
-            errors: Vec::new(),
+            registry: RwLock::default(),
+            mutation: AsyncMutex::default(),
+            initialized: OnceCell::new(),
             item_locks: Mutex::default(),
-        };
+            #[cfg(test)]
+            mock: Mutex::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn load(data_dir: PathBuf, catalog: Arc<RwLock<Catalog>>) -> io::Result<Self> {
+        let manager = Self::new(data_dir, catalog);
         manager.reload().await?;
         Ok(manager)
     }
 
-    pub async fn reload(&mut self) -> io::Result<()> {
+    pub async fn initialize(self: &Arc<Self>) {
+        self.initialized
+            .get_or_init(|| async {
+                let manager = self.clone();
+                if !matches!(
+                    run_local(move || async move { manager.reload().await }).await,
+                    Ok(Ok(()))
+                ) {
+                    tracing::error!("cannot load scraper plugins");
+                }
+            })
+            .await;
+    }
+
+    fn registry(&self) -> Arc<PluginRegistry> {
+        self.registry
+            .read()
+            .expect("plugin registry poisoned")
+            .clone()
+    }
+
+    pub async fn reload(&self) -> io::Result<()> {
+        let _guard = self.mutation.lock().await;
         let mut plugins = BTreeMap::new();
         let mut errors = Vec::new();
         let (external, settings) = match external_root(&self.data_dir) {
@@ -174,14 +253,16 @@ impl ScraperManager {
                 .await;
             }
         }
-        self.plugins = plugins;
-        self.settings = settings;
-        self.errors = errors;
+        *self.registry.write().expect("plugin registry poisoned") = Arc::new(PluginRegistry {
+            plugins,
+            settings,
+            errors,
+        });
         Ok(())
     }
 
     async fn register(
-        plugins: &mut BTreeMap<String, LoadedPlugin>,
+        plugins: &mut BTreeMap<String, Arc<LoadedPlugin>>,
         errors: &mut Vec<PluginLoadError>,
         settings: &PluginSettings,
         id: String,
@@ -195,7 +276,7 @@ impl ScraperManager {
             runtime
                 .validate_script()
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|_| "invalid plugin script")?;
             Ok(LoadedPlugin {
                 manifest,
                 source,
@@ -205,7 +286,7 @@ impl ScraperManager {
         .await;
         match result {
             Ok(plugin) => {
-                plugins.insert(id, plugin);
+                plugins.insert(id, Arc::new(plugin));
             }
             Err(message) => errors.push(PluginLoadError {
                 id,
@@ -215,58 +296,99 @@ impl ScraperManager {
         }
     }
 
-    pub fn list_plugins(&self) -> Vec<PluginInfo<'_>> {
-        self.plugins
+    fn plugin_info(registry: &PluginRegistry, plugin: &LoadedPlugin) -> PluginInfo {
+        let mut manifest = plugin.manifest.clone();
+        for schema in &mut manifest.settings {
+            if schema.kind == PluginSettingType::Secret {
+                schema.default = None;
+                schema.options.clear();
+            }
+        }
+        PluginInfo {
+            manifest,
+            source: plugin.source,
+            settings: registry.settings.redacted_plugin(&plugin.manifest),
+        }
+    }
+
+    fn plugin_list(registry: &PluginRegistry) -> Vec<PluginInfo> {
+        registry
+            .plugins
             .values()
-            .map(|plugin| PluginInfo {
-                manifest: &plugin.manifest,
-                source: plugin.source,
-                settings: self.settings.redacted_plugin(&plugin.manifest),
-            })
+            .map(|plugin| Self::plugin_info(registry, plugin))
             .collect()
     }
 
-    pub fn load_errors(&self) -> &[PluginLoadError] {
-        &self.errors
+    pub fn plugin_report(&self, include_network: bool) -> Value {
+        let registry = self.registry();
+        let mut report = serde_json::json!({
+            "plugins": Self::plugin_list(&registry),
+            "errors": registry.errors,
+        });
+        if include_network {
+            report["network"] = serde_json::json!(registry.settings.network().redacted());
+        }
+        report
     }
 
-    pub fn get_settings(&self) -> &NetworkSettings {
-        self.settings.network()
+    #[cfg(test)]
+    fn list_plugins(&self) -> Vec<PluginInfo> {
+        Self::plugin_list(&self.registry())
     }
 
-    pub fn update_network_settings(&mut self, network: NetworkSettings) -> Result<(), String> {
-        let mut settings = self.settings.clone();
-        settings.update_network(network)?;
-        self.save_settings(settings)
+    #[cfg(test)]
+    fn load_errors(&self) -> Vec<PluginLoadError> {
+        self.registry().errors.clone()
     }
 
-    pub fn update_plugin_settings(
-        &mut self,
+    pub fn has_plugin(&self, id: &str) -> bool {
+        self.registry().plugins.contains_key(id)
+    }
+
+    pub async fn update_network_settings(
+        &self,
+        network: NetworkSettings,
+    ) -> Result<NetworkSettings, SettingsError> {
+        let _guard = self.mutation.lock().await;
+        let mut registry = (*self.registry()).clone();
+        registry
+            .settings
+            .update_network(network)
+            .map_err(|_| SettingsError::Invalid)?;
+        let public = registry.settings.network().redacted();
+        self.save_settings(registry)?;
+        Ok(public)
+    }
+
+    pub async fn update_plugin_settings(
+        &self,
         id: &str,
         enabled: Option<bool>,
         values: BTreeMap<String, Value>,
-    ) -> Result<PluginSettingsEntry, String> {
-        let manifest = &self.plugin(id)?.manifest;
-        let mut settings = self.settings.clone();
-        settings.update_plugin(manifest, enabled, values)?;
-        let redacted = settings.redacted_plugin(manifest);
-        self.save_settings(settings)?;
+    ) -> Result<PluginSettingsEntry, SettingsError> {
+        let _guard = self.mutation.lock().await;
+        let mut registry = (*self.registry()).clone();
+        let plugin = registry
+            .plugins
+            .get(id)
+            .ok_or(SettingsError::UnknownPlugin)?;
+        registry
+            .settings
+            .update_plugin(&plugin.manifest, enabled, values)
+            .map_err(|_| SettingsError::Invalid)?;
+        let redacted = registry.settings.redacted_plugin(&plugin.manifest);
+        self.save_settings(registry)?;
         Ok(redacted)
     }
 
-    fn save_settings(&mut self, settings: PluginSettings) -> Result<(), String> {
-        external_root(&self.data_dir).map_err(|error| error.to_string())?;
-        settings
+    fn save_settings(&self, registry: PluginRegistry) -> Result<(), SettingsError> {
+        external_root(&self.data_dir).map_err(|_| SettingsError::Save)?;
+        registry
+            .settings
             .save(&self.data_dir)
-            .map_err(|error| error.to_string())?;
-        self.settings = settings;
+            .map_err(|_| SettingsError::Save)?;
+        *self.registry.write().expect("plugin registry poisoned") = Arc::new(registry);
         Ok(())
-    }
-
-    fn plugin(&self, id: &str) -> Result<&LoadedPlugin, String> {
-        self.plugins
-            .get(id)
-            .ok_or_else(|| format!("unknown plugin {id:?}"))
     }
 
     fn game(&self, id: &str) -> Result<GameRecord, String> {
@@ -280,20 +402,27 @@ impl ScraperManager {
 
     fn invocation(
         &self,
+        registry: &PluginRegistry,
         plugin: &LoadedPlugin,
         language: &str,
         external_ids: BTreeMap<String, String>,
         require_enabled: bool,
     ) -> Result<(PluginRuntime, PluginContext), String> {
-        let settings = self.settings.effective_plugin(&plugin.manifest);
+        let settings = registry.settings.effective_plugin(&plugin.manifest);
         if require_enabled && !settings.enabled {
             return Err(format!("plugin {:?} is disabled", plugin.manifest.id));
         }
         let runtime = PluginRuntime::new(
             &plugin.manifest,
             plugin.script.clone(),
-            self.settings.network(),
+            registry.settings.network(),
         )?;
+        #[cfg(test)]
+        let runtime = {
+            let mut runtime = runtime;
+            runtime.http.mock = *self.mock.lock().unwrap();
+            runtime
+        };
         let ctx = PluginContext {
             language: language.into(),
             settings: settings.values,
@@ -319,7 +448,14 @@ impl ScraperManager {
     }
 
     pub async fn test_plugin(&self, id: &str, language: &str) -> Result<PluginTestResult, String> {
-        let (runtime, ctx) = self.invocation(self.plugin(id)?, language, BTreeMap::new(), false)?;
+        let registry = self.registry();
+        let (runtime, ctx) = self.invocation(
+            &registry,
+            registry.plugin(id)?,
+            language,
+            BTreeMap::new(),
+            false,
+        )?;
         runtime
             .call_test(&ctx)
             .await
@@ -338,8 +474,14 @@ impl ScraperManager {
             .map(str::trim)
             .filter(|query| !query.is_empty())
             .map_or_else(|| clean_search_query(&game.folder_name), str::to_owned);
-        let (runtime, ctx) =
-            self.invocation(self.plugin(id)?, language, game.external_ids, true)?;
+        let registry = self.registry();
+        let (runtime, ctx) = self.invocation(
+            &registry,
+            registry.plugin(id)?,
+            language,
+            game.external_ids,
+            true,
+        )?;
         let candidates = runtime
             .call_search(&ctx, &query)
             .await
@@ -357,10 +499,14 @@ impl ScraperManager {
     ) -> Result<ApplyResult, String> {
         let _guard = self.lock_item(item_id).await;
         let game = self.game(item_id)?;
-        let plugin = self.plugin(id)?;
-        let (runtime, ctx) = self.invocation(plugin, language, game.external_ids, true)?;
+        let registry = self.registry();
+        let plugin = registry.plugin(id)?;
+        let (runtime, ctx) =
+            self.invocation(&registry, plugin, language, game.external_ids, true)?;
         self.apply(item_id, plugin, &runtime, &ctx, request, mode)
             .await
+            .map(|(applied, _)| applied)
+            .map_err(|_| "plugin could not apply metadata".into())
     }
 
     async fn apply(
@@ -371,15 +517,18 @@ impl ScraperManager {
         ctx: &PluginContext,
         request: &FetchRequest,
         mode: ScrapeMode,
-    ) -> Result<ApplyResult, String> {
+    ) -> Result<(ApplyResult, Option<u16>), ScrapeError> {
         let mut payload = runtime
             .call_fetch(ctx, request)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|_| ScrapeError {
+                transient_status: runtime.http.take_transient_status(),
+            })?;
+        runtime.http.take_transient_status();
         payload
             .assets
             .retain(|slot, _| request.want_artwork && request.slots.contains(slot));
-        merge_and_write_meta(
+        let applied = merge_and_write_meta(
             &self.data_dir,
             &self.catalog,
             item_id,
@@ -389,7 +538,14 @@ impl ScraperManager {
             &runtime.http,
         )
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|_| ScrapeError {
+            transient_status: None,
+        })?;
+        let status = runtime
+            .http
+            .take_transient_status()
+            .filter(|_| !applied.warnings.is_empty());
+        Ok((applied, status))
     }
 
     pub async fn auto_scrape_game(
@@ -398,7 +554,7 @@ impl ScraperManager {
         config: &ScraperConfig,
         plugin_id: Option<&str>,
         mode: Option<ScrapeMode>,
-    ) -> Result<AutoScrapeResult, String> {
+    ) -> Result<AutoScrapeResult, ScrapeError> {
         let _guard = self.lock_item(item_id).await;
         let mut game = self.game(item_id)?;
         let query = clean_search_query(&game.folder_name);
@@ -407,30 +563,43 @@ impl ScraperManager {
             || config.providers.iter().map(String::as_str).collect(),
             |id| vec![id],
         );
+        let registry = self.registry();
         if let Some(id) = plugin_id {
-            self.plugin(id)?;
+            registry.plugin(id)?;
         }
         let mut result = AutoScrapeResult::default();
-        let mut searched = false;
         for id in providers {
             let applied = async {
-                let plugin = self.plugin(id)?;
-                let (runtime, ctx) =
-                    self.invocation(plugin, &config.language, game.external_ids.clone(), true)?;
+                let plugin = registry.plugin(id)?;
+                let (runtime, ctx) = self.invocation(
+                    &registry,
+                    plugin,
+                    &config.language,
+                    game.external_ids.clone(),
+                    true,
+                )?;
                 let matched = match ctx.external_ids.get(&plugin.manifest.external_id_key) {
                     Some(id) if !id.trim().is_empty() => Some(id.clone()),
                     _ => runtime
                         .call_search(&ctx, &query)
                         .await
-                        .map_err(|error| error.to_string())?
+                        .map_err(|_| ScrapeError {
+                            transient_status: runtime.http.take_transient_status(),
+                        })?
                         .into_iter()
                         .map(|candidate| (match_score(&query, &candidate.title), candidate.id))
                         .filter(|(score, _)| *score >= DEFAULT_MATCH_THRESHOLD)
                         .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
                         .map(|(_, id)| id),
                 };
+                let status = runtime.http.take_transient_status();
                 let Some(matched) = matched else {
-                    return Ok(None);
+                    return match status {
+                        Some(_) => Err(ScrapeError {
+                            transient_status: status,
+                        }),
+                        None => Ok(None),
+                    };
                 };
                 let request = FetchRequest {
                     id: matched,
@@ -440,14 +609,15 @@ impl ScraperManager {
                         .map(|slot| slot.as_str().into())
                         .collect(),
                 };
-                let applied = self
+                let (applied, status) = self
                     .apply(item_id, plugin, &runtime, &ctx, &request, mode)
                     .await?;
-                Ok::<_, String>(Some((request.id, applied)))
+                Ok::<_, ScrapeError>(Some((request.id, applied, status)))
             }
             .await;
             match applied {
-                Ok(Some((matched, applied))) => {
+                Ok(Some((matched, applied, status))) => {
+                    result.transient_status = result.transient_status.or(status);
                     result.status = AutoScrapeStatus::Succeeded;
                     game = applied.game.clone();
                     result.applied.push((id.into(), matched, applied));
@@ -455,12 +625,15 @@ impl ScraperManager {
                         break;
                     }
                 }
-                Ok(None) => searched = true,
+                Ok(None) => {}
                 Err(error) if plugin_id.is_some() => return Err(error),
-                Err(error) => result.warnings.push(format!("{id}: {error}")),
+                Err(error) => {
+                    result.transient_status = result.transient_status.or(error.transient_status);
+                    result.warnings.push(format!("{id}: scrape failed"));
+                }
             }
         }
-        if result.applied.is_empty() && !searched && !result.warnings.is_empty() {
+        if result.applied.is_empty() && !result.warnings.is_empty() {
             result.status = AutoScrapeStatus::Failed;
         }
         Ok(result)
@@ -512,14 +685,14 @@ mod tests {
     #[tokio::test]
     async fn loads_embedded_plugins_and_reloads_valid_overrides() {
         let dir = tempfile::tempdir().unwrap();
-        let mut manager = ScraperManager::load(dir.path().into(), manager_catalog())
+        let manager = ScraperManager::load(dir.path().into(), manager_catalog())
             .await
             .unwrap();
         let builtin = manager.list_plugins();
         assert!(
             manager.load_errors().is_empty(),
             "{}",
-            serde_json::to_string(manager.load_errors()).unwrap()
+            serde_json::to_string(&manager.load_errors()).unwrap()
         );
         assert_eq!(
             builtin
@@ -666,7 +839,7 @@ mod tests {
             .await
             .unwrap();
         let mut runtime = PluginRuntime::new(
-            &manager.plugin("steam").unwrap().manifest,
+            &manager.registry().plugin("steam").unwrap().manifest,
             r#"return {
                 search = function(ctx, query)
                     local url = "https://store.steampowered.com/api/storesearch/"
@@ -681,7 +854,7 @@ mod tests {
                     return {}
                 end
             }"#.into(),
-            manager.get_settings(),
+            manager.registry().settings.network(),
         ).unwrap();
         runtime.http.mock = Some(|_, _, _| Err("mock timeout"));
         let ctx = PluginContext::default();
@@ -793,9 +966,11 @@ mod tests {
         let manager = ScraperManager::load(dir.path().into(), manager_catalog())
             .await
             .unwrap();
+        let registry = manager.registry();
         let (mut runtime, mut ctx) = manager
             .invocation(
-                manager.plugin("steam").unwrap(),
+                &registry,
+                registry.plugin("steam").unwrap(),
                 "schinese",
                 BTreeMap::new(),
                 true,
@@ -915,9 +1090,11 @@ mod tests {
         let manager = ScraperManager::load(dir.path().into(), manager_catalog())
             .await
             .unwrap();
+        let registry = manager.registry();
         let (mut runtime, mut ctx) = manager
             .invocation(
-                manager.plugin("vndb").unwrap(),
+                &registry,
+                registry.plugin("vndb").unwrap(),
                 "schinese",
                 BTreeMap::new(),
                 true,

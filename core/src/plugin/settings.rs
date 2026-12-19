@@ -28,6 +28,24 @@ impl Default for NetworkSettings {
 }
 
 impl NetworkSettings {
+    pub(super) fn redacted(&self) -> Self {
+        let mut network = self.clone();
+        if let Ok(mut url) = Url::parse(&network.proxy_url) {
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                url.set_username("").expect("proxy URL has a host");
+                url.set_password(None).expect("proxy URL has a host");
+                url.set_query(None);
+                url.set_fragment(None);
+                network.proxy_url = url.to_string();
+            }
+        }
+        network
+    }
+
     pub(super) fn validate(&self) -> Result<(), &'static str> {
         if !(3..=60).contains(&self.request_timeout_secs) {
             return Err("request_timeout_secs must be between 3 and 60");
