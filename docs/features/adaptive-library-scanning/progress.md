@@ -1,0 +1,29 @@
+# 自适应游戏库目录扫描与官方结构规范施工记录
+
+> 当前状态：**待实现**
+
+## 2026-12-20
+
+### 已完成
+- 完成现状调研与案例分析：
+  - 审查 [core/src/catalog.rs](../../../core/src/catalog.rs) 与 [core/src/config.rs](../../../core/src/config.rs)，确认当前仅支持源路径固定 1 层扫描。
+  - 只读实测参考 NAS 目录 `\\NAS453Dmini\BackUp\Backup\GAL\HGame\商业游戏`（第 1 层 27 个会社目录，含单作品会社 `裸足少女`；第 2 层 212 个游戏目录直接文件数全为 0，内部由 `本体`/`原始资源`/`附加内容`/`补丁` 组成）。
+  - 调研业界工具与规范（Playnite、LaunchBox、RomM、Gameyfin、GameVault、ES-DE/RetroBat、No-Intro/Redump/TOSEC、GOG/DRM-free 离线备份实践）。
+- 吸收侧边讨论的设计修正原则：
+  - 内置 `auto` 判定规则去主观化，仅保留客观技术签名（引擎/运行态目录与直接载荷文件），不硬编码主观中英文业务词表。
+  - 将多组件游戏包布局升级为显式可选的官方规范（`use_standard_package_layout` + 自定义 `component_subdirs`），并提供复数官方推荐目录结构方案（方案 A/B/C + 通用组件规范 + 命名避坑指南）。
+- 与用户确认 3 项核心决策：
+  1. 默认扫描模式直接使用 `auto`，不保留旧库默认 `flat` 兼容负担；
+  2. 本期一次规划到位（后端引擎 + 配置持久化 + 扫描预览 API + Web 编辑器配置预览 + 前台 `category_path` 展示与筛选）；
+  3. 额外只读支持源目录手动放置的 `.arcadock-ignore` 与 `.arcadock-game` 标记文件（服务端绝不写入）；
+  4. 方案 D 游戏详情页展示各组件明细（名称、语义标签、文件数与体积），并支持通过 `GET /api/v1/games/{id}/download?component=<name>` 按组件单独流式下载；
+  5. 新增 `docs/wiki/` 面向终端用户的 Wiki 编写、首版推送至 GitHub Wiki 页及 `.github/workflows/sync-wiki.yml` 自动同步 CI。
+- 起草 [design.md](design.md) 并更新 [docs/features/README.md](../README.md) 索引；本轮未修改任何业务代码。
+
+### 待办（设计确认后执行）
+- [ ] 阶段 1：`core/src/config.rs` 新增 `ScanMode`、`ScanConfig`、`validate_scan_config` 并补齐单测。
+- [ ] 阶段 2：`core/src/catalog.rs` 实现三层扫描引擎（`auto`/`flat`/`fixed_depth`）、只读标记文件支持、`category_path` 提取、`GameComponent` 单遍统计与 `preview_library_scan` 并补齐单测。
+- [ ] 阶段 3：`core/src/api.rs` 扩展游戏 `category_path`/`components` 与 `?category=` 筛选、`?component=` 按组件单独下载、库 CRUD 读写 `scan` 配置及新增 `POST /api/v1/admin/libraries/scan-preview` 并补齐集成测试。
+- [ ] 阶段 4：`web/` 实现 `LibraryEditorDialog.vue` 扫描规则配置与预览面板，以及 `LibraryView.vue` / `GameDetailView.vue`（含组件明细与单组件下载） / `GameCard.vue` 的分类展示与筛选。
+- [ ] 阶段 5：编写 `docs/wiki/` 用户 Wiki 文档、新增 `.github/workflows/sync-wiki.yml` 并同步首版 Wiki 至 GitHub 仓库 Wiki 页。
+- [ ] 验证：`core/` 通过 `cargo fmt`、`cargo clippy`、`cargo test`；`web/` 通过 `typecheck` 与 `build`；核对 Wiki 文档与 CI 同步配置。
