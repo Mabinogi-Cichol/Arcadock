@@ -26,7 +26,8 @@ if errorlevel 1 goto :fail
 if errorlevel 1 goto :fail
 :games_ready
 echo 管理员令牌：%ARCADOCK_ADMIN_TOKEN%
-start "" /b powershell -NoProfile -WindowStyle Hidden -Command "$url = 'http://127.0.0.1:' + $env:ARCADOCK_PORT; $end = (Get-Date).AddSeconds(30); while ((Get-Date) -lt $end) { try { Invoke-WebRequest -UseBasicParsing -Uri ($url + '/api/v1/health') -TimeoutSec 1 | Out-Null; Start-Process $url; exit } catch { Start-Sleep -Milliseconds 500 } }"
+echo 服务地址：http://127.0.0.1:%ARCADOCK_PORT%（关闭此窗口或按 Ctrl+C 停止服务）
+start "" /b powershell -NoProfile -Command "$url = 'http://127.0.0.1:' + $env:ARCADOCK_PORT; $end = (Get-Date).AddSeconds(30); while ((Get-Date) -lt $end) { try { Invoke-WebRequest -UseBasicParsing -Uri ($url + '/api/v1/health') -TimeoutSec 1 | Out-Null; Start-Process $url; exit } catch { Start-Sleep -Milliseconds 500 } }"
 "core\target\debug\arcadock.exe" --repo-dir ".local\debug\games" --data-dir ".local\debug\data" --listen "127.0.0.1:%ARCADOCK_PORT%" --admin-token "%ARCADOCK_ADMIN_TOKEN%"
 if errorlevel 1 goto :fail
 exit /b 0
