@@ -16,7 +16,7 @@
 
 ### 待办（设计确认后执行）
 - [x] 阶段 1：`core/` 引入 `mlua` 与 `reqwest`，扩展 `LibraryConfig.scraper`，实现 `plugin/manifest.rs`、`plugin/settings.rs`、`plugin/http.rs`、`plugin/runtime.rs` 并补齐单测。
-- [ ] 阶段 2：编写官方 `plugins/steam/{plugin.toml,main.lua}` 与 `plugins/vndb/{plugin.toml,main.lua}` 并通过 `rust-embed` 内嵌，实现 `plugin/writer.rs`（名称清洗、相似度判定、两档合并策略、原子落盘与索引刷新）与 `plugin/mod.rs` 并补齐单测。
+- [x] 阶段 2：编写官方 `plugins/steam/{plugin.toml,main.lua}` 与 `plugins/vndb/{plugin.toml,main.lua}` 并通过 `rust-embed` 内嵌，实现 `plugin/writer.rs`（名称清洗、相似度判定、两档合并策略、原子落盘与索引刷新）与 `plugin/mod.rs` 并补齐单测。
 - [ ] 阶段 3：实现 `plugin/jobs.rs`（同库防重入、单游戏互斥、低并发限流、取消），在 `core/src/api.rs` 挂载插件与刮削 API 路由并补齐集成测试。
 - [ ] 阶段 4：`web/` 实现控制台「刮削插件」面板、`LibraryEditorDialog.vue` 刮削编排区、批量刮削入口与 `GameScrapeDialog.vue` 单游戏搜索匹配弹窗。
 - [ ] 阶段 5：完成 `core/`（`cargo fmt`、`cargo clippy`、`cargo test`）与 `web/`（`typecheck`、`build`）全量校验及单二进制内嵌核验，更新文档状态。
@@ -26,3 +26,6 @@
   - 改动：`core/Cargo.toml` 与 `core/Cargo.lock`（新增 `mlua`、`reqwest`、`url`）、`core/src/config.rs`（`ScrapeMode`、`ScraperConfig`、`validate_scraper_config` 与 `LibraryConfig.scraper`）、`core/src/main.rs`（声明 `mod plugin;`）、`core/src/catalog.rs` 与 `core/src/api.rs`（补齐字面量默认字段）、新建 `core/src/plugin/{mod,manifest,settings,http,runtime}.rs`。
   - 备注：Codex 沙盒无外网未拉取依赖，主调度端执行 `cargo fetch` 后仅修正 `core/src/config.rs` 两处测试 `write_config(&dir, ...)` 参数类型。
   - 验证：`cargo fmt --manifest-path core/Cargo.toml --all -- --check` 通过；`cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings` 通过；`cargo test --manifest-path core/Cargo.toml` 通过（109 passed, 0 failed）。
+- **阶段 2（官方 `steam` / `vndb` 插件与原子落盘，Codex `gpt-6.2-sol` / `01a28ffd-9687-7ce0-be9b-fdf8febb69e8`，commit `2500418`）**：
+  - 改动：`core/Cargo.toml`（启用 `rust-embed` 的 `debug-embed`）、`core/build.rs`（监听 `../plugins`）、`plugins/steam/{plugin.toml,main.lua}`、`plugins/vndb/{plugin.toml,main.lua}`、`core/src/plugin/mod.rs`（内置/外置覆盖加载、`ScraperManager` 门面与按 `item_id` 互斥）、`core/src/plugin/writer.rs`（清洗、相似度、两档合并策略、原子落盘、旧封面清理与即时刷新）、`core/src/plugin/{runtime,http}.rs`（支持 `allow_error = true` 供 SteamGridDB 失败平滑降级，以及 `#[cfg(test)]` mock HTTP）、`core/src/catalog.rs`（开放必要字段可见性）。
+  - 验证：`cargo fmt --manifest-path core/Cargo.toml --all -- --check` 通过；`cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings` 通过；`cargo test --manifest-path core/Cargo.toml` 通过（116 passed, 0 failed）。
