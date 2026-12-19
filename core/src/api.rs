@@ -1,36 +1,131 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use std::time::{Instant, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
+use rand_core::{OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+use crate::auth::{
+    AuthError, AuthStore, CreateUserInput, LibraryAccess, UpdateUserInput, UserDto, UserRole,
+};
 use crate::catalog::{self, AssetSlot, Catalog, GameRecord, LibrarySnapshot, RawMetaFile};
 use crate::config::{dedup_library_paths, AppConfig, ConfigError, LibraryConfig};
 use crate::distribution::{self, ZipLimits};
+
+const SESSION_COOKIE_NAME: &str = "arcadock_session";
+const REMEMBER_ME_MAX_AGE_SECS: u64 = 34_560_000;
+
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum Principal {
+    User {
+        user: UserDto,
+        session_id: String,
+        #[allow(dead_code)]
+        raw_token: String,
+        #[allow(dead_code)]
+        remember_me: bool,
+    },
+    LegacyAdminToken,
+}
+
+impl fmt::Debug for Principal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::User {
+                user,
+                session_id,
+                raw_token: _,
+                remember_me,
+            } => f
+                .debug_struct("Principal::User")
+                .field("user", user)
+                .field("session_id", session_id)
+                .field("raw_token", &"[REDACTED]")
+                .field("remember_me", remember_me)
+                .finish(),
+            Self::LegacyAdminToken => write!(f, "Principal::LegacyAdminToken"),
+        }
+    }
+}
+
+impl Principal {
+    pub fn is_admin(&self) -> bool {
+        matches!(self, Self::LegacyAdminToken)
+            || matches!(self, Self::User { user, .. } if user.role == UserRole::Admin)
+    }
+
+    pub fn can_access_library(&self, library_id: &str) -> bool {
+        match self {
+            Self::LegacyAdminToken => true,
+            Self::User { user, .. } => {
+                user.role == UserRole::Admin || user.library_access.allows(library_id)
+            }
+        }
+    }
+
+    pub fn actor_user_id(&self) -> Option<&str> {
+        match self {
+            Self::User { user, .. } => Some(&user.id),
+            Self::LegacyAdminToken => None,
+        }
+    }
+
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::User { session_id, .. } => Some(session_id),
+            Self::LegacyAdminToken => None,
+        }
+    }
+
+    /// Generates a deterministic visibility fingerprint for ETag scoping so
+    /// switching accounts or changing library permissions invalidates 304 caches.
+    pub fn visibility_fingerprint(&self, all_library_ids: &[String]) -> String {
+        if self.is_admin() {
+            return "all".to_owned();
+        }
+        let visible: BTreeSet<&str> = all_library_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| self.can_access_library(id))
+            .collect();
+        let mut hasher = Sha256::new();
+        hasher.update(b"selected\0");
+        for id in visible {
+            hasher.update(id.as_bytes());
+            hasher.update(b"\n");
+        }
+        format!("sel:{}", hex_encode(&hasher.finalize()))
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
     pub catalog: Arc<RwLock<Catalog>>,
+    pub auth: Arc<AuthStore>,
     pub rescan_lock: Arc<Mutex<()>>,
+    pub scanning_libraries: Arc<RwLock<BTreeSet<String>>>,
     admin_digest: Option<[u8; 32]>,
 }
 
 impl AppState {
-    pub fn new(config: Arc<AppConfig>, catalog: Catalog) -> Self {
+    pub fn new(config: Arc<AppConfig>, catalog: Catalog, auth: Arc<AuthStore>) -> Self {
         let admin_digest = config
             .admin_token
             .as_deref()
@@ -39,9 +134,82 @@ impl AppState {
         Self {
             config,
             catalog: Arc::new(RwLock::new(catalog)),
+            auth,
             rescan_lock: Arc::new(Mutex::new(())),
+            scanning_libraries: Arc::new(RwLock::new(BTreeSet::new())),
             admin_digest,
         }
+    }
+
+    pub fn start_scanning_library(&self, id: &str) {
+        self.scanning_libraries
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.to_owned());
+    }
+
+    pub fn finish_scanning_library(&self, id: &str) {
+        self.scanning_libraries
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+    }
+
+    pub fn is_library_scanning(&self, id: &str) -> bool {
+        self.scanning_libraries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
+    }
+
+    pub fn spawn_library_scan(&self, library: LibraryConfig) {
+        let id = library.id.clone();
+        self.start_scanning_library(&id);
+        let state = self.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let scanned_at = catalog::format_utc(std::time::SystemTime::now());
+            let data_dir = state.config.data_dir.clone();
+            let scan_lib = library.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                catalog::scan_single_library(&scan_lib, &data_dir)
+            })
+            .await;
+            match result {
+                Ok((snapshot, new_games, new_errors)) => {
+                    let duration_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let game_count = snapshot.game_count;
+                    let error_count = snapshot.error_count;
+                    let mut catalog = state
+                        .catalog
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if catalog.libraries.iter().any(|lib| lib.id == id) {
+                        catalog.replace_library(
+                            &id,
+                            snapshot,
+                            new_games,
+                            new_errors,
+                            scanned_at,
+                            duration_ms,
+                        );
+                    }
+                    drop(catalog);
+                    tracing::info!(
+                        library_id = %id,
+                        game_count,
+                        error_count,
+                        duration_ms,
+                        "library scan finished"
+                    );
+                }
+                Err(error) => {
+                    tracing::error!(library_id = %id, %error, "library scan task failed");
+                }
+            }
+            state.finish_scanning_library(&id);
+        });
     }
 
     fn read_catalog(&self) -> RwLockReadGuard<'_, Catalog> {
@@ -50,45 +218,97 @@ impl AppState {
 }
 
 pub fn api_router(state: AppState) -> Router {
-    Router::new()
-        .route("/api/v1/libraries", get(list_libraries))
+    let public_routes = Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/auth/status", get(auth_status))
+        .route("/api/v1/auth/setup", post(auth_setup))
+        .route("/api/v1/auth/login", post(auth_login))
+        .route("/api/v1/auth/logout", post(auth_logout));
+
+    let authed_routes = Router::new()
+        .route("/api/v1/auth/me", get(auth_me))
+        .route("/api/v1/auth/password", put(auth_change_password))
+        .route("/api/v1/auth/sessions", get(auth_list_sessions))
+        .route("/api/v1/auth/sessions/{id}", delete(auth_revoke_session))
+        .route("/api/v1/libraries", get(list_libraries))
+        .route("/api/v1/libraries/{id}/cover", get(get_library_cover))
         .route("/api/v1/games", get(list_games))
         .route("/api/v1/games/{id}", get(get_game))
         .route("/api/v1/games/{id}/download", get(download_game))
         .route("/api/v1/games/{id}/assets/{slot}", get(get_asset))
-        .merge(
-            Router::new()
-                .route("/api/v1/admin/rescan", post(rescan))
-                .route("/api/v1/admin/session", get(admin_session))
-                .route(
-                    "/api/v1/admin/libraries",
-                    get(admin_libraries).post(create_library),
-                )
-                .route(
-                    "/api/v1/admin/libraries/{id}",
-                    put(update_library).delete(delete_library),
-                )
-                .route("/api/v1/admin/fs/dirs", get(admin_dirs))
-                .route("/api/v1/admin/games/{id}/executables", get(get_executables))
-                .route("/api/v1/admin/games/{id}/meta", put(put_meta))
-                .route(
-                    "/api/v1/admin/games/{id}/assets/{slot}",
-                    put(put_asset)
-                        .layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES))
-                        .delete(delete_asset),
-                )
-                .route_layer(middleware::from_fn_with_state(state.clone(), require_admin)),
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    let admin_routes = Router::new()
+        .route("/api/v1/admin/overview", get(admin_overview))
+        .route("/api/v1/admin/rescan", post(rescan))
+        .route("/api/v1/admin/session", get(admin_session))
+        .route(
+            "/api/v1/admin/libraries",
+            get(admin_libraries).post(create_library),
         )
+        .route(
+            "/api/v1/admin/libraries/{id}",
+            put(update_library).delete(delete_library),
+        )
+        .route("/api/v1/admin/libraries/{id}/rescan", post(rescan_library))
+        .route(
+            "/api/v1/admin/libraries/{id}/cover",
+            put(put_library_cover)
+                .layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES))
+                .delete(delete_library_cover),
+        )
+        .route("/api/v1/admin/fs/dirs", get(admin_dirs))
+        .route("/api/v1/admin/games/{id}/executables", get(get_executables))
+        .route("/api/v1/admin/games/{id}/meta", put(put_meta))
+        .route(
+            "/api/v1/admin/games/{id}/assets/{slot}",
+            put(put_asset)
+                .layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES))
+                .delete(delete_asset),
+        )
+        .route(
+            "/api/v1/admin/users",
+            get(admin_list_users).post(admin_create_user),
+        )
+        .route(
+            "/api/v1/admin/users/{id}",
+            put(admin_update_user).delete(admin_delete_user),
+        )
+        .route(
+            "/api/v1/admin/users/{id}/reset-password",
+            post(admin_reset_user_password),
+        )
+        .route_layer(middleware::from_fn(require_admin))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+
+    Router::new()
+        .merge(public_routes)
+        .merge(authed_routes)
+        .merge(admin_routes)
+        .route_layer(middleware::from_fn(csrf_protect))
         .with_state(state)
 }
 
 pub(crate) enum ApiError {
     NotFound(&'static str),
     BadQuery,
+    BadRequest(&'static str),
     Internal,
-    AdminDisabled,
     Unauthorized,
+    Forbidden,
+    CsrfRejected,
+    SetupRequired,
+    InvalidUsername,
+    InvalidPassword,
+    InvalidCredentials,
+    UserDisabled,
+    UserNotFound,
+    AlreadyInitialized,
+    UsernameExists,
+    LastAdminForbidden,
+    SelfOperationForbidden,
+    RateLimited,
+    AuthStoreFailed,
     ConfigReloadFailed(String),
     InvalidLibrary,
     LastLibraryForbidden,
@@ -101,6 +321,28 @@ pub(crate) enum ApiError {
     PayloadTooLarge,
 }
 
+impl From<AuthError> for ApiError {
+    fn from(error: AuthError) -> Self {
+        match error {
+            AuthError::InvalidUsername => Self::InvalidUsername,
+            AuthError::InvalidPassword => Self::InvalidPassword,
+            AuthError::InvalidCredentials => Self::InvalidCredentials,
+            AuthError::UserDisabled => Self::UserDisabled,
+            AuthError::UserNotFound => Self::UserNotFound,
+            AuthError::SessionNotFound => Self::NotFound("session not found"),
+            AuthError::AlreadyInitialized => Self::AlreadyInitialized,
+            AuthError::UsernameExists => Self::UsernameExists,
+            AuthError::LastAdminForbidden => Self::LastAdminForbidden,
+            AuthError::SelfOperationForbidden => Self::SelfOperationForbidden,
+            AuthError::RateLimited => Self::RateLimited,
+            AuthError::Storage(message) => {
+                tracing::error!(%message, "auth store operation failed");
+                Self::AuthStoreFailed
+            }
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code, message) = match self {
@@ -110,20 +352,82 @@ impl IntoResponse for ApiError {
                 "BAD_REQUEST",
                 "invalid games query",
             ),
+            Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", message),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "INTERNAL_ERROR",
                 "internal server error",
             ),
-            Self::AdminDisabled => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "ADMIN_DISABLED",
-                "admin rescan is disabled",
-            ),
             Self::Unauthorized => (
                 StatusCode::UNAUTHORIZED,
                 "UNAUTHORIZED",
-                "valid admin credentials are required",
+                "authentication is required",
+            ),
+            Self::Forbidden => (
+                StatusCode::FORBIDDEN,
+                "FORBIDDEN",
+                "admin privileges are required",
+            ),
+            Self::CsrfRejected => (
+                StatusCode::FORBIDDEN,
+                "CSRF_REJECTED",
+                "cross-site request rejected",
+            ),
+            Self::SetupRequired => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SETUP_REQUIRED",
+                "initial admin setup is required",
+            ),
+            Self::InvalidUsername => (
+                StatusCode::BAD_REQUEST,
+                "INVALID_USERNAME",
+                "invalid username format",
+            ),
+            Self::InvalidPassword => (
+                StatusCode::BAD_REQUEST,
+                "INVALID_PASSWORD",
+                "invalid password",
+            ),
+            Self::InvalidCredentials => (
+                StatusCode::UNAUTHORIZED,
+                "INVALID_CREDENTIALS",
+                "invalid username or password",
+            ),
+            Self::UserDisabled => (
+                StatusCode::FORBIDDEN,
+                "USER_DISABLED",
+                "user account is disabled",
+            ),
+            Self::UserNotFound => (StatusCode::NOT_FOUND, "USER_NOT_FOUND", "user not found"),
+            Self::AlreadyInitialized => (
+                StatusCode::CONFLICT,
+                "ALREADY_INITIALIZED",
+                "instance is already initialized",
+            ),
+            Self::UsernameExists => (
+                StatusCode::CONFLICT,
+                "USERNAME_EXISTS",
+                "username already exists",
+            ),
+            Self::LastAdminForbidden => (
+                StatusCode::BAD_REQUEST,
+                "LAST_ADMIN_FORBIDDEN",
+                "at least one enabled admin is required",
+            ),
+            Self::SelfOperationForbidden => (
+                StatusCode::BAD_REQUEST,
+                "SELF_OPERATION_FORBIDDEN",
+                "cannot disable or delete the current admin account",
+            ),
+            Self::RateLimited => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                "too many failed login attempts",
+            ),
+            Self::AuthStoreFailed => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "AUTH_STORE_FAILED",
+                "failed to persist authentication state",
             ),
             Self::ConfigReloadFailed(ref message) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -196,25 +500,436 @@ fn json_response(value: Value) -> Response {
         .into_response()
 }
 
-async fn list_libraries(State(state): State<AppState>) -> Response {
-    let body = json!({"libraries": state.read_catalog().libraries});
-    json_response(body)
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn scoped_etag(base_etag: &str, fingerprint: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(base_etag.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(fingerprint.as_bytes());
+    let digest = hasher.finalize();
+    format!("\"{}\"", hex_encode(&digest[..16]))
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim())
+        .filter(|token| !token.is_empty())
+}
+
+fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    for value in headers.get_all(header::COOKIE) {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let Some((name, val)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if name.trim() == SESSION_COOKIE_NAME {
+                let token = val.trim();
+                if !token.is_empty() {
+                    return Some(token.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_https_request(headers: &HeaderMap, uri_scheme: Option<&str>) -> bool {
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+    {
+        if proto.eq_ignore_ascii_case("https") {
+            return true;
+        }
+    }
+    uri_scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
+}
+
+fn build_session_cookie(raw_token: &str, remember_me: bool, secure: bool) -> HeaderValue {
+    let mut cookie = format!("{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; Path=/; SameSite=Lax");
+    if remember_me {
+        cookie.push_str(&format!("; Max-Age={REMEMBER_ME_MAX_AGE_SECS}"));
+    }
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    HeaderValue::from_str(&cookie)
+        .expect("session cookie contains only valid ASCII header characters")
+}
+
+fn build_clear_session_cookie(secure: bool) -> HeaderValue {
+    HeaderValue::from_static(if secure {
+        "arcadock_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0; Secure"
+    } else {
+        "arcadock_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0"
+    })
+}
+
+fn request_user_agent(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+}
+
+fn origin_host_port(origin: &str) -> Option<&str> {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if scheme.eq_ignore_ascii_case("http") {
+        Some(authority.strip_suffix(":80").unwrap_or(authority))
+    } else if scheme.eq_ignore_ascii_case("https") {
+        Some(authority.strip_suffix(":443").unwrap_or(authority))
+    } else {
+        Some(authority)
+    }
+}
+
+fn header_host_matches(origin_authority: &str, headers: &HeaderMap) -> bool {
+    let host_match = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|host| host.eq_ignore_ascii_case(origin_authority));
+    if host_match {
+        return true;
+    }
+    headers
+        .get("x-forwarded-host")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .is_some_and(|host| host.eq_ignore_ascii_case(origin_authority))
+}
+
+async fn csrf_protect(request: Request, next: Next) -> Result<Response, ApiError> {
+    let is_write = matches!(
+        *request.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    if !is_write || extract_bearer_token(request.headers()).is_some() {
+        return Ok(next.run(request).await);
+    }
+
+    let headers = request.headers();
+    if let Some(origin_value) = headers.get(header::ORIGIN) {
+        let origin = origin_value.to_str().map_err(|_| ApiError::CsrfRejected)?;
+        let authority = origin_host_port(origin).ok_or(ApiError::CsrfRejected)?;
+        if !header_host_matches(authority, headers) {
+            return Err(ApiError::CsrfRejected);
+        }
+    } else if let Some(sec_fetch_site) = headers.get("sec-fetch-site") {
+        let value = sec_fetch_site
+            .to_str()
+            .map_err(|_| ApiError::CsrfRejected)?;
+        if value.trim().eq_ignore_ascii_case("cross-site") {
+            return Err(ApiError::CsrfRejected);
+        }
+    }
+
+    Ok(next.run(request).await)
+}
+
+async fn require_auth(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let secure = is_https_request(request.headers(), request.uri().scheme_str());
+    if let Some(raw_token) = extract_session_cookie(request.headers()) {
+        if let Some(session) = state.auth.authenticate_token(&raw_token).await {
+            let should_refresh = session.refresh_cookie && session.remember_me;
+            let refresh_token = should_refresh.then(|| raw_token.clone());
+            request.extensions_mut().insert(Principal::User {
+                user: session.user,
+                session_id: session.session_id,
+                raw_token,
+                remember_me: session.remember_me,
+            });
+            let mut response = next.run(request).await;
+            if let Some(token) = refresh_token {
+                response.headers_mut().append(
+                    header::SET_COOKIE,
+                    build_session_cookie(&token, true, secure),
+                );
+            }
+            return Ok(response);
+        }
+    } else if let (Some(expected), Some(token)) =
+        (state.admin_digest, extract_bearer_token(request.headers()))
+    {
+        let actual = Sha256::digest(token);
+        // Accumulate differences over the entire fixed-size digest.
+        let mut difference = 0;
+        for (left, right) in expected.into_iter().zip(actual) {
+            difference = std::hint::black_box(difference | (left ^ right));
+        }
+        if difference == 0 {
+            request.extensions_mut().insert(Principal::LegacyAdminToken);
+            return Ok(next.run(request).await);
+        }
+    }
+
+    if !state.auth.is_initialized() {
+        Err(ApiError::SetupRequired)
+    } else {
+        Err(ApiError::Unauthorized)
+    }
+}
+
+async fn require_admin(request: Request, next: Next) -> Result<Response, ApiError> {
+    let principal = request
+        .extensions()
+        .get::<Principal>()
+        .ok_or(ApiError::Unauthorized)?;
+    if !principal.is_admin() {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(next.run(request).await)
 }
 
 async fn health(State(state): State<AppState>) -> Response {
-    let body = {
-        let catalog = state.read_catalog();
-        json!({
-            "status": "ok",
-            "admin_enabled": state.admin_digest.is_some(),
-            "library_count": catalog.libraries.len(),
-            "game_count": catalog.games.len(),
-            "scanned_at": catalog.scanned_at,
-            "etag": catalog.etag,
-            "scan_errors": catalog.scan_errors,
-        })
+    json_response(json!({
+        "status": "ok",
+        "initialized": state.auth.is_initialized(),
+    }))
+}
+
+async fn auth_status(State(state): State<AppState>, request: Request) -> Response {
+    let initialized = state.auth.is_initialized();
+    let secure = is_https_request(request.headers(), request.uri().scheme_str());
+    let mut refresh_cookie = None;
+    let user = if let Some(raw_token) = extract_session_cookie(request.headers()) {
+        if let Some(session) = state.auth.authenticate_token(&raw_token).await {
+            if session.refresh_cookie && session.remember_me {
+                refresh_cookie = Some(build_session_cookie(&raw_token, true, secure));
+            }
+            Some(session.user)
+        } else {
+            None
+        }
+    } else {
+        None
     };
-    json_response(body)
+
+    let mut response = json_response(json!({
+        "initialized": initialized,
+        "authenticated": user.is_some(),
+        "user": user,
+    }));
+    if let Some(cookie) = refresh_cookie {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+#[derive(Deserialize)]
+struct SetupRequest {
+    username: String,
+    display_name: Option<String>,
+    password: String,
+}
+
+async fn auth_setup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<SetupRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(payload) = payload.map_err(|_| ApiError::BadRequest("invalid setup payload"))?;
+    let secure = is_https_request(&headers, None);
+    let issued = state
+        .auth
+        .setup_first_admin(
+            &payload.username,
+            payload.display_name.as_deref(),
+            &payload.password,
+            request_user_agent(&headers),
+        )
+        .await?;
+    let mut response = json_response(json!({ "user": issued.user }));
+    *response.status_mut() = StatusCode::CREATED;
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        build_session_cookie(&issued.raw_token, issued.remember_me, secure),
+    );
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    username: String,
+    password: String,
+    #[serde(default)]
+    remember_me: bool,
+}
+
+async fn auth_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Result<Json<LoginRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(payload) = payload.map_err(|_| ApiError::BadRequest("invalid login payload"))?;
+    let secure = is_https_request(&headers, None);
+    let issued = state
+        .auth
+        .login(
+            &payload.username,
+            &payload.password,
+            payload.remember_me,
+            request_user_agent(&headers),
+        )
+        .await?;
+    let mut response = json_response(json!({ "user": issued.user }));
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        build_session_cookie(&issued.raw_token, issued.remember_me, secure),
+    );
+    Ok(response)
+}
+
+async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let secure = is_https_request(&headers, None);
+    if let Some(raw_token) = extract_session_cookie(&headers) {
+        if let Err(error) = state.auth.logout_token(&raw_token).await {
+            tracing::warn!(%error, "could not remove session during logout");
+        }
+    }
+    let mut response = json_response(json!({ "ok": true }));
+    response
+        .headers_mut()
+        .append(header::SET_COOKIE, build_clear_session_cookie(secure));
+    response
+}
+
+async fn auth_me(Extension(principal): Extension<Principal>) -> Response {
+    let user = match principal {
+        Principal::User { user, .. } => user,
+        Principal::LegacyAdminToken => UserDto {
+            id: "legacy_admin_token".to_owned(),
+            username: "admin_token".to_owned(),
+            display_name: "Legacy Admin Token".to_owned(),
+            role: UserRole::Admin,
+            disabled: false,
+            library_access: LibraryAccess::all(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        },
+    };
+    json_response(json!({ "user": user }))
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+async fn auth_change_password(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    payload: Result<Json<ChangePasswordRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Principal::User {
+        user, session_id, ..
+    } = principal
+    else {
+        return Err(ApiError::BadRequest(
+            "password change requires a local user session",
+        ));
+    };
+    let Json(payload) =
+        payload.map_err(|_| ApiError::BadRequest("invalid password change payload"))?;
+    state
+        .auth
+        .change_password(
+            &user.id,
+            &session_id,
+            &payload.current_password,
+            &payload.new_password,
+        )
+        .await?;
+    Ok(json_response(json!({ "ok": true })))
+}
+
+async fn auth_list_sessions(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Result<Response, ApiError> {
+    let Principal::User {
+        user, session_id, ..
+    } = principal
+    else {
+        return Err(ApiError::BadRequest(
+            "session listing requires a local user session",
+        ));
+    };
+    let sessions = state.auth.list_user_sessions(&user.id, &session_id);
+    Ok(json_response(json!({ "sessions": sessions })))
+}
+
+async fn auth_revoke_session(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Principal::User { user, .. } = principal else {
+        return Err(ApiError::BadRequest(
+            "session revocation requires a local user session",
+        ));
+    };
+    let Path(id) = path.map_err(|_| ApiError::NotFound("session not found"))?;
+    state.auth.revoke_user_session(&user.id, &id).await?;
+    Ok(json_response(json!({ "ok": true })))
+}
+
+async fn list_libraries(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+) -> Response {
+    let is_admin = principal.is_admin();
+    let libraries: Vec<_> = state
+        .read_catalog()
+        .libraries
+        .iter()
+        .filter(|lib| principal.can_access_library(&lib.id))
+        .map(|lib| {
+            json!({
+                "id": lib.id,
+                "name": lib.name,
+                "game_count": lib.game_count,
+                "path_count": lib.path_count,
+                "error_count": if is_admin { lib.error_count } else { 0 },
+                "total_size_bytes": lib.total_size_bytes,
+                "cover_url": lib.cover_url(),
+                "preview_covers": lib.preview_covers,
+                "scanning": state.is_library_scanning(&lib.id),
+            })
+        })
+        .collect();
+    json_response(json!({ "libraries": libraries }))
 }
 
 #[derive(Deserialize)]
@@ -225,6 +940,7 @@ struct GamesQuery {
 
 async fn list_games(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     query: Result<Query<GamesQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
@@ -243,13 +959,24 @@ async fn list_games(
 
     let (etag, body) = {
         let catalog = state.read_catalog();
-        let etag = HeaderValue::from_str(&catalog.etag).map_err(|_| ApiError::Internal)?;
-        let body = if etag_matches(&headers, &catalog.etag) {
+        if let Some(lib_id) = library {
+            let exists = catalog.libraries.iter().any(|lib| lib.id == lib_id);
+            if !exists || !principal.can_access_library(lib_id) {
+                return Err(LIBRARY_NOT_FOUND);
+            }
+        }
+        let all_library_ids: Vec<String> =
+            catalog.libraries.iter().map(|lib| lib.id.clone()).collect();
+        let fingerprint = principal.visibility_fingerprint(&all_library_ids);
+        let computed_etag = scoped_etag(&catalog.etag, &fingerprint);
+        let etag = HeaderValue::from_str(&computed_etag).map_err(|_| ApiError::Internal)?;
+        let body = if etag_matches(&headers, &computed_etag) {
             None
         } else {
             let games: Vec<_> = catalog
                 .games
                 .iter()
+                .filter(|game| principal.can_access_library(&game.library_id))
                 .filter(|game| library.is_none_or(|library| game.library_id == library))
                 .filter(|game| {
                     search.as_ref().is_none_or(|q| {
@@ -287,9 +1014,13 @@ async fn list_games(
         None => StatusCode::NOT_MODIFIED.into_response(),
     };
     response.headers_mut().insert(header::ETAG, etag);
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
     response
         .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        .insert(header::VARY, HeaderValue::from_static("Cookie"));
     Ok(response)
 }
 
@@ -328,12 +1059,16 @@ pub(crate) const DIRECTORY_NOT_FOUND: ApiError = ApiError::NotFound("game direct
 
 async fn get_game(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| GAME_NOT_FOUND)?;
     let body = {
         let catalog = state.read_catalog();
         let game = catalog.get_game(&id).ok_or(GAME_NOT_FOUND)?;
+        if !principal.can_access_library(&game.library_id) {
+            return Err(GAME_NOT_FOUND);
+        }
         game_details(game)
     };
     Ok(json_response(body))
@@ -360,30 +1095,80 @@ fn game_details(game: &GameRecord) -> Value {
     })
 }
 
+async fn get_library_cover(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<String>, PathRejection>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ASSET_NOT_FOUND)?;
+    if !principal.can_access_library(&id) {
+        return Err(ASSET_NOT_FOUND);
+    }
+    let path = {
+        let catalog = state.read_catalog();
+        catalog
+            .libraries
+            .iter()
+            .find(|lib| lib.id == id)
+            .and_then(|lib| lib.cover_path.clone())
+            .ok_or(ASSET_NOT_FOUND)?
+    };
+    let mut response = distribution::serve_asset(path, request).await?;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300"),
+    );
+    response
+        .headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Cookie"));
+    Ok(response)
+}
+
 async fn get_asset(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     path: Result<Path<(String, String)>, PathRejection>,
     request: Request,
 ) -> Result<Response, ApiError> {
     let Path((id, slot)) = path.map_err(|_| ASSET_NOT_FOUND)?;
     let slot = AssetSlot::parse(&slot).ok_or(ASSET_NOT_FOUND)?;
-    let path = state
-        .read_catalog()
-        .get_game(&id)
-        .and_then(|game| game.assets.get(&slot).cloned())
-        .ok_or(ASSET_NOT_FOUND)?;
-    distribution::serve_asset(path, request).await
+    let path = {
+        let catalog = state.read_catalog();
+        let game = catalog.get_game(&id).ok_or(ASSET_NOT_FOUND)?;
+        if !principal.can_access_library(&game.library_id) {
+            return Err(ASSET_NOT_FOUND);
+        }
+        game.assets.get(&slot).cloned().ok_or(ASSET_NOT_FOUND)?
+    };
+    let mut response = distribution::serve_asset(path, request).await?;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300"),
+    );
+    response
+        .headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Cookie"));
+    Ok(response)
 }
 
 async fn download_game(
     State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Response, ApiError> {
-    download_with_limits(state, path, distribution::ZipLimits::STANDARD).await
+    download_with_limits(
+        state,
+        Some(principal),
+        path,
+        distribution::ZipLimits::STANDARD,
+    )
+    .await
 }
 
 async fn download_with_limits(
     state: AppState,
+    principal: Option<Principal>,
     path: Result<Path<String>, PathRejection>,
     limits: ZipLimits,
 ) -> Result<Response, ApiError> {
@@ -391,6 +1176,11 @@ async fn download_with_limits(
     let (folder_name, root) = {
         let catalog = state.read_catalog();
         let game = catalog.get_game(&id).ok_or(GAME_NOT_FOUND)?;
+        if let Some(principal) = principal.as_ref() {
+            if !principal.can_access_library(&game.library_id) {
+                return Err(GAME_NOT_FOUND);
+            }
+        }
         (game.folder_name.clone(), game.root_path.clone())
     };
     distribution::download(id, folder_name, root, limits).await
@@ -398,33 +1188,6 @@ async fn download_with_limits(
 
 pub async fn api_not_found() -> ApiError {
     ApiError::NotFound("API route not found")
-}
-
-async fn require_admin(
-    State(state): State<AppState>,
-    request: Request,
-    next: Next,
-) -> Result<Response, ApiError> {
-    let expected = state.admin_digest.ok_or(ApiError::AdminDisabled)?;
-    let token = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, token)| token.trim())
-        .filter(|token| !token.is_empty())
-        .ok_or(ApiError::Unauthorized)?;
-    let actual = Sha256::digest(token);
-    // Accumulate differences over the entire fixed-size digest.
-    let mut difference = 0;
-    for (left, right) in expected.into_iter().zip(actual) {
-        difference = std::hint::black_box(difference | (left ^ right));
-    }
-    if difference != 0 {
-        return Err(ApiError::Unauthorized);
-    }
-    Ok(next.run(request).await)
 }
 
 async fn run_admin<T: Send + 'static>(
@@ -456,6 +1219,57 @@ async fn rescan(State(state): State<AppState>) -> Result<Response, ApiError> {
     .await
 }
 
+async fn rescan_library(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| LIBRARY_NOT_FOUND)?;
+    run_admin(state, move |state| {
+        let libraries = state.config.reload_libraries().map_err(|error| {
+            let message = error.public_message();
+            tracing::warn!(%message, "catalog configuration reload failed");
+            ApiError::ConfigReloadFailed(message)
+        })?;
+        let library = libraries
+            .into_iter()
+            .find(|lib| lib.id == id)
+            .ok_or(LIBRARY_NOT_FOUND)?;
+        let started = Instant::now();
+        let scanned_at = catalog::format_utc(SystemTime::now());
+        let (snapshot, games, errors) =
+            catalog::scan_single_library(&library, &state.config.data_dir);
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let lib_json = json!({
+            "id": snapshot.id,
+            "name": snapshot.name,
+            "game_count": snapshot.game_count,
+            "path_count": snapshot.path_count,
+            "error_count": snapshot.error_count,
+            "total_size_bytes": snapshot.total_size_bytes,
+            "cover_url": snapshot.cover_url(),
+            "preview_covers": snapshot.preview_covers,
+        });
+        let body = {
+            let mut catalog = state
+                .catalog
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            catalog.replace_library(&id, snapshot, games, errors, scanned_at, duration_ms);
+            json!({
+                "library": lib_json,
+                "library_count": catalog.libraries.len(),
+                "game_count": catalog.games.len(),
+                "scanned_at": catalog.scanned_at,
+                "duration_ms": catalog.duration_ms,
+                "etag": catalog.etag,
+                "scan_errors": catalog.scan_errors,
+            })
+        };
+        Ok(json_response(body))
+    })
+    .await
+}
+
 fn scan_summary(catalog: &Catalog) -> Value {
     json!({
         "library_count": catalog.libraries.len(),
@@ -478,6 +1292,24 @@ fn replace_catalog(state: &AppState, catalog: Catalog) {
     drop(old);
 }
 
+async fn admin_overview(State(state): State<AppState>) -> Response {
+    let body = {
+        let catalog = state.read_catalog();
+        json!({
+            "library_count": catalog.libraries.len(),
+            "game_count": catalog.games.len(),
+            "scanned_at": catalog.scanned_at,
+            "etag": catalog.etag,
+            "scan_errors": catalog.scan_errors,
+            "config_mode": state.config.config_mode(),
+            "config_writable": state.config.is_writable(),
+            "data_dir": state.config.data_dir.to_string_lossy(),
+            "legacy_token_configured": state.admin_digest.is_some(),
+        })
+    };
+    json_response(body)
+}
+
 async fn admin_session(State(state): State<AppState>) -> Response {
     json_response(json!({
         "authenticated": true,
@@ -487,8 +1319,114 @@ async fn admin_session(State(state): State<AppState>) -> Response {
     }))
 }
 
+async fn admin_list_users(State(state): State<AppState>) -> Response {
+    json_response(json!({ "users": state.auth.list_users() }))
+}
+
+#[derive(Deserialize)]
+struct CreateUserRequest {
+    username: String,
+    display_name: Option<String>,
+    password: String,
+    role: UserRole,
+    #[serde(default)]
+    disabled: bool,
+    library_access: LibraryAccess,
+}
+
+async fn admin_create_user(
+    State(state): State<AppState>,
+    payload: Result<Json<CreateUserRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(payload) = payload.map_err(|_| ApiError::BadRequest("invalid user payload"))?;
+    let user = state
+        .auth
+        .create_user(CreateUserInput {
+            username: payload.username,
+            display_name: payload.display_name,
+            password: payload.password,
+            role: payload.role,
+            disabled: payload.disabled,
+            library_access: payload.library_access,
+        })
+        .await?;
+    let mut response = json_response(json!({ "user": user }));
+    *response.status_mut() = StatusCode::CREATED;
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct UpdateUserRequest {
+    display_name: Option<String>,
+    role: UserRole,
+    disabled: bool,
+    library_access: LibraryAccess,
+}
+
+async fn admin_update_user(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<UpdateUserRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::UserNotFound)?;
+    let Json(payload) = payload.map_err(|_| ApiError::BadRequest("invalid user payload"))?;
+    let user = state
+        .auth
+        .update_user(
+            principal.actor_user_id(),
+            &id,
+            UpdateUserInput {
+                display_name: payload.display_name,
+                role: payload.role,
+                disabled: payload.disabled,
+                library_access: payload.library_access,
+            },
+        )
+        .await?;
+    Ok(json_response(json!({ "user": user })))
+}
+
+#[derive(Deserialize)]
+struct ResetPasswordRequest {
+    new_password: String,
+}
+
+async fn admin_reset_user_password(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<String>, PathRejection>,
+    payload: Result<Json<ResetPasswordRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::UserNotFound)?;
+    let Json(payload) = payload.map_err(|_| ApiError::BadRequest("invalid password payload"))?;
+    state
+        .auth
+        .reset_user_password(
+            principal.actor_user_id(),
+            &id,
+            principal.session_id(),
+            &payload.new_password,
+        )
+        .await?;
+    Ok(json_response(json!({ "ok": true })))
+}
+
+async fn admin_delete_user(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::UserNotFound)?;
+    state
+        .auth
+        .delete_user(principal.actor_user_id(), &id)
+        .await?;
+    Ok(json_response(json!({ "ok": true })))
+}
+
 async fn admin_libraries(State(state): State<AppState>) -> Result<Response, ApiError> {
-    run_admin(state, |state| {
+    tokio::task::spawn_blocking(move || {
         let libraries = state
             .config
             .read_raw_libraries()
@@ -497,17 +1435,19 @@ async fn admin_libraries(State(state): State<AppState>) -> Result<Response, ApiE
         Ok(json_response(json!({
             "config_mode": state.config.config_mode(),
             "config_writable": state.config.is_writable(),
-            "libraries": library_rows(&state.config, &libraries, &snapshots),
+            "libraries": library_rows(&state, &libraries, &snapshots),
         })))
     })
     .await
+    .map_err(|_| ApiError::Internal)?
 }
 
 fn library_rows(
-    config: &AppConfig,
+    state: &AppState,
     libraries: &[LibraryConfig],
     snapshots: &[LibrarySnapshot],
 ) -> Vec<Value> {
+    let config = &state.config;
     let snapshots: BTreeMap<_, _> = snapshots.iter().map(|lib| (&lib.id, lib)).collect();
     libraries
         .iter()
@@ -534,23 +1474,66 @@ fn library_rows(
                 "name": library.name,
                 "game_count": snapshot.map_or(0, |lib| lib.game_count),
                 "error_count": snapshot.map_or(0, |lib| lib.error_count),
+                "total_size_bytes": snapshot.map_or(0, |lib| lib.total_size_bytes),
+                "cover_url": snapshot.copied().and_then(LibrarySnapshot::cover_url),
+                "preview_covers": snapshot.map_or(&[][..], |lib| lib.preview_covers.as_slice()),
+                "scanning": state.is_library_scanning(&library.id),
                 "paths": paths,
             })
         })
         .collect()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateLibraryRequest {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    paths: Vec<PathBuf>,
+}
+
+fn generate_library_id(existing: &[LibraryConfig]) -> String {
+    loop {
+        let mut bytes = [0u8; 6];
+        OsRng.fill_bytes(&mut bytes);
+        let candidate = format!("lib_{}", hex_encode(&bytes));
+        if existing.iter().all(|lib| lib.id != candidate) {
+            return candidate;
+        }
+    }
+}
+
+enum LibraryChangeOp {
+    Upsert(String),
+    Rename { id: String, name: String },
+    Remove(String),
+}
+
 async fn create_library(
     State(state): State<AppState>,
-    payload: Result<Json<LibraryConfig>, JsonRejection>,
+    payload: Result<Json<CreateLibraryRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     change_libraries(state, StatusCode::CREATED, move |libraries| {
-        let Json(library) = payload.map_err(|_| ApiError::InvalidLibrary)?;
-        if libraries.iter().any(|lib| lib.id == library.id) {
+        let Json(request) = payload.map_err(|_| ApiError::InvalidLibrary)?;
+        let id = match request
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => explicit.to_owned(),
+            None => generate_library_id(libraries),
+        };
+        if libraries.iter().any(|lib| lib.id == id) {
             return Err(ApiError::LibraryExists);
         }
-        libraries.push(library);
-        Ok(())
+        libraries.push(LibraryConfig {
+            id: id.clone(),
+            name: request.name,
+            paths: request.paths,
+        });
+        Ok(LibraryChangeOp::Upsert(id))
     })
     .await
 }
@@ -574,9 +1557,17 @@ async fn update_library(
             .find(|lib| lib.id == id)
             .ok_or(LIBRARY_NOT_FOUND)?;
         let Json(update) = payload.map_err(|_| ApiError::InvalidLibrary)?;
+        let mut new_paths = update.paths;
+        dedup_library_paths(&id, &mut new_paths);
+        let paths_unchanged = library.paths == new_paths;
+        let new_name = update.name.trim().to_owned();
         library.name = update.name;
-        library.paths = update.paths;
-        Ok(())
+        library.paths = new_paths;
+        if paths_unchanged {
+            Ok(LibraryChangeOp::Rename { id, name: new_name })
+        } else {
+            Ok(LibraryChangeOp::Upsert(id))
+        }
     })
     .await
 }
@@ -594,7 +1585,7 @@ async fn delete_library(
             return Err(ApiError::LastLibraryForbidden);
         }
         libraries.remove(index);
-        Ok(())
+        Ok(LibraryChangeOp::Remove(id))
     })
     .await
 }
@@ -602,7 +1593,7 @@ async fn delete_library(
 async fn change_libraries(
     state: AppState,
     status: StatusCode,
-    change: impl FnOnce(&mut Vec<LibraryConfig>) -> Result<(), ApiError> + Send + 'static,
+    change: impl FnOnce(&mut Vec<LibraryConfig>) -> Result<LibraryChangeOp, ApiError> + Send + 'static,
 ) -> Result<Response, ApiError> {
     run_admin(state, move |state| {
         let config = &state.config;
@@ -610,19 +1601,60 @@ async fn change_libraries(
             return Err(ApiError::ConfigReadOnly);
         }
         let mut libraries = config.read_raw_libraries().map_err(library_save_error)?;
-        change(&mut libraries)?;
+        let op = change(&mut libraries)?;
         for library in &mut libraries {
             dedup_library_paths(&library.id, &mut library.paths);
         }
         let resolved = config
             .save_libraries(libraries.clone())
             .map_err(library_save_error)?;
-        // The catalog lock is only needed for the swap, never for the scan or path probes.
-        let catalog = catalog::scan(&resolved, &config.data_dir);
-        let mut body = scan_summary(&catalog);
-        let snapshots = catalog.libraries.clone();
-        replace_catalog(&state, catalog);
-        body["libraries"] = json!(library_rows(config, &libraries, &snapshots));
+        let all_source_paths: Vec<PathBuf> = resolved
+            .iter()
+            .flat_map(|library| library.paths.iter().cloned())
+            .collect();
+
+        // Only scan the affected library asynchronously so the save API returns immediately.
+        let (mut body, snapshots) = match op {
+            LibraryChangeOp::Upsert(target_id) => {
+                let target = resolved
+                    .iter()
+                    .find(|library| library.id == target_id)
+                    .ok_or(LIBRARY_NOT_FOUND)?
+                    .clone();
+                let (summary, snapshots) = {
+                    let mut catalog = state
+                        .catalog
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    catalog.ensure_library_stub(&target, &config.data_dir, all_source_paths);
+                    catalog.duration_ms = 0;
+                    (scan_summary(&catalog), catalog.libraries.clone())
+                };
+                state.spawn_library_scan(target);
+                (summary, snapshots)
+            }
+            LibraryChangeOp::Rename { id, name } => {
+                let mut catalog = state
+                    .catalog
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                catalog.rename_library(&id, name);
+                catalog.duration_ms = 0;
+                (scan_summary(&catalog), catalog.libraries.clone())
+            }
+            LibraryChangeOp::Remove(target_id) => {
+                let scanned_at = catalog::format_utc(std::time::SystemTime::now());
+                state.finish_scanning_library(&target_id);
+                let mut catalog = state
+                    .catalog
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                catalog.remove_library(&target_id, all_source_paths, scanned_at);
+                (scan_summary(&catalog), catalog.libraries.clone())
+            }
+        };
+
+        body["libraries"] = json!(library_rows(&state, &libraries, &snapshots));
         body["config_mode"] = json!(config.config_mode());
         body["config_writable"] = json!(config.is_writable());
         Ok((status, json_response(body)).into_response())
@@ -726,7 +1758,7 @@ async fn get_executables(
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| GAME_NOT_FOUND)?;
-    run_admin(state, move |state| {
+    tokio::task::spawn_blocking(move || {
         let root = state
             .read_catalog()
             .get_game(&id)
@@ -743,6 +1775,7 @@ async fn get_executables(
         Ok(json_response(json!({"executables": executables})))
     })
     .await
+    .map_err(|_| ApiError::Internal)?
 }
 
 async fn put_meta(
@@ -788,6 +1821,114 @@ fn relative_launch_path(path: &str) -> bool {
 
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
+fn detect_image_ext(body: &[u8]) -> Result<&'static str, ApiError> {
+    if body.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Ok("png")
+    } else if body.starts_with(b"\xff\xd8\xff") {
+        Ok("jpg")
+    } else if body.starts_with(b"RIFF") && body.get(8..12) == Some(b"WEBP") {
+        Ok("webp")
+    } else {
+        Err(ApiError::InvalidImage)
+    }
+}
+
+async fn put_library_cover(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| LIBRARY_NOT_FOUND)?;
+    let body = body.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::PayloadTooLarge
+        } else {
+            ApiError::InvalidImage
+        }
+    })?;
+    let ext = detect_image_ext(&body)?;
+    run_admin(state, move |state| {
+        let sources = {
+            let catalog = state.read_catalog();
+            if !catalog.libraries.iter().any(|lib| lib.id == id) {
+                return Err(LIBRARY_NOT_FOUND);
+            }
+            catalog.source_paths.clone()
+        };
+        let data_dir = &state.config.data_dir;
+        let target =
+            resolved_path(&data_dir.join("libraries").join(&id)).map_err(|_| ApiError::Internal)?;
+        for source in sources {
+            let source = resolved_path(&source).map_err(|_| ApiError::Internal)?;
+            if target.starts_with(&source) || source.starts_with(&target) {
+                tracing::warn!(library_id = %id, "library cover directory overlaps a game source");
+                return Err(ApiError::Internal);
+            }
+        }
+        let dir = library_cover_dir(data_dir, &id, true).map_err(|error| {
+            tracing::warn!(library_id = %id, %error, "library cover directory check failed");
+            ApiError::Internal
+        })?;
+        atomic_write(&dir.join(format!("cover.{ext}")), &body)
+            .and_then(|()| remove_library_cover_files(&dir, Some(ext)))
+            .map_err(|error| {
+                tracing::warn!(library_id = %id, %error, "library cover write failed");
+                ApiError::Internal
+            })?;
+        let (cover_path, cover_digest) = catalog::read_library_cover(data_dir, &id);
+        let cover_url = {
+            let mut catalog = state
+                .catalog
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            catalog
+                .reload_library_cover(&id, cover_path, cover_digest)
+                .and_then(LibrarySnapshot::cover_url)
+        };
+        Ok(json_response(json!({ "cover_url": cover_url })))
+    })
+    .await
+}
+
+async fn delete_library_cover(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| LIBRARY_NOT_FOUND)?;
+    run_admin(state, move |state| {
+        let sources = {
+            let catalog = state.read_catalog();
+            if !catalog.libraries.iter().any(|lib| lib.id == id) {
+                return Err(LIBRARY_NOT_FOUND);
+            }
+            catalog.source_paths.clone()
+        };
+        let data_dir = &state.config.data_dir;
+        let target =
+            resolved_path(&data_dir.join("libraries").join(&id)).map_err(|_| ApiError::Internal)?;
+        for source in sources {
+            let source = resolved_path(&source).map_err(|_| ApiError::Internal)?;
+            if target.starts_with(&source) || source.starts_with(&target) {
+                tracing::warn!(library_id = %id, "library cover directory overlaps a game source");
+                return Err(ApiError::Internal);
+            }
+        }
+        let result = library_cover_dir(data_dir, &id, false)
+            .and_then(|dir| remove_library_cover_files(&dir, None));
+        ignore_missing(result).map_err(|error| {
+            tracing::warn!(library_id = %id, %error, "library cover delete failed");
+            ApiError::Internal
+        })?;
+        let mut catalog = state
+            .catalog
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        catalog.reload_library_cover(&id, None, [0; 32]);
+        Ok(json_response(json!({ "cover_url": Value::Null })))
+    })
+    .await
+}
+
 async fn put_asset(
     State(state): State<AppState>,
     path: Result<Path<(String, String)>, PathRejection>,
@@ -802,15 +1943,7 @@ async fn put_asset(
             ApiError::InvalidImage
         }
     })?;
-    let ext = if body.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "png"
-    } else if body.starts_with(b"\xff\xd8\xff") {
-        "jpg"
-    } else if body.starts_with(b"RIFF") && body.get(8..12) == Some(b"WEBP") {
-        "webp"
-    } else {
-        return Err(ApiError::InvalidImage);
-    };
+    let ext = detect_image_ext(&body)?;
     edit_game(
         state,
         id,
@@ -914,6 +2047,26 @@ fn game_data_dir(data_dir: &FsPath, game: &GameRecord, create: bool) -> io::Resu
     let directory = meta.join(&game.id);
     check_directory(&directory, create)?;
     Ok(directory)
+}
+
+fn library_cover_dir(data_dir: &FsPath, library_id: &str, create: bool) -> io::Result<PathBuf> {
+    if create {
+        fs::create_dir_all(data_dir)?;
+    }
+    let libraries = data_dir.join("libraries");
+    check_directory(&libraries, create)?;
+    let directory = libraries.join(library_id);
+    check_directory(&directory, create)?;
+    Ok(directory)
+}
+
+fn remove_library_cover_files(dir: &FsPath, keep: Option<&str>) -> io::Result<()> {
+    for ext in AssetSlot::EXTENSIONS {
+        if Some(ext) != keep {
+            ignore_missing(fs::remove_file(dir.join(format!("cover.{ext}"))))?;
+        }
+    }
+    Ok(())
 }
 
 fn check_directory(path: &FsPath, create: bool) -> io::Result<()> {
@@ -1027,11 +2180,12 @@ mod tests {
             );
             let config = config::load_from_cli(config::CliArgs {
                 repo_dir: Some(temp.path().join("pc")),
-                data_dir: Some(data),
+                data_dir: Some(data.clone()),
                 ..Default::default()
             })
             .unwrap();
-            let state = AppState::new(Arc::new(config), catalog);
+            let auth = Arc::new(AuthStore::load(&data).unwrap());
+            let state = AppState::new(Arc::new(config), catalog, auth);
             Self {
                 temp,
                 root,
@@ -1047,6 +2201,16 @@ mod tests {
 
         fn url(&self, suffix: &str) -> String {
             format!("{GAMES}/{}{suffix}", self.id)
+        }
+
+        async fn setup_admin_cookie(&self) -> String {
+            let issued = self
+                .state
+                .auth
+                .setup_first_admin("admin", Some("管理员"), "admin-pass-123", "test-agent")
+                .await
+                .unwrap();
+            format!("{SESSION_COOKIE_NAME}={}", issued.raw_token)
         }
     }
 
@@ -1067,6 +2231,55 @@ mod tests {
     async fn get(router: Router, url: &str) -> Response {
         router
             .oneshot(Request::get(url).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn get_with_cookie(router: Router, url: &str, cookie: &str) -> Response {
+        router
+            .oneshot(
+                Request::get(url)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn get_with_auth(router: Router, url: &str, auth: &str) -> Response {
+        router
+            .oneshot(
+                Request::get(url)
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn cookie_pair_from_response(response: &Response) -> String {
+        let set_cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        set_cookie.split(';').next().unwrap().trim().to_owned()
+    }
+
+    async fn request_with_cookie(
+        router: Router,
+        method: &str,
+        url: &str,
+        cookie: Option<&str>,
+        body: impl Into<Body>,
+    ) -> Response {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(url)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        router
+            .oneshot(request.body(body.into()).unwrap())
             .await
             .unwrap()
     }
@@ -1098,12 +2311,33 @@ mod tests {
     #[tokio::test]
     async fn r1_lists_libraries_in_config_order() {
         let fixture = Fixture::new("Moon Folder");
-        let response = get(fixture.router(), "/api/v1/libraries").await;
+        let cookie = fixture.setup_admin_cookie().await;
+        let response = get_with_cookie(fixture.router(), "/api/v1/libraries", &cookie).await;
         assert_eq!(
             json_body(response, StatusCode::OK).await,
             json!({"libraries": [
-                {"id": "pc", "name": "库 pc", "game_count": 2, "path_count": 2, "error_count": 2},
-                {"id": "indie", "name": "库 indie", "game_count": 1, "path_count": 1, "error_count": 0},
+                {
+                    "id": "pc",
+                    "name": "库 pc",
+                    "game_count": 2,
+                    "path_count": 2,
+                    "error_count": 2,
+                    "total_size_bytes": 0,
+                    "cover_url": Value::Null,
+                    "preview_covers": [fixture.url("/assets/cover_p")],
+                    "scanning": false,
+                },
+                {
+                    "id": "indie",
+                    "name": "库 indie",
+                    "game_count": 1,
+                    "path_count": 1,
+                    "error_count": 0,
+                    "total_size_bytes": 0,
+                    "cover_url": Value::Null,
+                    "preview_covers": [],
+                    "scanning": false,
+                },
             ]})
         );
     }
@@ -1111,14 +2345,29 @@ mod tests {
     #[tokio::test]
     async fn r2_reports_scan_state_and_errors() {
         let fixture = Fixture::new("Moon Folder");
-        let response = get(fixture.router(), "/api/v1/health").await;
+        let health = json_body(
+            get(fixture.router(), "/api/v1/health").await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(health, json!({"status": "ok", "initialized": false}));
+
+        let cookie = fixture.setup_admin_cookie().await;
+        let health = json_body(
+            get(fixture.router(), "/api/v1/health").await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(health, json!({"status": "ok", "initialized": true}));
+
+        let response = get_with_cookie(fixture.router(), "/api/v1/admin/overview", &cookie).await;
         let body = json_body(response, StatusCode::OK).await;
         let catalog = fixture.state.read_catalog();
-        assert_eq!(body["status"], "ok");
         assert_eq!(body["library_count"], 2);
         assert_eq!(body["game_count"], 3);
         assert_eq!(body["scanned_at"], catalog.scanned_at);
         assert_eq!(body["etag"], catalog.etag);
+        assert_eq!(body["legacy_token_configured"], false);
         let errors = body["scan_errors"].as_array().unwrap();
         assert_eq!(errors.len(), 2);
         assert!(errors.iter().any(|e| e["library_id"] == "pc"
@@ -1135,6 +2384,7 @@ mod tests {
     #[tokio::test]
     async fn r3_filters_games_and_only_exposes_public_fields() {
         let fixture = Fixture::new("Moon Folder");
+        let cookie = fixture.setup_admin_cookie().await;
         for (query, titles) in [
             ("", &["Night Lake", "Broken", "Ridge"][..]),
             ("?library=pc", &["Night Lake", "Broken"]),
@@ -1144,10 +2394,10 @@ mod tests {
             ("?q=DECK%20vER", &["Night Lake"]),
             ("?library=pc&q=%20DECK%20", &["Night Lake"]),
             ("?library=indie&q=deck", &[]),
-            ("?library=unknown", &[]),
             ("?library=%20&q=%20", &["Night Lake", "Broken", "Ridge"]),
         ] {
-            let response = get(fixture.router(), &format!("{GAMES}{query}")).await;
+            let response =
+                get_with_cookie(fixture.router(), &format!("{GAMES}{query}"), &cookie).await;
             let body = json_body(response, StatusCode::OK).await;
             let games = body["games"].as_array().unwrap();
             let actual: Vec<_> = games
@@ -1167,7 +2417,17 @@ mod tests {
                 );
             }
         }
-        let response = get(fixture.router(), &format!("{GAMES}?q=a&q=b")).await;
+        assert_not_found(
+            get_with_cookie(
+                fixture.router(),
+                &format!("{GAMES}?library=unknown"),
+                &cookie,
+            )
+            .await,
+        )
+        .await;
+        let response =
+            get_with_cookie(fixture.router(), &format!("{GAMES}?q=a&q=b"), &cookie).await;
         assert_eq!(
             json_body(response, StatusCode::BAD_REQUEST).await["error"]["code"],
             "BAD_REQUEST"
@@ -1177,11 +2437,17 @@ mod tests {
     #[tokio::test]
     async fn r4_negotiates_etag_and_preserves_cache_headers() {
         let fixture = Fixture::new("Moon Folder");
-        let initial = get(fixture.router(), GAMES).await;
+        let cookie = fixture.setup_admin_cookie().await;
+        let initial = get_with_cookie(fixture.router(), GAMES, &cookie).await;
         assert_eq!(initial.status(), StatusCode::OK);
-        assert_eq!(initial.headers()[header::CACHE_CONTROL], "no-cache");
+        assert_eq!(
+            initial.headers()[header::CACHE_CONTROL],
+            "private, no-cache"
+        );
+        assert_eq!(initial.headers()[header::VARY], "Cookie");
         let etag = initial.headers()[header::ETAG].to_str().unwrap();
-        assert_eq!(etag, fixture.state.read_catalog().etag);
+        let expected_etag = scoped_etag(&fixture.state.read_catalog().etag, "all");
+        assert_eq!(etag, expected_etag);
 
         for (values, status) in [
             (vec![etag.to_owned()], StatusCode::NOT_MODIFIED),
@@ -1198,6 +2464,7 @@ mod tests {
             (vec!["W/\"*,old\"".to_owned()], StatusCode::OK),
         ] {
             let mut request = Request::get(format!("{GAMES}?library=indie"))
+                .header(header::COOKIE, &cookie)
                 .body(Body::empty())
                 .unwrap();
             for value in values {
@@ -1208,7 +2475,11 @@ mod tests {
             let response = fixture.router().oneshot(request).await.unwrap();
             assert_eq!(response.status(), status);
             assert_eq!(response.headers()[header::ETAG], etag);
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-cache");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, no-cache"
+            );
+            assert_eq!(response.headers()[header::VARY], "Cookie");
             if status == StatusCode::NOT_MODIFIED {
                 assert!(body_bytes(response).await.is_empty());
             } else {
@@ -1223,7 +2494,8 @@ mod tests {
     #[tokio::test]
     async fn r5_returns_complete_game_detail_or_json_404() {
         let fixture = Fixture::new("Moon Folder");
-        let response = get(fixture.router(), &fixture.url("")).await;
+        let cookie = fixture.setup_admin_cookie().await;
+        let response = get_with_cookie(fixture.router(), &fixture.url(""), &cookie).await;
         assert_eq!(
             json_body(response, StatusCode::OK).await,
             json!({
@@ -1240,20 +2512,23 @@ mod tests {
                 "assets": {"cover_p": fixture.url("/assets/cover_p")},
             })
         );
-        assert_not_found(get(fixture.router(), "/api/v1/games/missing").await).await;
+        assert_not_found(get_with_cookie(fixture.router(), "/api/v1/games/missing", &cookie).await)
+            .await;
     }
 
     #[tokio::test]
     async fn r6_serves_asset_bytes_and_range_with_cache_headers() {
         let fixture = Fixture::new("Moon Folder");
+        let cookie = fixture.setup_admin_cookie().await;
         let url = fixture.url("/assets/cover_p");
-        let response = get(fixture.router(), &url).await;
+        let response = get_with_cookie(fixture.router(), &url, &cookie).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
         assert_eq!(
             response.headers()[header::CACHE_CONTROL],
-            "public, max-age=300"
+            "private, max-age=300"
         );
+        assert_eq!(response.headers()[header::VARY], "Cookie");
         assert_eq!(
             response.headers()[header::CONTENT_LENGTH],
             IMAGE.len().to_string()
@@ -1262,6 +2537,7 @@ mod tests {
         assert_eq!(body_bytes(response).await.as_ref(), IMAGE);
 
         let request = Request::get(url)
+            .header(header::COOKIE, &cookie)
             .header(header::RANGE, "bytes=0-3")
             .body(Body::empty())
             .unwrap();
@@ -1269,27 +2545,29 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
             response.headers()[header::CACHE_CONTROL],
-            "public, max-age=300"
+            "private, max-age=300"
         );
+        assert_eq!(response.headers()[header::VARY], "Cookie");
         assert_eq!(body_bytes(response).await.as_ref(), &IMAGE[..4]);
     }
 
     #[tokio::test]
     async fn r7_rejects_invalid_missing_and_non_file_assets() {
         let fixture = Fixture::new("Moon Folder");
+        let cookie = fixture.setup_admin_cookie().await;
         for url in [
             fixture.url("/assets/not_a_slot"),
             fixture.url("/assets/%FF"),
             fixture.url("/assets/hero"),
             "/api/v1/games/missing/assets/cover_p".to_owned(),
         ] {
-            assert_not_found(get(fixture.router(), &url).await).await;
+            assert_not_found(get_with_cookie(fixture.router(), &url, &cookie).await).await;
         }
         let url = fixture.url("/assets/cover_p");
         fs::remove_file(&fixture.cover).unwrap();
-        assert_not_found(get(fixture.router(), &url).await).await;
+        assert_not_found(get_with_cookie(fixture.router(), &url, &cookie).await).await;
         fs::create_dir(&fixture.cover).unwrap();
-        assert_not_found(get(fixture.router(), &url).await).await;
+        assert_not_found(get_with_cookie(fixture.router(), &url, &cookie).await).await;
     }
 
     fn assert_archive(bytes: &[u8], expected: &[(&str, &[u8])]) {
@@ -1327,6 +2605,7 @@ mod tests {
     #[tokio::test]
     async fn d1_streams_ordered_store_archive_with_nested_and_empty_directories() {
         let fixture = Fixture::new("月光 Game");
+        let cookie = fixture.setup_admin_cookie().await;
         let bin = mkdir(&fixture.root, "bin");
         let empty = mkdir(&fixture.root, "empty");
         mkdir(&empty, "nested");
@@ -1337,7 +2616,7 @@ mod tests {
         fs::write(fixture.root.join("a-first.txt"), b"first").unwrap();
         fs::write(fixture.root.join("zero.dat"), b"").unwrap();
 
-        let response = get(fixture.router(), &fixture.url("/download")).await;
+        let response = get_with_cookie(fixture.router(), &fixture.url("/download"), &cookie).await;
         assert_eq!(
             response.headers()[header::CONTENT_DISPOSITION],
             "attachment; filename=\"___Game.zip\"; filename*=UTF-8''%E6%9C%88%E5%85%89%20Game.zip"
@@ -1370,7 +2649,8 @@ mod tests {
     #[tokio::test]
     async fn d2_streams_valid_empty_archive() {
         let fixture = Fixture::new("Empty");
-        let response = get(fixture.router(), &fixture.url("/download")).await;
+        let cookie = fixture.setup_admin_cookie().await;
+        let response = get_with_cookie(fixture.router(), &fixture.url("/download"), &cookie).await;
         let bytes = archive_bytes(response).await;
         assert_eq!(bytes.len(), 22);
         assert_archive(&bytes, &[]);
@@ -1379,11 +2659,21 @@ mod tests {
     #[tokio::test]
     async fn d3_returns_json_404_for_missing_game_or_removed_directory() {
         let fixture = Fixture::new("Missing");
-        assert_not_found(get(fixture.router(), "/api/v1/games/missing/download").await).await;
+        let cookie = fixture.setup_admin_cookie().await;
+        assert_not_found(
+            get_with_cookie(fixture.router(), "/api/v1/games/missing/download", &cookie).await,
+        )
+        .await;
         fs::remove_dir(&fixture.root).unwrap();
-        assert_not_found(get(fixture.router(), &fixture.url("/download")).await).await;
+        assert_not_found(
+            get_with_cookie(fixture.router(), &fixture.url("/download"), &cookie).await,
+        )
+        .await;
         fs::write(&fixture.root, b"replacement file").unwrap();
-        assert_not_found(get(fixture.router(), &fixture.url("/download")).await).await;
+        assert_not_found(
+            get_with_cookie(fixture.router(), &fixture.url("/download"), &cookie).await,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1394,6 +2684,7 @@ mod tests {
         use std::os::windows::fs::{symlink_dir, symlink_file};
 
         let fixture = Fixture::new("Links");
+        let cookie = fixture.setup_admin_cookie().await;
         let outside = mkdir(fixture.temp.path(), "outside");
         let secret = outside.join("secret.txt");
         fs::write(&secret, b"outside content").unwrap();
@@ -1419,17 +2710,20 @@ mod tests {
             }
         }
         let url = fixture.url("/download");
-        let bytes = archive_bytes(get(fixture.router(), &url).await).await;
+        let bytes = archive_bytes(get_with_cookie(fixture.router(), &url, &cookie).await).await;
         assert_archive(&bytes, &[("valid.txt", b"inside content")]);
         if !skipped {
             let moved = fixture.temp.path().join("moved");
             fs::rename(&fixture.root, moved).unwrap();
             symlink_dir(&outside, &fixture.root).unwrap();
-            assert_not_found(get(fixture.router(), &url).await).await;
+            assert_not_found(get_with_cookie(fixture.router(), &url, &cookie).await).await;
 
             fs::remove_file(&fixture.cover).unwrap();
             symlink_file(&secret, &fixture.cover).unwrap();
-            assert_not_found(get(fixture.router(), &fixture.url("/assets/cover_p")).await).await;
+            assert_not_found(
+                get_with_cookie(fixture.router(), &fixture.url("/assets/cover_p"), &cookie).await,
+            )
+            .await;
         }
     }
 
@@ -1450,6 +2744,7 @@ mod tests {
                     |State(state): State<AppState>, path: Result<Path<String>, PathRejection>| {
                         download_with_limits(
                             state,
+                            None,
                             path,
                             ZipLimits {
                                 size: 64,
@@ -1524,6 +2819,7 @@ mod tests {
     #[tokio::test]
     async fn d6_encodes_special_download_names_and_pure_chinese_fallback() {
         let fixture = Fixture::new("Header Fixture");
+        let cookie = fixture.setup_admin_cookie().await;
         for (name, fallback, encoded) in [
             (
                 "Game \"月\" 100%'",
@@ -1538,7 +2834,8 @@ mod tests {
                 let index = catalog.games_by_id[&fixture.id];
                 catalog.games[index].folder_name = name.to_owned();
             }
-            let response = get(fixture.router(), &fixture.url("/download")).await;
+            let response =
+                get_with_cookie(fixture.router(), &fixture.url("/download"), &cookie).await;
             assert_eq!(response.status(), StatusCode::OK);
             let disposition = response.headers()[header::CONTENT_DISPOSITION]
                 .to_str()
@@ -1599,7 +2896,8 @@ mod tests {
             })
             .unwrap();
             let catalog = scan(&config.libraries, &config.data_dir);
-            crate::build_app(AppState::new(Arc::new(config), catalog))
+            let auth = Arc::new(AuthStore::load(&config.data_dir).unwrap());
+            crate::build_app(AppState::new(Arc::new(config), catalog, auth))
         }
 
         fn edit_url(&self, suffix: &str) -> String {
@@ -1642,23 +2940,28 @@ mod tests {
     #[tokio::test]
     async fn console_routes_require_admin_and_report_config_mode() {
         let fixture = AdminFixture::new();
-        let disabled = fixture.router(false, false);
-        let health = json_body(
-            get(disabled.clone(), "/api/v1/health").await,
-            StatusCode::OK,
-        )
-        .await;
-        assert_eq!(health["admin_enabled"], false);
+        let uninit = fixture.router(false, false);
+        let health = json_body(get(uninit.clone(), "/api/v1/health").await, StatusCode::OK).await;
+        assert_eq!(health, json!({"status": "ok", "initialized": false}));
         assert_error(
-            get(disabled, SESSION).await,
+            get(uninit, SESSION).await,
             StatusCode::SERVICE_UNAVAILABLE,
-            "ADMIN_DISABLED",
+            "SETUP_REQUIRED",
         )
         .await;
 
         let router = fixture.router(true, false);
+        let setup_res = request_with_cookie(
+            router.clone(),
+            "POST",
+            "/api/v1/auth/setup",
+            None,
+            r#"{"username":"admin","password":"admin-password-123"}"#,
+        )
+        .await;
+        assert_eq!(setup_res.status(), StatusCode::CREATED);
         let health = json_body(get(router.clone(), "/api/v1/health").await, StatusCode::OK).await;
-        assert_eq!(health["admin_enabled"], true);
+        assert_eq!(health, json!({"status": "ok", "initialized": true}));
         let library_url = format!("{ADMIN_LIBRARIES}/local");
         for (method, url) in [
             ("GET", SESSION),
@@ -1747,6 +3050,23 @@ mod tests {
         fs::write(&meta, r#"{"schema_version":1,"title":"Retained metadata"}"#).unwrap();
         let router = fixture.router(true, false);
         let url = format!("{ADMIN_LIBRARIES}/extra");
+        async fn wait_for_library_scan(router: Router, lib_id: &str) {
+            for _ in 0..100 {
+                let res = get_with_auth(router.clone(), "/api/v1/libraries", TOKEN).await;
+                let libs = json_body(res, StatusCode::OK).await;
+                if let Some(lib) = libs["libraries"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|item| item["id"] == lib_id))
+                {
+                    if lib["scanning"] == false {
+                        return;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("library scan did not finish in time for {lib_id}");
+        }
+
         for (method, path, payload, status, library_count, game_id) in [
             (
                 "POST",
@@ -1771,7 +3091,6 @@ mod tests {
             assert_eq!(body["config_mode"], "file");
             assert_eq!(body["config_writable"], true);
             assert_eq!(body["library_count"], library_count);
-            assert_eq!(body["game_count"], library_count);
             assert!(body["scanned_at"].as_str().unwrap().ends_with('Z'));
             assert!(body["duration_ms"].as_u64().is_some());
             assert_eq!(body["scan_errors"], json!([]));
@@ -1780,14 +3099,16 @@ mod tests {
                 assert_eq!(body["libraries"][1]["name"], "Added");
                 assert_eq!(body["libraries"][1]["paths"].as_array().unwrap().len(), 1);
                 assert_eq!(body["libraries"][1]["paths"][0]["raw"], "second");
+                wait_for_library_scan(router.clone(), "extra").await;
             } else if method == "PUT" {
                 assert_eq!(body["libraries"][1]["id"], "extra");
                 assert_eq!(body["libraries"][1]["name"], "Updated");
                 assert_eq!(body["libraries"][1]["paths"][0]["raw"], "third");
+                wait_for_library_scan(router.clone(), "extra").await;
             }
             let persisted = fixture.router(true, false);
             for instance in [router.clone(), persisted] {
-                let response = get(instance, GAMES).await;
+                let response = get_with_auth(instance, GAMES, TOKEN).await;
                 let games = json_body(response, StatusCode::OK).await;
                 let games = games["games"].as_array().unwrap();
                 assert_eq!(games.len(), library_count);
@@ -1798,11 +3119,14 @@ mod tests {
                     );
                 }
             }
-            let response = get(router.clone(), GAMES).await;
-            assert_eq!(
-                response.headers()[header::ETAG],
-                body["etag"].as_str().unwrap()
-            );
+            let response = get_with_auth(router.clone(), GAMES, TOKEN).await;
+            let latest_etag = response.headers()[header::ETAG].clone();
+            if method == "DELETE" {
+                assert_eq!(
+                    latest_etag,
+                    scoped_etag(body["etag"].as_str().unwrap(), "all")
+                );
+            }
         }
         assert!(added.is_dir());
         assert!(updated.is_dir());
@@ -1814,7 +3138,8 @@ mod tests {
         let fixture = AdminFixture::new();
         let router = fixture.router(true, false);
         let before = fs::read(&fixture.config_path).unwrap();
-        let etag = get(router.clone(), GAMES).await.headers()[header::ETAG].clone();
+        let etag =
+            get_with_auth(router.clone(), GAMES, TOKEN).await.headers()[header::ETAG].clone();
         let local = format!("{ADMIN_LIBRARIES}/local");
         let missing = format!("{ADMIN_LIBRARIES}/missing");
         for (method, url, payload, status, code) in [
@@ -1877,14 +3202,18 @@ mod tests {
             .await;
         }
         assert_eq!(fs::read(&fixture.config_path).unwrap(), before);
-        assert_eq!(get(router, GAMES).await.headers()[header::ETAG], etag);
+        assert_eq!(
+            get_with_auth(router, GAMES, TOKEN).await.headers()[header::ETAG],
+            etag
+        );
     }
 
     #[tokio::test]
     async fn library_save_failure_preserves_index_and_redacts_config_contents() {
         let fixture = AdminFixture::new();
         let router = fixture.router(true, false);
-        let etag = get(router.clone(), GAMES).await.headers()[header::ETAG].clone();
+        let etag =
+            get_with_auth(router.clone(), GAMES, TOKEN).await.headers()[header::ETAG].clone();
         let invalid = "admin_token = 'fixture-token' junk";
         fs::write(&fixture.config_path, invalid).unwrap();
         let response = admin_request(
@@ -1899,7 +3228,10 @@ mod tests {
         assert_eq!(body["error"]["code"], "CONFIG_SAVE_FAILED");
         assert!(!body.to_string().contains("fixture-token"));
         assert_eq!(fs::read_to_string(&fixture.config_path).unwrap(), invalid);
-        assert_eq!(get(router, GAMES).await.headers()[header::ETAG], etag);
+        assert_eq!(
+            get_with_auth(router, GAMES, TOKEN).await.headers()[header::ETAG],
+            etag
+        );
     }
 
     #[tokio::test]
@@ -2032,19 +3364,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a1_admin_disabled() {
+    async fn a1_admin_unconfigured_token_allows_cookie_admin() {
         let fixture = AdminFixture::new();
+        let router = fixture.router(false, false);
         assert_error(
-            admin_request(
-                fixture.router(false, false),
-                "POST",
-                RESCAN,
-                Some(TOKEN),
-                "",
-            )
-            .await,
+            admin_request(router.clone(), "POST", RESCAN, Some(TOKEN), "").await,
             StatusCode::SERVICE_UNAVAILABLE,
-            "ADMIN_DISABLED",
+            "SETUP_REQUIRED",
+        )
+        .await;
+        let setup = request_with_cookie(
+            router.clone(),
+            "POST",
+            "/api/v1/auth/setup",
+            None,
+            r#"{"username":"admin","password":"admin-password-123"}"#,
+        )
+        .await;
+        assert_eq!(setup.status(), StatusCode::CREATED);
+        let cookie = cookie_pair_from_response(&setup);
+        let rescan_res =
+            request_with_cookie(router.clone(), "POST", RESCAN, Some(&cookie), "").await;
+        assert_eq!(rescan_res.status(), StatusCode::OK);
+        assert_error(
+            admin_request(router, "POST", RESCAN, Some(TOKEN), "").await,
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
         )
         .await;
     }
@@ -2053,6 +3398,15 @@ mod tests {
     async fn a2_admin_rejects_missing_or_invalid_credentials() {
         let fixture = AdminFixture::new();
         let router = fixture.router(true, false);
+        let setup = request_with_cookie(
+            router.clone(),
+            "POST",
+            "/api/v1/auth/setup",
+            None,
+            r#"{"username":"admin","password":"admin-password-123"}"#,
+        )
+        .await;
+        assert_eq!(setup.status(), StatusCode::CREATED);
         for token in [
             None,
             Some("Basic fixture-token"),
@@ -2072,7 +3426,8 @@ mod tests {
     async fn a3_rescan_reloads_config_and_replaces_catalog() {
         let fixture = AdminFixture::new();
         let router = fixture.router(true, false);
-        let before = get(router.clone(), GAMES).await.headers()[header::ETAG].clone();
+        let before =
+            get_with_auth(router.clone(), GAMES, TOKEN).await.headers()[header::ETAG].clone();
         mkdir(fixture.temp.path(), "repo/new");
         fixture.write_config("updated");
         let response = admin_request(
@@ -2089,11 +3444,11 @@ mod tests {
         assert!(summary["scanned_at"].as_str().unwrap().ends_with('Z'));
         assert!(summary["duration_ms"].as_u64().is_some());
         assert_eq!(summary["scan_errors"], json!([]));
-        let response = get(router, GAMES).await;
+        let response = get_with_auth(router, GAMES, TOKEN).await;
         assert_ne!(response.headers()[header::ETAG], before);
         assert_eq!(
             response.headers()[header::ETAG],
-            summary["etag"].as_str().unwrap()
+            scoped_etag(summary["etag"].as_str().unwrap(), "all")
         );
         let games = json_body(response, StatusCode::OK).await;
         assert_eq!(games["games"][0]["title"], "new");
@@ -2104,7 +3459,7 @@ mod tests {
     async fn a4_failed_rescan_preserves_old_index_and_hides_toml_source() {
         let fixture = AdminFixture::new();
         let router = fixture.router(true, false);
-        let original = get(router.clone(), GAMES).await;
+        let original = get_with_auth(router.clone(), GAMES, TOKEN).await;
         let etag = original.headers()[header::ETAG].clone();
         let original = body_bytes(original).await;
         fs::write(&fixture.config_path, "admin_token = 'fixture-token' junk").unwrap();
@@ -2115,7 +3470,7 @@ mod tests {
         let message = error["error"]["message"].as_str().unwrap();
         assert!(message.contains("invalid TOML"));
         assert!(!message.contains("fixture-token"));
-        let response = get(router, GAMES).await;
+        let response = get_with_auth(router, GAMES, TOKEN).await;
         assert_eq!(response.headers()[header::ETAG], etag);
         assert_eq!(body_bytes(response).await, original);
     }
@@ -2128,7 +3483,7 @@ mod tests {
         fs::remove_dir(&fixture.root).unwrap();
         let response = admin_request(router.clone(), "POST", RESCAN, Some(TOKEN), "").await;
         assert_eq!(json_body(response, StatusCode::OK).await["game_count"], 1);
-        let games = json_body(get(router, GAMES).await, StatusCode::OK).await;
+        let games = json_body(get_with_auth(router, GAMES, TOKEN).await, StatusCode::OK).await;
         assert_eq!(games["games"][0]["folder_name"], "another");
         assert_eq!(games["games"][0]["library_id"], "default");
     }
@@ -2170,6 +3525,15 @@ mod tests {
         }
         let url = fixture.edit_url("executables");
         let router = fixture.router(true, false);
+        let setup = request_with_cookie(
+            router.clone(),
+            "POST",
+            "/api/v1/auth/setup",
+            None,
+            r#"{"username":"admin","password":"admin-password-123"}"#,
+        )
+        .await;
+        assert_eq!(setup.status(), StatusCode::CREATED);
         for token in [None, Some("Bearer wrong")] {
             assert_error(
                 admin_request(router.clone(), "GET", &url, token, "").await,
@@ -2180,8 +3544,8 @@ mod tests {
         }
         assert_error(
             admin_request(fixture.router(false, false), "GET", &url, Some(TOKEN), "").await,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "ADMIN_DISABLED",
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
         )
         .await;
         let response = admin_request(router.clone(), "GET", &url, Some(TOKEN), "").await;
@@ -2211,7 +3575,8 @@ mod tests {
         fs::write(fixture.root.join("launch.exe"), "source").unwrap();
         mkdir(fixture.temp.path(), "repo/also-installed");
         let router = fixture.router(true, false);
-        let before = get(router.clone(), GAMES).await.headers()[header::ETAG].clone();
+        let before =
+            get_with_auth(router.clone(), GAMES, TOKEN).await.headers()[header::ETAG].clone();
         let response = admin_request(router.clone(), "PUT", &fixture.edit_url("meta"), Some(TOKEN),
             r#"{"schema_version":5,"title":"Updated","sort_title":"A Game","launch":{"exe":"launch.exe"}}"#,
         ).await;
@@ -2226,13 +3591,13 @@ mod tests {
         assert!(!meta.join("meta.json.tmp").exists());
         assert_eq!(
             json_body(
-                get(router.clone(), &fixture.public_url("")).await,
+                get_with_auth(router.clone(), &fixture.public_url(""), TOKEN).await,
                 StatusCode::OK
             )
             .await,
             updated
         );
-        let response = get(router.clone(), GAMES).await;
+        let response = get_with_auth(router.clone(), GAMES, TOKEN).await;
         let updated_etag = response.headers()[header::ETAG].clone();
         assert_ne!(updated_etag, before);
         assert_eq!(
@@ -2241,7 +3606,12 @@ mod tests {
         );
         let response = admin_request(router, "POST", RESCAN, Some(TOKEN), "").await;
         assert_eq!(
-            json_body(response, StatusCode::OK).await["etag"],
+            scoped_etag(
+                json_body(response, StatusCode::OK).await["etag"]
+                    .as_str()
+                    .unwrap(),
+                "all"
+            ),
             updated_etag.to_str().unwrap()
         );
         assert_eq!(
@@ -2259,7 +3629,8 @@ mod tests {
         .unwrap();
         config.libraries.clear();
         let catalog = scan(&config.libraries, &config.data_dir);
-        let router = crate::build_app(AppState::new(Arc::new(config), catalog));
+        let auth = Arc::new(AuthStore::load(&config.data_dir).unwrap());
+        let router = crate::build_app(AppState::new(Arc::new(config), catalog, auth));
         let response = admin_request(router.clone(), "POST", RESCAN, Some(TOKEN), "").await;
         assert_eq!(response.status(), StatusCode::OK);
         let response =
@@ -2308,9 +3679,13 @@ mod tests {
         fs::create_dir_all(fixture.meta_dir()).unwrap();
         fs::write(fixture.meta_dir().join("meta.json"), "{broken").unwrap();
         let router = fixture.router(true, false);
-        let health = "/api/v1/health";
+        let overview = "/api/v1/admin/overview";
         assert_eq!(
-            json_body(get(router.clone(), health).await, StatusCode::OK).await["scan_errors"]
+            json_body(
+                get_with_auth(router.clone(), overview, TOKEN).await,
+                StatusCode::OK
+            )
+            .await["scan_errors"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -2328,10 +3703,18 @@ mod tests {
             json_body(response, StatusCode::OK).await["title"],
             "Repaired"
         );
-        let body = json_body(get(router.clone(), health).await, StatusCode::OK).await;
+        let body = json_body(
+            get_with_auth(router.clone(), overview, TOKEN).await,
+            StatusCode::OK,
+        )
+        .await;
         assert_eq!(body["scan_errors"].as_array().unwrap().len(), 1);
         assert_eq!(body["scan_errors"][0]["item_id"], other_id);
-        let body = json_body(get(router, "/api/v1/libraries").await, StatusCode::OK).await;
+        let body = json_body(
+            get_with_auth(router, "/api/v1/libraries", TOKEN).await,
+            StatusCode::OK,
+        )
+        .await;
         assert_eq!(body["libraries"][0]["error_count"], 1);
     }
 
@@ -2370,7 +3753,8 @@ mod tests {
 
         let public = fixture.public_url("/assets/cover_p");
         let assets = fixture.meta_dir().join("assets");
-        let mut etag = get(router.clone(), GAMES).await.headers()[header::ETAG].clone();
+        let mut etag =
+            get_with_auth(router.clone(), GAMES, TOKEN).await.headers()[header::ETAG].clone();
         for (ext, image) in [
             ("png", max_image.as_slice()),
             ("jpg", &b"\xff\xd8\xffjpeg"[..]),
@@ -2387,12 +3771,13 @@ mod tests {
                 image
             );
             assert_eq!(fs::read_dir(&assets).unwrap().count(), 1);
-            let current = get(router.clone(), GAMES).await.headers()[header::ETAG].clone();
+            let current =
+                get_with_auth(router.clone(), GAMES, TOKEN).await.headers()[header::ETAG].clone();
             assert_ne!(current, etag);
             etag = current;
         }
         assert_eq!(
-            body_bytes(get(router, &public).await).await,
+            body_bytes(get_with_auth(router, &public, TOKEN).await).await,
             b"RIFF\x00\x00\x00\x00WEBP".as_slice()
         );
     }
@@ -2405,17 +3790,900 @@ mod tests {
         fs::write(images.join("logo.jpeg"), b"\xff\xd8\xff").unwrap();
         fs::write(images.join("icon.png"), IMAGE).unwrap();
         let router = fixture.router(true, false);
-        let before = get(router.clone(), GAMES).await.headers()[header::ETAG].clone();
+        let before =
+            get_with_auth(router.clone(), GAMES, TOKEN).await.headers()[header::ETAG].clone();
         let url = fixture.edit_url("assets/logo");
         let expected = json!({"assets":{"icon":fixture.public_url("/assets/icon")}});
         let first = admin_request(router.clone(), "DELETE", &url, Some(TOKEN), "").await;
         assert_eq!(json_body(first, StatusCode::OK).await, expected);
-        let after = get(router.clone(), GAMES).await.headers()[header::ETAG].clone();
+        let after =
+            get_with_auth(router.clone(), GAMES, TOKEN).await.headers()[header::ETAG].clone();
         assert_ne!(before, after);
-        assert_not_found(get(router.clone(), &fixture.public_url("/assets/logo")).await).await;
+        assert_not_found(
+            get_with_auth(router.clone(), &fixture.public_url("/assets/logo"), TOKEN).await,
+        )
+        .await;
         let second = admin_request(router.clone(), "DELETE", &url, Some(TOKEN), "").await;
         assert_eq!(json_body(second, StatusCode::OK).await, expected);
-        assert_eq!(get(router, GAMES).await.headers()[header::ETAG], after);
+        assert_eq!(
+            get_with_auth(router, GAMES, TOKEN).await.headers()[header::ETAG],
+            after
+        );
         assert_eq!(fs::read_dir(images).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn auth_setup_initializes_once_and_prevents_concurrent_race() {
+        let fixture = Fixture::new("Race Game");
+        let status = json_body(
+            get(fixture.router(), "/api/v1/auth/status").await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            status,
+            json!({"initialized": false, "authenticated": false, "user": Value::Null})
+        );
+        assert_error(
+            get(fixture.router(), GAMES).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SETUP_REQUIRED",
+        )
+        .await;
+
+        let r1 = fixture.router();
+        let r2 = fixture.router();
+        let payload =
+            r#"{"username":"admin","display_name":"Admin","password":"strong-password-1"}"#;
+        let (res1, res2) = tokio::join!(
+            request_with_cookie(r1, "POST", "/api/v1/auth/setup", None, payload),
+            request_with_cookie(r2, "POST", "/api/v1/auth/setup", None, payload),
+        );
+        let mut statuses = [res1.status(), res2.status()];
+        statuses.sort_by_key(|status| status.as_u16());
+        assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
+
+        let conflict = if res1.status() == StatusCode::CONFLICT {
+            res1
+        } else {
+            res2
+        };
+        assert_error(conflict, StatusCode::CONFLICT, "ALREADY_INITIALIZED").await;
+    }
+
+    #[tokio::test]
+    async fn auth_cookie_attributes_and_csrf_protection() {
+        let fixture = Fixture::new("Cookie Game");
+        let setup_res = request_with_cookie(
+            fixture.router(),
+            "POST",
+            "/api/v1/auth/setup",
+            None,
+            r#"{"username":"admin","password":"strong-password-1"}"#,
+        )
+        .await;
+        assert_eq!(setup_res.status(), StatusCode::CREATED);
+        let set_cookie = setup_res.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(set_cookie.starts_with("arcadock_session="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("Path=/"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        assert!(set_cookie.contains("Max-Age=34560000"));
+        assert!(!set_cookie.contains("Secure"));
+        let cookie = cookie_pair_from_response(&setup_res);
+
+        // HTTPS via X-Forwarded-Proto attaches Secure; remember_me=false omits Max-Age.
+        let login_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-proto", "https, http")
+            .body(Body::from(
+                r#"{"username":"admin","password":"strong-password-1","remember_me":false}"#,
+            ))
+            .unwrap();
+        let login_res = fixture.router().oneshot(login_req).await.unwrap();
+        assert_eq!(login_res.status(), StatusCode::OK);
+        let login_cookie = login_res.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(login_cookie.contains("Secure"));
+        assert!(!login_cookie.contains("Max-Age="));
+
+        // Cross-origin Origin header rejected.
+        let cross_origin = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/logout")
+            .header(header::COOKIE, &cookie)
+            .header(header::HOST, "arcadock.local:8080")
+            .header(header::ORIGIN, "https://evil.example")
+            .body(Body::empty())
+            .unwrap();
+        assert_error(
+            fixture.router().oneshot(cross_origin).await.unwrap(),
+            StatusCode::FORBIDDEN,
+            "CSRF_REJECTED",
+        )
+        .await;
+
+        // Sec-Fetch-Site: cross-site rejected when Origin absent.
+        let sec_fetch = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/logout")
+            .header(header::COOKIE, &cookie)
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap();
+        assert_error(
+            fixture.router().oneshot(sec_fetch).await.unwrap(),
+            StatusCode::FORBIDDEN,
+            "CSRF_REJECTED",
+        )
+        .await;
+
+        // Same-origin matching X-Forwarded-Host allowed.
+        let same_origin = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/logout")
+            .header(header::COOKIE, &cookie)
+            .header("x-forwarded-host", "Games.Example.COM")
+            .header(header::ORIGIN, "https://games.example.com:443")
+            .body(Body::empty())
+            .unwrap();
+        let logout_res = fixture.router().oneshot(same_origin).await.unwrap();
+        assert_eq!(logout_res.status(), StatusCode::OK);
+        let clear = logout_res.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(clear.contains("Max-Age=0"));
+        assert_eq!(clear.split(';').next().unwrap(), "arcadock_session=");
+    }
+
+    #[tokio::test]
+    async fn auth_login_rate_limits_after_ten_failures() {
+        let fixture = Fixture::new("Rate Limit");
+        let _ = fixture.setup_admin_cookie().await;
+        for _ in 0..10 {
+            let res = request_with_cookie(
+                fixture.router(),
+                "POST",
+                "/api/v1/auth/login",
+                None,
+                r#"{"username":"admin","password":"wrong-password"}"#,
+            )
+            .await;
+            assert_error(res, StatusCode::UNAUTHORIZED, "INVALID_CREDENTIALS").await;
+        }
+        let blocked = request_with_cookie(
+            fixture.router(),
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            r#"{"username":"admin","password":"admin-pass-123"}"#,
+        )
+        .await;
+        assert_error(blocked, StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED").await;
+    }
+
+    #[tokio::test]
+    async fn auth_user_cannot_access_unauthorized_libraries_or_admin_routes() {
+        let fixture = Fixture::new("Moon Folder");
+        let admin_cookie = fixture.setup_admin_cookie().await;
+
+        let create_res = request_with_cookie(
+            fixture.router(),
+            "POST",
+            "/api/v1/admin/users",
+            Some(&admin_cookie),
+            r#"{
+                "username": "deck",
+                "display_name": "Steam Deck",
+                "password": "deck-password-1",
+                "role": "user",
+                "library_access": {"mode": "selected", "library_ids": ["indie"]}
+            }"#,
+        )
+        .await;
+        let created = json_body(create_res, StatusCode::CREATED).await;
+        assert!(created["user"].get("password_hash").is_none());
+
+        let login_res = request_with_cookie(
+            fixture.router(),
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            r#"{"username":"deck","password":"deck-password-1","remember_me":true}"#,
+        )
+        .await;
+        assert_eq!(login_res.status(), StatusCode::OK);
+        let user_cookie = cookie_pair_from_response(&login_res);
+
+        let libs = json_body(
+            get_with_cookie(fixture.router(), "/api/v1/libraries", &user_cookie).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            libs,
+            json!({"libraries": [
+                {
+                    "id": "indie",
+                    "name": "库 indie",
+                    "game_count": 1,
+                    "path_count": 1,
+                    "error_count": 0,
+                    "total_size_bytes": 0,
+                    "cover_url": Value::Null,
+                    "preview_covers": [],
+                    "scanning": false,
+                }
+            ]})
+        );
+
+        let games = json_body(
+            get_with_cookie(fixture.router(), GAMES, &user_cookie).await,
+            StatusCode::OK,
+        )
+        .await;
+        let list = games["games"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["title"], "Ridge");
+
+        // Probing unauthorized library or game returns 404.
+        assert_not_found(
+            get_with_cookie(
+                fixture.router(),
+                &format!("{GAMES}?library=pc"),
+                &user_cookie,
+            )
+            .await,
+        )
+        .await;
+        assert_not_found(get_with_cookie(fixture.router(), &fixture.url(""), &user_cookie).await)
+            .await;
+        assert_not_found(
+            get_with_cookie(fixture.router(), &fixture.url("/download"), &user_cookie).await,
+        )
+        .await;
+        assert_not_found(
+            get_with_cookie(
+                fixture.router(),
+                &fixture.url("/assets/cover_p"),
+                &user_cookie,
+            )
+            .await,
+        )
+        .await;
+
+        // Any admin route returns 403 FORBIDDEN.
+        for (method, url) in [
+            ("GET", "/api/v1/admin/overview"),
+            ("GET", "/api/v1/admin/users"),
+            ("POST", "/api/v1/admin/rescan"),
+            ("GET", "/api/v1/admin/libraries"),
+        ] {
+            assert_error(
+                request_with_cookie(fixture.router(), method, url, Some(&user_cookie), "").await,
+                StatusCode::FORBIDDEN,
+                "FORBIDDEN",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_etag_and_cache_headers_isolate_users_and_permission_changes() {
+        let fixture = Fixture::new("Moon Folder");
+        let admin_cookie = fixture.setup_admin_cookie().await;
+
+        let create_res = request_with_cookie(
+            fixture.router(),
+            "POST",
+            "/api/v1/admin/users",
+            Some(&admin_cookie),
+            r#"{
+                "username": "member",
+                "password": "member-password-1",
+                "role": "user",
+                "library_access": {"mode": "selected", "library_ids": ["indie"]}
+            }"#,
+        )
+        .await;
+        let user_id = json_body(create_res, StatusCode::CREATED).await["user"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let login_res = request_with_cookie(
+            fixture.router(),
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            r#"{"username":"member","password":"member-password-1"}"#,
+        )
+        .await;
+        let user_cookie = cookie_pair_from_response(&login_res);
+
+        let admin_res = get_with_cookie(fixture.router(), GAMES, &admin_cookie).await;
+        let user_res = get_with_cookie(fixture.router(), GAMES, &user_cookie).await;
+        let admin_etag = admin_res.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let user_etag = user_res.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(admin_etag, user_etag);
+        assert_eq!(
+            user_res.headers()[header::CACHE_CONTROL],
+            "private, no-cache"
+        );
+        assert_eq!(user_res.headers()[header::VARY], "Cookie");
+
+        // Update user's library permissions -> old ETag must NOT return 304.
+        let update_res = request_with_cookie(
+            fixture.router(),
+            "PUT",
+            &format!("/api/v1/admin/users/{user_id}"),
+            Some(&admin_cookie),
+            r#"{
+                "display_name": "Member",
+                "role": "user",
+                "disabled": false,
+                "library_access": {"mode": "selected", "library_ids": ["pc", "indie"]}
+            }"#,
+        )
+        .await;
+        assert_eq!(update_res.status(), StatusCode::OK);
+
+        let after_req = Request::get(GAMES)
+            .header(header::COOKIE, &user_cookie)
+            .header(header::IF_NONE_MATCH, &user_etag)
+            .body(Body::empty())
+            .unwrap();
+        let after_res = fixture.router().oneshot(after_req).await.unwrap();
+        assert_eq!(after_res.status(), StatusCode::OK);
+        assert_ne!(
+            after_res.headers()[header::ETAG].to_str().unwrap(),
+            user_etag
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_prevents_self_lockout_and_immediately_revokes_sessions() {
+        let fixture = Fixture::new("Revoke Game");
+        let admin_cookie = fixture.setup_admin_cookie().await;
+        let me = json_body(
+            get_with_cookie(fixture.router(), "/api/v1/auth/me", &admin_cookie).await,
+            StatusCode::OK,
+        )
+        .await;
+        let admin_id = me["user"]["id"].as_str().unwrap().to_owned();
+
+        // Admin cannot disable or delete self, nor demote the last admin.
+        assert_error(
+            request_with_cookie(
+                fixture.router(),
+                "PUT",
+                &format!("/api/v1/admin/users/{admin_id}"),
+                Some(&admin_cookie),
+                r#"{"role":"admin","disabled":true,"library_access":{"mode":"all","library_ids":[]}}"#,
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+            "SELF_OPERATION_FORBIDDEN",
+        )
+        .await;
+        assert_error(
+            request_with_cookie(
+                fixture.router(),
+                "DELETE",
+                &format!("/api/v1/admin/users/{admin_id}"),
+                Some(&admin_cookie),
+                "",
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+            "SELF_OPERATION_FORBIDDEN",
+        )
+        .await;
+        assert_error(
+            request_with_cookie(
+                fixture.router(),
+                "PUT",
+                &format!("/api/v1/admin/users/{admin_id}"),
+                Some(&admin_cookie),
+                r#"{"role":"user","disabled":false,"library_access":{"mode":"all","library_ids":[]}}"#,
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+            "LAST_ADMIN_FORBIDDEN",
+        )
+        .await;
+
+        // Create user, log in, reset password -> old session immediately 401.
+        let created = json_body(
+            request_with_cookie(
+                fixture.router(),
+                "POST",
+                "/api/v1/admin/users",
+                Some(&admin_cookie),
+                r#"{"username":"bob","password":"bob-password-1","role":"user","library_access":{"mode":"all","library_ids":[]}}"#,
+            )
+            .await,
+            StatusCode::CREATED,
+        )
+        .await;
+        let bob_id = created["user"]["id"].as_str().unwrap().to_owned();
+        let bob_login = request_with_cookie(
+            fixture.router(),
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            r#"{"username":"bob","password":"bob-password-1"}"#,
+        )
+        .await;
+        let bob_cookie = cookie_pair_from_response(&bob_login);
+        assert_eq!(
+            request_with_cookie(
+                fixture.router(),
+                "POST",
+                &format!("/api/v1/admin/users/{bob_id}/reset-password"),
+                Some(&admin_cookie),
+                r#"{"new_password":"bob-password-2"}"#,
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_error(
+            get_with_cookie(fixture.router(), "/api/v1/auth/me", &bob_cookie).await,
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+        )
+        .await;
+
+        // Disable revokes active session.
+        let bob_login2 = request_with_cookie(
+            fixture.router(),
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            r#"{"username":"bob","password":"bob-password-2"}"#,
+        )
+        .await;
+        let bob_cookie2 = cookie_pair_from_response(&bob_login2);
+        assert_eq!(
+            request_with_cookie(
+                fixture.router(),
+                "PUT",
+                &format!("/api/v1/admin/users/{bob_id}"),
+                Some(&admin_cookie),
+                r#"{"role":"user","disabled":true,"library_access":{"mode":"all","library_ids":[]}}"#,
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_error(
+            get_with_cookie(fixture.router(), "/api/v1/auth/me", &bob_cookie2).await,
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+        )
+        .await;
+
+        // Delete removes user.
+        assert_eq!(
+            request_with_cookie(
+                fixture.router(),
+                "DELETE",
+                &format!("/api/v1/admin/users/{bob_id}"),
+                Some(&admin_cookie),
+                "",
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_error(
+            request_with_cookie(
+                fixture.router(),
+                "DELETE",
+                &format!("/api/v1/admin/users/{bob_id}"),
+                Some(&admin_cookie),
+                "",
+            )
+            .await,
+            StatusCode::NOT_FOUND,
+            "USER_NOT_FOUND",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn auth_change_password_keeps_current_session_and_revokes_others() {
+        let fixture = Fixture::new("Sessions Game");
+        let s1 = fixture.setup_admin_cookie().await;
+        let s2_res = request_with_cookie(
+            fixture.router(),
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            r#"{"username":"admin","password":"admin-pass-123","remember_me":true}"#,
+        )
+        .await;
+        let s2 = cookie_pair_from_response(&s2_res);
+
+        let sessions = json_body(
+            get_with_cookie(fixture.router(), "/api/v1/auth/sessions", &s1).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(sessions["sessions"].as_array().unwrap().len(), 2);
+        assert!(sessions["sessions"][0].get("token_hash").is_none());
+        assert!(sessions["sessions"][0].get("expires_at").is_none());
+
+        let change_res = request_with_cookie(
+            fixture.router(),
+            "PUT",
+            "/api/v1/auth/password",
+            Some(&s1),
+            r#"{"current_password":"admin-pass-123","new_password":"new-admin-pass-456"}"#,
+        )
+        .await;
+        assert_eq!(change_res.status(), StatusCode::OK);
+
+        // Current session s1 stays valid; other session s2 is revoked.
+        assert_eq!(
+            get_with_cookie(fixture.router(), "/api/v1/auth/me", &s1)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_error(
+            get_with_cookie(fixture.router(), "/api/v1/auth/me", &s2).await,
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn auth_legacy_admin_token_transition_compatibility() {
+        let fixture = AdminFixture::new();
+        let router = fixture.router(true, false);
+        let overview = json_body(
+            admin_request(
+                router.clone(),
+                "GET",
+                "/api/v1/admin/overview",
+                Some(TOKEN),
+                "",
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(overview["legacy_token_configured"], true);
+        assert_eq!(
+            admin_request(router.clone(), "POST", RESCAN, Some(TOKEN), "")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_error(
+            admin_request(
+                router.clone(),
+                "PUT",
+                "/api/v1/auth/password",
+                Some(TOKEN),
+                "{}",
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+        )
+        .await;
+        assert_error(
+            admin_request(router, "POST", RESCAN, Some("Bearer invalid"), "").await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SETUP_REQUIRED",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn library_cover_lifecycle_validation_and_authorization() {
+        let fixture = Fixture::new("Moon Folder");
+        let admin_cookie = fixture.setup_admin_cookie().await;
+
+        let create_res = request_with_cookie(
+            fixture.router(),
+            "POST",
+            "/api/v1/admin/users",
+            Some(&admin_cookie),
+            r#"{
+                "username": "viewer",
+                "password": "viewer-password-1",
+                "role": "user",
+                "library_access": {"mode": "selected", "library_ids": ["indie"]}
+            }"#,
+        )
+        .await;
+        assert_eq!(create_res.status(), StatusCode::CREATED);
+        let login_res = request_with_cookie(
+            fixture.router(),
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            r#"{"username":"viewer","password":"viewer-password-1"}"#,
+        )
+        .await;
+        let user_cookie = cookie_pair_from_response(&login_res);
+
+        let admin_cover_url = "/api/v1/admin/libraries/pc/cover";
+        let public_cover_url = "/api/v1/libraries/pc/cover";
+
+        // No cover yet -> 404.
+        assert_not_found(get_with_cookie(fixture.router(), public_cover_url, &admin_cookie).await)
+            .await;
+
+        // Invalid image -> 400 INVALID_IMAGE.
+        assert_error(
+            request_with_cookie(
+                fixture.router(),
+                "PUT",
+                admin_cover_url,
+                Some(&admin_cookie),
+                "not-an-image",
+            )
+            .await,
+            StatusCode::BAD_REQUEST,
+            "INVALID_IMAGE",
+        )
+        .await;
+
+        // Non-existent library -> 404.
+        assert_not_found(
+            request_with_cookie(
+                fixture.router(),
+                "PUT",
+                "/api/v1/admin/libraries/missing/cover",
+                Some(&admin_cookie),
+                IMAGE,
+            )
+            .await,
+        )
+        .await;
+
+        // Non-admin cannot upload/delete cover or rescan library.
+        for (method, url) in [
+            ("PUT", admin_cover_url),
+            ("DELETE", admin_cover_url),
+            ("POST", "/api/v1/admin/libraries/pc/rescan"),
+        ] {
+            assert_error(
+                request_with_cookie(fixture.router(), method, url, Some(&user_cookie), IMAGE).await,
+                StatusCode::FORBIDDEN,
+                "FORBIDDEN",
+            )
+            .await;
+        }
+
+        // Upload PNG cover -> GET serves image with private cache headers.
+        let before_etag = get_with_cookie(fixture.router(), GAMES, &admin_cookie)
+            .await
+            .headers()[header::ETAG]
+            .clone();
+        let upload = request_with_cookie(
+            fixture.router(),
+            "PUT",
+            admin_cover_url,
+            Some(&admin_cookie),
+            IMAGE,
+        )
+        .await;
+        let upload_body = json_body(upload, StatusCode::OK).await;
+        let cover_url = upload_body["cover_url"].as_str().unwrap().to_owned();
+        assert!(cover_url.starts_with("/api/v1/libraries/pc/cover?v="));
+        let after_etag = get_with_cookie(fixture.router(), GAMES, &admin_cookie)
+            .await
+            .headers()[header::ETAG]
+            .clone();
+        assert_ne!(before_etag, after_etag);
+
+        let cover_res = get_with_cookie(fixture.router(), &cover_url, &admin_cookie).await;
+        assert_eq!(cover_res.status(), StatusCode::OK);
+        assert_eq!(cover_res.headers()[header::CONTENT_TYPE], "image/png");
+        assert_eq!(
+            cover_res.headers()[header::CACHE_CONTROL],
+            "private, max-age=300"
+        );
+        assert_eq!(cover_res.headers()[header::VARY], "Cookie");
+        assert_eq!(body_bytes(cover_res).await.as_ref(), IMAGE);
+
+        // Unauthorized user probing pc cover receives 404.
+        assert_not_found(get_with_cookie(fixture.router(), public_cover_url, &user_cookie).await)
+            .await;
+
+        // Replace with WebP cleans up old cover.png.
+        let webp = b"RIFF\x00\x00\x00\x00WEBP";
+        let replace = request_with_cookie(
+            fixture.router(),
+            "PUT",
+            admin_cover_url,
+            Some(&admin_cookie),
+            webp.as_slice(),
+        )
+        .await;
+        let cover_url_2 = json_body(replace, StatusCode::OK).await["cover_url"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(cover_url, cover_url_2);
+        let dir = fixture.state.config.data_dir.join("libraries/pc");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(dir.join("cover.webp").is_file());
+
+        // Delete is idempotent and clears cover_url.
+        let first_del = request_with_cookie(
+            fixture.router(),
+            "DELETE",
+            admin_cover_url,
+            Some(&admin_cookie),
+            "",
+        )
+        .await;
+        assert_eq!(
+            json_body(first_del, StatusCode::OK).await,
+            json!({ "cover_url": Value::Null })
+        );
+        let second_del = request_with_cookie(
+            fixture.router(),
+            "DELETE",
+            admin_cover_url,
+            Some(&admin_cookie),
+            "",
+        )
+        .await;
+        assert_eq!(
+            json_body(second_del, StatusCode::OK).await,
+            json!({ "cover_url": Value::Null })
+        );
+        assert_not_found(get_with_cookie(fixture.router(), public_cover_url, &admin_cookie).await)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn rescan_single_library_supports_file_and_single_repo_modes() {
+        let fixture = AdminFixture::new();
+        let second = mkdir(fixture.temp.path(), "second");
+        mkdir(&second, "Keep");
+        fs::write(
+            &fixture.config_path,
+            "[[libraries]]\nid = 'local'\nname = 'Local'\npaths = ['repo']\n[[libraries]]\nid = 'extra'\nname = 'Extra'\npaths = ['second']\n",
+        )
+        .unwrap();
+        let router = fixture.router(true, false);
+
+        // Missing library returns 404.
+        assert_not_found(
+            admin_request(
+                router.clone(),
+                "POST",
+                "/api/v1/admin/libraries/missing/rescan",
+                Some(TOKEN),
+                "",
+            )
+            .await,
+        )
+        .await;
+
+        // Add games in both libraries, only rescan `local`.
+        let added_local = mkdir(fixture.temp.path(), "repo/added-local");
+        fs::write(added_local.join("file.bin"), [0u8; 64]).unwrap();
+        mkdir(&second, "NotScannedYet");
+        let res = admin_request(
+            router.clone(),
+            "POST",
+            "/api/v1/admin/libraries/local/rescan",
+            Some(TOKEN),
+            "",
+        )
+        .await;
+        let body = json_body(res, StatusCode::OK).await;
+        assert_eq!(body["library"]["id"], "local");
+        assert_eq!(body["library"]["game_count"], 2);
+        assert_eq!(body["library"]["total_size_bytes"], 64);
+        assert_eq!(body["library_count"], 2);
+        assert_eq!(body["game_count"], 3);
+        assert!(body["scanned_at"].as_str().unwrap().ends_with('Z'));
+        assert!(body["duration_ms"].as_u64().is_some());
+
+        // single_repo mode also supports rescanning `default`.
+        let single_router = fixture.router(true, true);
+        let single_res = admin_request(
+            single_router,
+            "POST",
+            "/api/v1/admin/libraries/default/rescan",
+            Some(TOKEN),
+            "",
+        )
+        .await;
+        let single_body = json_body(single_res, StatusCode::OK).await;
+        assert_eq!(single_body["library"]["id"], "default");
+        assert_eq!(single_body["library"]["game_count"], 2);
+        assert_eq!(single_body["library"]["total_size_bytes"], 64);
+    }
+
+    #[tokio::test]
+    async fn create_library_generates_internal_id_when_omitted_or_blank() {
+        let fixture = AdminFixture::new();
+        let dir_a = mkdir(fixture.temp.path(), "auto-a");
+        mkdir(&dir_a, "GameA");
+        let dir_b = mkdir(fixture.temp.path(), "auto-b");
+        mkdir(&dir_b, "GameB");
+        let router = fixture.router(true, false);
+
+        // Omit `id` completely.
+        let body_a = json_body(
+            admin_request(
+                router.clone(),
+                "POST",
+                "/api/v1/admin/libraries",
+                Some(TOKEN),
+                json!({ "name": "独立游戏", "paths": ["auto-a"] }).to_string(),
+            )
+            .await,
+            StatusCode::CREATED,
+        )
+        .await;
+        let libs_a = body_a["libraries"].as_array().unwrap();
+        let created_a = libs_a
+            .iter()
+            .find(|lib| lib["name"] == "独立游戏")
+            .expect("created library should exist");
+        let id_a = created_a["id"].as_str().unwrap().to_owned();
+        assert!(id_a.starts_with("lib_"));
+        assert_eq!(id_a.len(), 16);
+
+        // Blank `id` also auto-generates a distinct ID.
+        let body_b = json_body(
+            admin_request(
+                router.clone(),
+                "POST",
+                "/api/v1/admin/libraries",
+                Some(TOKEN),
+                json!({ "id": "   ", "name": "复古怀旧", "paths": ["auto-b"] }).to_string(),
+            )
+            .await,
+            StatusCode::CREATED,
+        )
+        .await;
+        let libs_b = body_b["libraries"].as_array().unwrap();
+        let created_b = libs_b
+            .iter()
+            .find(|lib| lib["name"] == "复古怀旧")
+            .expect("second created library should exist");
+        let id_b = created_b["id"].as_str().unwrap().to_owned();
+        assert!(id_b.starts_with("lib_"));
+        assert_eq!(id_b.len(), 16);
+        assert_ne!(id_a, id_b);
+
+        for target_id in [&id_a, &id_b] {
+            let mut finished = false;
+            for _ in 0..100 {
+                let res = get_with_auth(router.clone(), "/api/v1/libraries", TOKEN).await;
+                let libs = json_body(res, StatusCode::OK).await;
+                if let Some(lib) = libs["libraries"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|item| item["id"] == target_id.as_str()))
+                {
+                    if lib["scanning"] == false {
+                        assert_eq!(lib["game_count"], 1);
+                        finished = true;
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(finished, "background scan did not finish for {target_id}");
+        }
     }
 }

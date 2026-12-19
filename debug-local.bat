@@ -5,7 +5,6 @@ cd /d "%~dp0"
 where pnpm >nul 2>&1 || (echo 未找到 pnpm，请安装并加入 PATH。 & goto :fail)
 where cargo >nul 2>&1 || (echo 未找到 cargo，请安装 Rust 并加入 PATH。 & goto :fail)
 if not defined ARCADOCK_PORT set "ARCADOCK_PORT=8080"
-if not defined ARCADOCK_ADMIN_TOKEN set "ARCADOCK_ADMIN_TOKEN=dev-admin-token"
 cd /d "%~dp0web"
 if not exist node_modules call pnpm install
 if errorlevel 1 goto :fail
@@ -25,10 +24,21 @@ if errorlevel 1 goto :fail
 >".local\debug\games\SampleGame\readme.txt" echo Arcadock sample game
 if errorlevel 1 goto :fail
 :games_ready
-echo 管理员令牌：%ARCADOCK_ADMIN_TOKEN%
+if not exist ".local\debug\arcadock.toml" (
+  >".local\debug\arcadock.toml" (
+    echo data_dir = "data"
+    echo.
+    echo [[libraries]]
+    echo id = "default"
+    echo name = "游戏库"
+    echo paths = ["games"]
+  )
+  if errorlevel 1 goto :fail
+)
+echo 配置文件：.local\debug\arcadock.toml
 echo 服务地址：http://127.0.0.1:%ARCADOCK_PORT%（关闭此窗口或按 Ctrl+C 停止服务）
 start "" /b powershell -NoProfile -Command "$url = 'http://127.0.0.1:' + $env:ARCADOCK_PORT; $end = (Get-Date).AddSeconds(30); while ((Get-Date) -lt $end) { try { Invoke-WebRequest -UseBasicParsing -Uri ($url + '/api/v1/health') -TimeoutSec 1 | Out-Null; Start-Process $url; exit } catch { Start-Sleep -Milliseconds 500 } }"
-"core\target\debug\arcadock.exe" --repo-dir ".local\debug\games" --data-dir ".local\debug\data" --listen "127.0.0.1:%ARCADOCK_PORT%" --admin-token "%ARCADOCK_ADMIN_TOKEN%"
+"core\target\debug\arcadock.exe" --config ".local\debug\arcadock.toml" --listen "127.0.0.1:%ARCADOCK_PORT%"
 if errorlevel 1 goto :fail
 exit /b 0
 :fail

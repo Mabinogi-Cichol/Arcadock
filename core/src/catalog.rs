@@ -44,8 +44,13 @@ impl Catalog {
             .count();
 
         let old = self.games_by_id[&game.id];
+        let library_id = game.library_id.clone();
         if self.games[old].sort_title == game.sort_title {
             self.games[old] = game;
+            let preview_covers = compute_preview_covers(&self.games, &library_id);
+            if let Some(lib) = self.libraries.iter_mut().find(|lib| lib.id == library_id) {
+                lib.preview_covers = preview_covers;
+            }
             self.recompute_etag();
             return &self.games[old];
         }
@@ -76,13 +81,148 @@ impl Catalog {
                 .get_mut(&self.games[i].id)
                 .expect("game is indexed") = i;
         }
+        let preview_covers = compute_preview_covers(&self.games, &library_id);
+        if let Some(lib) = self.libraries.iter_mut().find(|lib| lib.id == library_id) {
+            lib.preview_covers = preview_covers;
+        }
         self.recompute_etag();
         &self.games[index]
+    }
+
+    pub fn replace_library(
+        &mut self,
+        library_id: &str,
+        snapshot: LibrarySnapshot,
+        new_games: Vec<GameRecord>,
+        new_errors: Vec<ScanError>,
+        scanned_at: String,
+        duration_ms: u64,
+    ) {
+        if let Some(existing) = self.libraries.iter_mut().find(|lib| lib.id == library_id) {
+            *existing = snapshot;
+        } else {
+            self.libraries.push(snapshot);
+        }
+        self.games.retain(|game| game.library_id != library_id);
+        self.games.extend(new_games);
+        sort_games(&mut self.games);
+        self.games_by_id = self
+            .games
+            .iter()
+            .enumerate()
+            .map(|(index, game)| (game.id.clone(), index))
+            .collect();
+        self.scan_errors
+            .retain(|error| error.library_id != library_id);
+        self.scan_errors.extend(new_errors);
+        self.scan_errors.sort_unstable();
+        self.scanned_at = scanned_at;
+        self.duration_ms = duration_ms;
+        self.recompute_etag();
+    }
+
+    pub fn upsert_library(
+        &mut self,
+        snapshot: LibrarySnapshot,
+        new_games: Vec<GameRecord>,
+        new_errors: Vec<ScanError>,
+        source_paths: Vec<PathBuf>,
+        scanned_at: String,
+        duration_ms: u64,
+    ) {
+        let library_id = snapshot.id.clone();
+        self.source_paths = source_paths;
+        self.replace_library(
+            &library_id,
+            snapshot,
+            new_games,
+            new_errors,
+            scanned_at,
+            duration_ms,
+        );
+    }
+
+    pub fn rename_library(&mut self, library_id: &str, name: String) -> bool {
+        let Some(lib) = self.libraries.iter_mut().find(|lib| lib.id == library_id) else {
+            return false;
+        };
+        lib.name = name;
+        self.recompute_etag();
+        true
+    }
+
+    pub fn remove_library(
+        &mut self,
+        library_id: &str,
+        source_paths: Vec<PathBuf>,
+        scanned_at: String,
+    ) -> bool {
+        let Some(index) = self.libraries.iter().position(|lib| lib.id == library_id) else {
+            return false;
+        };
+        self.libraries.remove(index);
+        self.games.retain(|game| game.library_id != library_id);
+        self.games_by_id = self
+            .games
+            .iter()
+            .enumerate()
+            .map(|(idx, game)| (game.id.clone(), idx))
+            .collect();
+        self.scan_errors
+            .retain(|error| error.library_id != library_id);
+        self.source_paths = source_paths;
+        self.scanned_at = scanned_at;
+        self.duration_ms = 0;
+        self.recompute_etag();
+        true
+    }
+
+    pub fn ensure_library_stub(
+        &mut self,
+        library: &LibraryConfig,
+        data_dir: &Path,
+        source_paths: Vec<PathBuf>,
+    ) {
+        if let Some(existing) = self.libraries.iter_mut().find(|lib| lib.id == library.id) {
+            existing.name = library.name.clone();
+            existing.path_count = library.paths.len();
+        } else {
+            let (cover_path, cover_digest) = read_library_cover(data_dir, &library.id);
+            self.libraries.push(LibrarySnapshot {
+                id: library.id.clone(),
+                name: library.name.clone(),
+                game_count: 0,
+                path_count: library.paths.len(),
+                error_count: 0,
+                total_size_bytes: 0,
+                cover_path,
+                cover_digest,
+                preview_covers: Vec::new(),
+            });
+        }
+        self.source_paths = source_paths;
+        self.recompute_etag();
+    }
+
+    pub fn reload_library_cover(
+        &mut self,
+        library_id: &str,
+        cover_path: Option<PathBuf>,
+        cover_digest: [u8; 32],
+    ) -> Option<&LibrarySnapshot> {
+        let index = self.libraries.iter().position(|lib| lib.id == library_id)?;
+        self.libraries[index].cover_path = cover_path;
+        self.libraries[index].cover_digest = cover_digest;
+        self.recompute_etag();
+        Some(&self.libraries[index])
     }
 
     fn recompute_etag(&mut self) {
         let mut digest = Sha256::new();
         hash_json(&mut digest, &self.libraries);
+        for library in &self.libraries {
+            digest.update(library.cover_digest);
+        }
         for game in &self.games {
             hash_json(
                 &mut digest,
@@ -121,6 +261,24 @@ pub struct LibrarySnapshot {
     pub game_count: usize,
     pub path_count: usize,
     pub error_count: usize,
+    pub total_size_bytes: u64,
+    #[serde(skip)]
+    pub cover_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub cover_digest: [u8; 32],
+    pub preview_covers: Vec<String>,
+}
+
+impl LibrarySnapshot {
+    pub fn cover_url(&self) -> Option<String> {
+        self.cover_path.as_ref().map(|_| {
+            format!(
+                "/api/v1/libraries/{}/cover?v={}",
+                self.id,
+                short_hex(&self.cover_digest)
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -293,6 +451,164 @@ fn short_hex(digest: &[u8]) -> String {
     hex
 }
 
+fn sort_games(games: &mut [GameRecord]) {
+    games.sort_unstable_by(|a, b| {
+        (
+            a.sort_title.to_lowercase(),
+            &a.sort_title,
+            &a.library_id,
+            &a.id,
+        )
+            .cmp(&(
+                b.sort_title.to_lowercase(),
+                &b.sort_title,
+                &b.library_id,
+                &b.id,
+            ))
+    });
+}
+
+fn compute_preview_covers(games: &[GameRecord], library_id: &str) -> Vec<String> {
+    games
+        .iter()
+        .filter(|game| game.library_id == library_id)
+        .filter_map(|game| {
+            [AssetSlot::CoverWide, AssetSlot::Hero, AssetSlot::CoverP]
+                .into_iter()
+                .find(|slot| game.assets.contains_key(slot))
+                .map(|slot| format!("/api/v1/games/{}/assets/{}", game.id, slot.as_str()))
+        })
+        .take(4)
+        .collect()
+}
+
+pub fn read_library_cover(data_dir: &Path, library_id: &str) -> (Option<PathBuf>, [u8; 32]) {
+    let libraries_dir = data_dir.join("libraries");
+    match fs::symlink_metadata(&libraries_dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        _ => return (None, [0; 32]),
+    }
+    let lib_dir = libraries_dir.join(library_id);
+    match fs::symlink_metadata(&lib_dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        _ => return (None, [0; 32]),
+    }
+    for ext in AssetSlot::EXTENSIONS {
+        let path = lib_dir.join(format!("cover.{ext}"));
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_file() && !meta.file_type().is_symlink() {
+                if let Ok(bytes) = fs::read(&path) {
+                    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                    return (Some(path), digest);
+                }
+            }
+        }
+    }
+    (None, [0; 32])
+}
+
+pub fn scan_single_library(
+    library: &LibraryConfig,
+    data_dir: &Path,
+) -> (LibrarySnapshot, Vec<GameRecord>, Vec<ScanError>) {
+    let mut games = Vec::new();
+    let mut scan_errors = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut total_size_bytes = 0u64;
+    let library_id = &library.id;
+    for source in &library.paths {
+        for entry in read_entries(source, library_id, None, &mut scan_errors) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    scan_errors.push(scan_error(library_id, None, source, error));
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let folder_name = name.to_string_lossy();
+            if folder_name.starts_with('.') {
+                continue;
+            }
+            let root_path = entry.path();
+            match fs::symlink_metadata(&root_path) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    scan_errors.push(scan_error(library_id, None, &root_path, error));
+                    continue;
+                }
+            }
+            let id = compute_item_id(library_id, &root_path);
+            if !seen_ids.insert(id.clone()) {
+                tracing::warn!(%library_id, item_id = %id, path = %root_path.display(), "duplicate game directory");
+                continue;
+            }
+            let game = scan_game(
+                library_id,
+                id,
+                folder_name.into_owned(),
+                root_path,
+                data_dir,
+                &mut scan_errors,
+            );
+            total_size_bytes = total_size_bytes.saturating_add(game.size_bytes);
+            games.push(game);
+        }
+    }
+    sort_games(&mut games);
+    scan_errors.sort_unstable();
+    let preview_covers = compute_preview_covers(&games, library_id);
+    let (cover_path, cover_digest) = read_library_cover(data_dir, library_id);
+    let snapshot = LibrarySnapshot {
+        id: library_id.clone(),
+        name: library.name.clone(),
+        game_count: games.len(),
+        path_count: library.paths.len(),
+        error_count: scan_errors.len(),
+        total_size_bytes,
+        cover_path,
+        cover_digest,
+        preview_covers,
+    };
+    (snapshot, games, scan_errors)
+}
+
+pub fn empty_from_config(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
+    let snapshots = libraries
+        .iter()
+        .map(|library| {
+            let (cover_path, cover_digest) = read_library_cover(data_dir, &library.id);
+            LibrarySnapshot {
+                id: library.id.clone(),
+                name: library.name.clone(),
+                game_count: 0,
+                path_count: library.paths.len(),
+                error_count: 0,
+                total_size_bytes: 0,
+                cover_path,
+                cover_digest,
+                preview_covers: Vec::new(),
+            }
+        })
+        .collect();
+    let mut catalog = Catalog {
+        libraries: snapshots,
+        games: Vec::new(),
+        games_by_id: HashMap::new(),
+        scanned_at: format_utc(SystemTime::now()),
+        duration_ms: 0,
+        etag: String::new(),
+        scan_errors: Vec::new(),
+        source_paths: libraries
+            .iter()
+            .flat_map(|library| library.paths.iter().cloned())
+            .collect(),
+    };
+    catalog.recompute_etag();
+    catalog
+}
+
 pub fn scan(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
     let started = Instant::now();
     let scanned_at = format_utc(SystemTime::now());
@@ -300,66 +616,13 @@ pub fn scan(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
     let mut games = Vec::new();
     let mut scan_errors = Vec::new();
     for library in libraries {
-        let (first_game, first_error) = (games.len(), scan_errors.len());
-        let mut seen_ids = HashSet::new();
-        let library_id = &library.id;
-        for source in &library.paths {
-            for entry in read_entries(source, library_id, None, &mut scan_errors) {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(error) => {
-                        scan_errors.push(scan_error(library_id, None, source, error));
-                        continue;
-                    }
-                };
-                let name = entry.file_name();
-                let folder_name = name.to_string_lossy();
-                if folder_name.starts_with('.') {
-                    continue;
-                }
-                let root_path = entry.path();
-                match fs::symlink_metadata(&root_path) {
-                    Ok(meta) if meta.is_dir() => {}
-                    Ok(_) => continue,
-                    Err(error) => {
-                        scan_errors.push(scan_error(library_id, None, &root_path, error));
-                        continue;
-                    }
-                }
-                let id = compute_item_id(library_id, &root_path);
-                if !seen_ids.insert(id.clone()) {
-                    tracing::warn!(%library_id, item_id = %id, path = %root_path.display(), "duplicate game directory");
-                    continue;
-                }
-                let game = scan_game(
-                    library_id,
-                    id,
-                    folder_name.into_owned(),
-                    root_path,
-                    data_dir,
-                    &mut scan_errors,
-                );
-                games.push((game.sort_title.to_lowercase(), game));
-            }
-        }
-        snapshots.push(LibrarySnapshot {
-            id: library_id.clone(),
-            name: library.name.clone(),
-            game_count: games.len() - first_game,
-            path_count: library.paths.len(),
-            error_count: scan_errors.len() - first_error,
-        });
+        let (snapshot, lib_games, lib_errors) = scan_single_library(library, data_dir);
+        snapshots.push(snapshot);
+        games.extend(lib_games);
+        scan_errors.extend(lib_errors);
     }
-    games.sort_unstable_by(|(lower_a, a), (lower_b, b)| {
-        (lower_a, &a.sort_title, &a.library_id, &a.id).cmp(&(
-            lower_b,
-            &b.sort_title,
-            &b.library_id,
-            &b.id,
-        ))
-    });
+    sort_games(&mut games);
     scan_errors.sort_unstable();
-    let games: Vec<_> = games.into_iter().map(|(_, game)| game).collect();
     let games_by_id = games
         .iter()
         .enumerate()
@@ -522,21 +785,37 @@ fn measure_directory(
     let mut count = 0;
     while let Some(directory) = directories.pop() {
         for entry in read_entries(&directory, library_id, Some(id), errors) {
-            let path = match entry {
-                Ok(entry) => entry.path(),
+            let entry = match entry {
+                Ok(entry) => entry,
                 Err(error) => {
                     errors.push(scan_error(library_id, Some(id), &directory, error));
                     continue;
                 }
             };
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_dir() => directories.push(path),
-                Ok(meta) if meta.is_file() => {
-                    size = size.saturating_add(meta.len());
-                    count += 1;
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) => {
+                    errors.push(scan_error(library_id, Some(id), &entry.path(), error));
+                    continue;
                 }
-                Ok(_) => {}
-                Err(error) => errors.push(scan_error(library_id, Some(id), &path, error)),
+            };
+            // Skip symlinks without following them.
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                directories.push(entry.path());
+            } else if file_type.is_file() {
+                // On Windows, DirEntry::metadata reuses FindNextFileW data with no extra SMB round-trip.
+                match entry.metadata() {
+                    Ok(meta) => {
+                        size = size.saturating_add(meta.len());
+                        count += 1;
+                    }
+                    Err(error) => {
+                        errors.push(scan_error(library_id, Some(id), &entry.path(), error));
+                    }
+                }
             }
         }
     }
@@ -566,7 +845,7 @@ fn epoch_duration(time: SystemTime) -> (bool, Duration) {
     }
 }
 
-fn format_utc(time: SystemTime) -> String {
+pub fn format_utc(time: SystemTime) -> String {
     let (before_epoch, duration) = epoch_duration(time);
     let magnitude = i128::from(duration.as_secs());
     let seconds = if before_epoch {
@@ -641,6 +920,10 @@ mod tests {
                     game_count: 2,
                     path_count: 3,
                     error_count: 0,
+                    total_size_bytes: 0,
+                    cover_path: None,
+                    cover_digest: [0; 32],
+                    preview_covers: Vec::new(),
                 },
                 LibrarySnapshot {
                     id: "indie".into(),
@@ -648,6 +931,10 @@ mod tests {
                     game_count: 1,
                     path_count: 1,
                     error_count: 0,
+                    total_size_bytes: 0,
+                    cover_path: None,
+                    cover_digest: [0; 32],
+                    preview_covers: Vec::new(),
                 },
             ]
         );
@@ -1057,5 +1344,120 @@ mod tests {
             format_utc(UNIX_EPOCH - Duration::from_millis(1)),
             "1969-12-31T23:59:59Z"
         );
+    }
+
+    #[test]
+    fn library_snapshot_computes_total_size_and_preview_cover_priority() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let root = mkdir(tmp.path(), "repo");
+        for (name, size, files) in [
+            ("G1", 10, &["cover_p.png", "hero.png", "cover_wide.jpg"][..]),
+            ("G2", 20, &["cover_p.png", "hero.webp"][..]),
+            ("G3", 30, &["cover_p.jpg"][..]),
+            ("G4", 40, &["cover_wide.png"][..]),
+            ("G5", 50, &["cover_p.png"][..]),
+            ("G6", 60, &[]),
+        ] {
+            let game = mkdir(&root, name);
+            fs::write(game.join("data.bin"), vec![0u8; size]).unwrap();
+            if !files.is_empty() {
+                let assets = mkdir(&meta_dir(&data, "pc", &game), "assets");
+                for file in files {
+                    fs::write(assets.join(file), b"img").unwrap();
+                }
+            }
+        }
+        let mut catalog = scan(&[library("pc", &[&root])], &data);
+        let lib = &catalog.libraries[0];
+        assert_eq!(lib.total_size_bytes, 210);
+        assert_eq!(lib.cover_url(), None);
+        let expected_urls: Vec<String> = [
+            ("G1", "cover_wide"),
+            ("G2", "hero"),
+            ("G3", "cover_p"),
+            ("G4", "cover_wide"),
+        ]
+        .into_iter()
+        .map(|(name, slot)| {
+            format!(
+                "/api/v1/games/{}/assets/{slot}",
+                compute_item_id("pc", &root.join(name))
+            )
+        })
+        .collect();
+        assert_eq!(lib.preview_covers, expected_urls);
+
+        // Reloading game meta updates preview_covers dynamically.
+        let g1_id = compute_item_id("pc", &root.join("G1"));
+        fs::remove_file(data.join("meta").join(&g1_id).join("assets/cover_wide.jpg")).unwrap();
+        let mut g1 = catalog.get_game(&g1_id).unwrap().clone();
+        let mut errs = Vec::new();
+        read_game_meta(&mut g1, &data, &mut errs);
+        catalog.reload_game_meta(g1, errs);
+        assert_eq!(
+            catalog.libraries[0].preview_covers[0],
+            format!("/api/v1/games/{g1_id}/assets/hero")
+        );
+    }
+
+    #[test]
+    fn library_cover_read_and_single_library_replace_update_etag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let pc = mkdir(tmp.path(), "pc");
+        let indie = mkdir(tmp.path(), "indie");
+        mkdir(&pc, "Alpha");
+        mkdir(&indie, "Beta");
+
+        let mut catalog = scan(&[library("pc", &[&pc]), library("indie", &[&indie])], &data);
+        let initial_etag = catalog.etag.clone();
+
+        let lib_cover_dir = mkdir(&data.join("libraries"), "pc");
+        let cover_path = lib_cover_dir.join("cover.png");
+        fs::write(&cover_path, b"\x89PNG\r\n\x1a\ncover-v1").unwrap();
+        let (found, digest_v1) = read_library_cover(&data, "pc");
+        assert_eq!(found.as_deref(), Some(cover_path.as_path()));
+        let snap = catalog
+            .reload_library_cover("pc", found, digest_v1)
+            .unwrap();
+        let url_v1 = snap.cover_url().unwrap();
+        assert!(url_v1.starts_with("/api/v1/libraries/pc/cover?v="));
+        let etag_v1 = catalog.etag.clone();
+        assert_ne!(etag_v1, initial_etag);
+
+        fs::write(&cover_path, b"\x89PNG\r\n\x1a\ncover-v2").unwrap();
+        let (found2, digest_v2) = read_library_cover(&data, "pc");
+        assert_ne!(digest_v1, digest_v2);
+        let url_v2 = catalog
+            .reload_library_cover("pc", found2, digest_v2)
+            .unwrap()
+            .cover_url()
+            .unwrap();
+        assert_ne!(url_v1, url_v2);
+        assert_ne!(catalog.etag, etag_v1);
+
+        // Single library scan + replace leaves the other library intact.
+        let added = mkdir(&pc, "Gamma");
+        fs::write(added.join("bin"), [1u8; 42]).unwrap();
+        let (pc_snap, pc_games, pc_errors) = scan_single_library(&library("pc", &[&pc]), &data);
+        assert_eq!(pc_snap.game_count, 2);
+        assert_eq!(pc_snap.total_size_bytes, 42);
+        catalog.replace_library(
+            "pc",
+            pc_snap,
+            pc_games,
+            pc_errors,
+            "2026-12-20T00:00:00Z".into(),
+            12,
+        );
+        assert_eq!(catalog.games.len(), 3);
+        assert_eq!(catalog.libraries[0].game_count, 2);
+        assert_eq!(catalog.libraries[1].game_count, 1);
+        assert_eq!(catalog.duration_ms, 12);
+        assert_eq!(catalog.scanned_at, "2026-12-20T00:00:00Z");
+        for (i, game) in catalog.games.iter().enumerate() {
+            assert_eq!(catalog.games_by_id[&game.id], i);
+        }
     }
 }
