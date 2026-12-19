@@ -1002,7 +1002,6 @@ mod tests {
         assert_eq!(urls(&plain, "cover_p").len(), 2);
         assert!(!plain.assets.contains_key("icon"));
 
-        ctx.settings.insert("use_steamgriddb".into(), json!(true));
         ctx.settings
             .insert("steamgriddb_api_key".into(), json!("valid"));
         let enriched = runtime.call_fetch(&ctx, &request).await.unwrap();

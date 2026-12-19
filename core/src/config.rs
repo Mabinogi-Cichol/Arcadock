@@ -67,7 +67,7 @@ impl Default for ScraperConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            providers: vec!["steam".into()],
+            providers: vec!["steam".into(), "vndb".into()],
             default_mode: ScrapeMode::FillMissing,
             language: "schinese".into(),
         }
@@ -531,7 +531,7 @@ paths = ["games", "other", "games"]
         let file: FileConfig = toml::from_str(LIBRARY).unwrap();
         let scraper = &file.libraries[0].scraper;
         assert!(scraper.enabled);
-        assert_eq!(scraper.providers, ["steam"]);
+        assert_eq!(scraper.providers, ["steam", "vndb"]);
         assert_eq!(scraper.default_mode, ScrapeMode::FillMissing);
         assert_eq!(scraper.language, "schinese");
 

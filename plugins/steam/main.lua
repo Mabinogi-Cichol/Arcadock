@@ -44,7 +44,7 @@ end
 
 local function grid_key(ctx)
   local key = ctx.settings.steamgriddb_api_key
-  if ctx.settings.use_steamgriddb and key and key ~= "" then return key end
+  if type(key) == "string" and key ~= "" then return key end
 end
 
 local function grid_request(key, path, query)

@@ -96,7 +96,7 @@ export interface ScraperConfig {
 
 export const defaultScraperConfig: ScraperConfig = {
   enabled: true,
-  providers: ['steam'],
+  providers: ['steam', 'vndb'],
   default_mode: 'fill_missing',
   language: 'schinese',
 }

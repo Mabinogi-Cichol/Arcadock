@@ -2,7 +2,7 @@ api_version = 1
 id = "steam"
 name = "Steam"
 version = "1.0.0"
-description = "Steam Store 元数据和官方图片，支持 SteamGridDB 增强。"
+description = "开箱免 Key 获取 Steam Store 元数据与官方封面，可选填写 SteamGridDB API Key 增强社区高清艺术图。"
 author = "Arcadock"
 capabilities = ["metadata", "artwork"]
 external_id_key = "steam"
@@ -29,13 +29,8 @@ options = [
 ]
 
 [[settings]]
-key = "use_steamgriddb"
-label = "启用 SteamGridDB 艺术图增强"
-type = "boolean"
-default = false
-
-[[settings]]
 key = "steamgriddb_api_key"
 label = "SteamGridDB API Key"
 type = "secret"
 default = ""
+description = "可选。留空即免 Key 使用 Steam 官方元数据与封面；如需社区高清艺术图，可在 steamgriddb.com 个人设置免费生成个人 API Key 填入（第三方工具按官方 API 规范需各自申请）。"

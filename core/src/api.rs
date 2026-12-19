@@ -3756,7 +3756,11 @@ mod tests {
             .unwrap()
             .contains(&json!("title")));
         let path = format!("/api/v1/admin/games/{cleaned_id}/scrape/auto");
-        let auto = json_body(send("POST", &path, "{}").await, StatusCode::OK).await;
+        let auto = json_body(
+            send("POST", &path, r#"{"plugin_id":"steam"}"#).await,
+            StatusCode::OK,
+        )
+        .await;
         assert_eq!(auto["status"], "succeeded");
         assert_eq!(auto["plugin_id"], "steam");
         assert_eq!(auto["matched_id"], "123");
@@ -3803,11 +3807,8 @@ mod tests {
         let send =
             |method, path, body| admin_request(router.clone(), method, path, Some(TOKEN), body);
         let start = "/api/v1/admin/libraries/local/scrape";
-        let created = json_body(
-            send("POST", start, r#"{"plugin_ids":["steam"]}"#).await,
-            StatusCode::ACCEPTED,
-        )
-        .await;
+        let steam_only = r#"{"plugin_ids":["steam"]}"#;
+        let created = json_body(send("POST", start, steam_only).await, StatusCode::ACCEPTED).await;
         let first = created["job"]["id"].as_str().unwrap();
         let detail = format!("{SCRAPE_JOBS}/{first}");
         let completed = wait_for_scrape_job(&router, &detail, "completed").await;
@@ -3815,10 +3816,10 @@ mod tests {
         assert_eq!(completed["items"][0]["status"], "succeeded");
 
         PHASE.store(1, SeqCst);
-        let created = json_body(send("POST", start, "{}").await, StatusCode::ACCEPTED).await;
+        let created = json_body(send("POST", start, steam_only).await, StatusCode::ACCEPTED).await;
         let second = created["job"]["id"].as_str().unwrap();
         assert_error(
-            send("POST", start, "{}").await,
+            send("POST", start, steam_only).await,
             StatusCode::CONFLICT,
             "CONFLICT",
         )
@@ -3837,7 +3838,8 @@ mod tests {
         for (phase, attempts) in [(2, 3), (3, 1)] {
             PHASE.store(phase, SeqCst);
             ATTEMPTS.store(0, SeqCst);
-            let created = json_body(send("POST", start, "{}").await, StatusCode::ACCEPTED).await;
+            let created =
+                json_body(send("POST", start, steam_only).await, StatusCode::ACCEPTED).await;
             let id = created["job"]["id"].as_str().unwrap();
             let failed =
                 wait_for_scrape_job(&router, &format!("{SCRAPE_JOBS}/{id}"), "completed").await;
