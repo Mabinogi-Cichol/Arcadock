@@ -27,17 +27,29 @@
 Arcadock/
 ├── README.md           # 面向终端用户的项目简介与使用说明（禁止写入开发相关内容）
 ├── AGENTS.md           # 仓库开发规则与工程硬约束
-├── Cargo.toml          # 单 Crate 后端配置
-├── rust-toolchain.toml # Rust 工具链与组件声明
-├── src/                # Rust 后端扁平源码（main / config / catalog / routes / web）
-├── web/                # 内嵌 Web 前端源码与构建产物（dist/ 供 rust-embed 打包）
+├── rust-toolchain.toml # Rust 工具链与组件声明（根目录与 core/ 共用）
+├── core/               # 服务端核心引擎（Rust 单 Crate）：配置、扫描索引、分发、API、内嵌托管
+│   ├── Cargo.toml
+│   ├── build.rs        # 兜底 ../web/dist 目录并声明构建重嵌触发
+│   └── src/
+│       ├── main.rs     # 启动入口、日志、路由组装与优雅退出
+│       ├── config      # 配置加载、CLI/环境变量覆盖与校验
+│       ├── catalog     # 多库多目录只读扫描、item_id、data/meta 合并与内存索引
+│       ├── distribution # 实时流式 ZIP64 打包下载、资产分发与路径安全校验
+│       ├── api         # /api/v1/* HTTP 路由、鉴权、ETag/304 与统一错误模型
+│       ├── embed       # 内嵌 ../web/dist 静态资源与 SPA 路由回退
+│       └── plugin      # （Phase 2 预留）Lua 刮削插件宿主与落盘事务
+├── web/                # Web 前端（Vue 3 + Vite + TS）：纯展示与交互层，接入 core API（dist/ 供 core 内嵌）
+├── plugins/            # （Phase 2 预留）插件契约定义与官方基础 Lua 刮削插件
 └── docs/               # 全局定位/立项文档、功能设计文档（features/）与发布记录（releases/）
 ```
 
 ## 架构与代码品味硬约束
 
-1. **无数据库（Filesystem as SSOT）**：禁止私自引入 SQLite、PostgreSQL、ORM 或外部缓存中间件；NAS 文件系统是唯一数据源，服务端仅维护内存索引 `Arc<RwLock<Catalog>>`。
-2. **保持单 Crate 扁平结构**：按 `src/{main,config,catalog,routes,web}.rs` 扁平组织代码；在没有明确拆包收益前，禁止提前拆分 Cargo workspace 或引入多层 Service/Repository/Factory 抽象。
+1. **无数据库（Filesystem as SSOT）**：禁止私自引入 SQLite、PostgreSQL、ORM 或外部缓存中间件；NAS 文件系统是唯一数据源，服务端仅由 `core/` 维护内存索引 `Arc<RwLock<Catalog>>`。
+2. **职责分离的单 Crate 模块结构（`core/` + `web/`）**：
+   - `core/` 承载全部核心业务逻辑、状态维护与对外 HTTP API，保持单一 Rust Crate，按职责清晰划分为 `core/src/{config,catalog,distribution,api,embed}`（简单模块直接单文件，职责增长时再展开为子目录模块）；在没有明确拆包收益前，禁止提前拆分多 Crate Cargo workspace 或引入多层 Service/Repository/Factory 样板抽象。
+   - `web/` 仅作为展示与人机交互层，严格通过 `core` 暴露的 HTTP API 解耦，不维护业务持久状态、不直接接触文件系统。
 3. **拒绝过度设计与重型框架（YAGNI）**：只实现当前阶段明确需要的能力，不为假设中的远期需求提前写泛化接口或冗余样板代码；前端保持轻量，禁止引入重型状态管理或与单二进制内嵌目标冲突的 SSR 框架。
 4. **安全与容错底线**：
    - 游戏流式下载与资产接口必须严格通过内存索引映射出的已验证 `PathBuf` 提供服务（资产通过 `tower-http` `ServeFile` 提供，流式目录打包严格限定在索引目录根内并禁止符号链接逃逸），**严禁基于 URL 路径拼接文件系统路径**。
@@ -48,7 +60,9 @@ Arcadock/
 
 ## 本地联调、构建与验证
 
-### Rust 后端
+### Rust 后端（`core/`）
+
+以下命令默认在 `core/` 目录执行（或在仓库根目录配合 `--manifest-path core/Cargo.toml`）：
 
 ```bash
 # 快速编译检查
@@ -63,18 +77,18 @@ cargo clippy --all-targets -- -D warnings
 # 单元测试与集成测试
 cargo test
 
-# Release 单二进制构建（需先构建 web/ 静态产物）
+# Release 单二进制构建（需先在 web/ 构建产出 web/dist/，core 通过 rust-embed 内嵌 ../web/dist）
 cargo build --release
 ```
 
-### Web 前端（接入前端工程后）
+### Web 前端（`web/`）
 
-- 本地开发时在 `web/` 目录启动前端开发服务器并代理 `/api/*` 至后端监听地址；
-- 发布或验收单二进制内嵌时，先在 `web/` 执行生产构建产出 `web/dist/`，再运行 `cargo build --release`。
+- 本地开发时在 `web/` 目录启动前端开发服务器并代理 `/api/*` 至 `core` 监听地址；
+- 发布或验收单二进制内嵌时，先在 `web/` 执行生产构建产出 `web/dist/`，再到 `core/` 运行 `cargo build --release`（产出 `core/target/release/arcadock` / `arcadock.exe`）。
 
 ### 验证纪律
 
-- 日常开发按改动范围做定向验证：改 Rust 代码须通过 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings` 与受影响测试；改前端代码须通过前端类型检查/构建校验。
+- 日常开发按改动范围做定向验证：改 Rust 代码须在 `core/` 通过 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings` 与受影响测试；改前端代码须在 `web/` 通过类型检查与构建校验。
 - 实际执行的验证命令与结果记入对应功能的 `progress.md`（小修复记入提交说明）；仅文档改动不重跑无关构建。
 
 ## Git 提交

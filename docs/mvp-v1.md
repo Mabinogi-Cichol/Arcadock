@@ -25,7 +25,7 @@
 - 本地桌面/Steam Deck 客户端程序（延后至 Phase 3）。
 - 自动写入 Steam `shortcuts.vdf`、`grid/` 与 Proton `config.vdf`（延后至 Phase 3；本版仅在 `meta.json` 保留兼容字段并在 Web 端提供复制辅助）。
 - 预先打包的压缩包归档源支持（如 `.tar.zst` / `.zip` 作为游戏源形态，架构预留 `source_kind` 扩展，延后至 Phase 4）。
-- Web 端上传游戏、在线编辑 `meta.json` 或修改磁盘文件。
+- Web 端上传游戏本体或修改游戏源目录文件（仅允许通过管理接口对独立的 `<data_dir>/meta/<item_id>/` 进行元数据与封面人工修正）。
 - 类似 Jellyfin 的私有轻量化用户与游戏库权限控制（仅超管可访问控制台、按用户分配不同游戏库访问权限，延后至 Phase 4；本版 MVP 仅以单一 `ARCADOCK_ADMIN_TOKEN` 保护管理接口）。
 - 数据库、HTTPS 证书签发（外网访问交由用户反向代理处理）。
 - 游戏版本升级保护、卸载清理，以及其他平台（主机/掌机等）游戏 ROM 托管规范与模拟器元数据适配（延后至 Phase 4）。
@@ -34,28 +34,32 @@
 
 ## 2. 系统架构与模块拆分
 
-### 2.1 单 Crate 模块规划
+### 2.1 职责分离的目录与模块规划（`core/` + `web/`）
 
-严格保持单 Crate 扁平结构，不提前拆分 workspace：
+遵循 [positioning.md](positioning.md) 第 5 节的职责分离架构：由 `core/` 单一 Rust Crate 承载全部服务端核心逻辑与状态维护，按职责划分为清晰模块（简单模块直接单文件，职责增长时展开为目录模块，不提前拆分 Cargo workspace）；`web/` 作为纯前端展示与交互层，Release 构建时由 `core/` 通过 `rust-embed` 内嵌 `../web/dist`：
 
 ```text
-src/
-├── main.rs     # 程序入口：初始化 tracing、解析配置、启动扫描、组装 Router、优雅退出
-├── config.rs   # clap CLI + 环境变量 + arcadock.toml 解析与配置校验（含快捷单目录模式）
-├── catalog.rs  # 多库多目录扫描器、item_id 生成、data/meta 读取、资产槽位发现、ETag 计算与原子替换
-├── routes.rs   # /api/v1/* HTTP 路由处理、Bearer Token 鉴权、ETag/304、流式 ZIP64 打包与 ServeFile 资产响应
-└── web.rs      # rust-embed 静态资源挂载、MIME 推断与 SPA fallback
+core/
+├── Cargo.toml
+├── build.rs            # 兜底 ../web/dist 目录并在前端产物变更时触发重新内嵌
+└── src/
+    ├── main.rs         # 程序入口：初始化 tracing、解析配置、启动扫描、组装 Router、优雅退出
+    ├── config          # clap CLI + 环境变量 + arcadock.toml 解析与配置校验（含快捷单目录模式）
+    ├── catalog         # 多库多目录扫描器、item_id 生成、data/meta 读取、资产槽位发现、ETag 计算与原子替换
+    ├── distribution    # 实时流式无压缩 ZIP64 打包下载、ServeFile 资产分发与路径/符号链接安全校验
+    ├── api             # /api/v1/* HTTP 路由处理、Bearer Token 鉴权、ETag/304 与统一错误响应
+    └── embed           # rust-embed 内嵌 ../web/dist 静态资源、MIME 推断与 SPA fallback
 ```
 
 ### 2.2 核心数据流
 
-1. **启动初始化**：`config.rs` 读取 `arcadock.toml`（或 `ARCADOCK_REPO_DIR` 快捷配置）→ `catalog.rs` 扫描每个游戏库下的所有 `paths` 直接子目录，计算 `item_id` 并关联读取 `<data_dir>/meta/<item_id>/` → 生成 `Catalog` 包装为 `Arc<RwLock<Catalog>>` 注入 `axum` 状态。
+1. **启动初始化**：`core/src/config` 读取 `arcadock.toml`（或 `ARCADOCK_REPO_DIR` 快捷配置）→ `core/src/catalog` 扫描每个游戏库下的所有 `paths` 直接子目录，计算 `item_id` 并关联读取 `<data_dir>/meta/<item_id>/` → 生成 `Catalog` 包装为 `Arc<RwLock<Catalog>>` 注入 `axum` 状态。
 2. **只读请求**：
-   - `GET /api/v1/libraries`、`GET /api/v1/games` 与 `GET /api/v1/games/{id}` 直接读取内存索引快照，不触碰游戏源磁盘。
-   - `GET /api/v1/games/{id}/download` 先从内存索引按 `id` 取出预先验证过的游戏根目录 `PathBuf`，在目录根内递归遍历常规文件（拒绝符号链接逃逸），以**无压缩 Store 模式（支持 ZIP64）实时流式打包**输出给客户端，零磁盘临时文件，**严禁由 URL 参数拼接磁盘路径**。
-   - `GET /api/v1/games/{id}/assets/{slot}` 从内存索引取出已验证的资产文件 `PathBuf`，交由 `tower-http` `ServeFile` 输出。
+   - `GET /api/v1/libraries`、`GET /api/v1/games` 与 `GET /api/v1/games/{id}` 由 `core/src/api` 直接读取内存索引快照，不触碰游戏源磁盘。
+   - `GET /api/v1/games/{id}/download` 经 `core/src/api` 从内存索引按 `id` 取出预先验证过的游戏根目录 `PathBuf`，交由 `core/src/distribution` 在目录根内递归遍历常规文件（拒绝符号链接逃逸），以**无压缩 Store 模式（支持 ZIP64）实时流式打包**输出给客户端，零磁盘临时文件，**严禁由 URL 参数拼接磁盘路径**。
+   - `GET /api/v1/games/{id}/assets/{slot}` 从内存索引取出已验证的资产文件 `PathBuf`，交由 `core/src/distribution` 封装的 `tower-http` `ServeFile` 输出。
 3. **索引重建（`rescan`）**：
-   - `POST /api/v1/admin/rescan` 校验 Bearer Token 后，在 `tokio::task::spawn_blocking` 中于**锁外**重新加载配置文件中的游戏库定义并扫描磁盘，构造全新 `Catalog`。
+   - `POST /api/v1/admin/rescan` 经 `core/src/api` 校验 Bearer Token 后，在 `tokio::task::spawn_blocking` 中于**锁外**重新加载配置文件中的游戏库定义并扫描磁盘，构造全新 `Catalog`。
    - 扫描完成后短暂获取写锁，原子替换内存中的 `Catalog` 并返回最新统计与错误列表，不阻塞正常读请求与下载。
 4. **容错与零污染**：
    - 游戏库源目录全程**只读**，服务端不向游戏文件夹内写入任何文件。
@@ -341,11 +345,11 @@ paths = [
 
 | 里程碑 | 范围 | 验收手段 |
 | --- | --- | --- |
-| **M1：多库配置与目录扫描索引** | 实现 `config.rs`（`arcadock.toml` + CLI/Env + 单目录快捷模式）与 `catalog.rs`（多库多目录扫描、`item_id` 生成、`data/meta/<item_id>/` 合并、无元数据降级、资产发现、单目录容错、`ETag` 计算） | `cargo test` 覆盖多库多目录合并、同名多实例共存、离线目录容错、缺失/损坏 `meta.json` 降级与 `item_id` 稳定性 |
-| **M2：只读 API 与实时流式下载** | 实现 `routes.rs` 中 `libraries`、`health`、`games`（含 `?library=`、`?q=`、`ETag`/`304`）、`games/{id}`、`download`（实时流式无压缩 ZIP64）、`assets/{slot}` | 集成测试验证按库过滤、`304 Not Modified`、下载流可被标准 ZIP 解压且内容与原目录一致、符号链接逃逸拦截、非法槽位返回 `404` |
-| **M3：鉴权 `rescan` 与优雅启动** | 实现 `POST /api/v1/admin/rescan`（Bearer 鉴权、锁外重载配置与扫描、原子替换）与 `main.rs` 完整启动/退出流程 | 集成测试验证无 Token / 错 Token 返回 `401`、未配置 Token 返回 `503`、修改 `arcadock.toml` 或新增游戏目录后触发 `rescan` 索引与 `ETag` 同步更新 |
-| **M4：内嵌 Web UI** | 在 `web/` 实现游戏库切换、封面墙、搜索与标签筛选、详情页（流式下载 + 手动配置辅助卡片）、运维状态区，并完成 `web.rs` `rust-embed` 内嵌与 SPA fallback | 前端构建通过；浏览器实测按库切换、搜索筛选、流式下载触发、一键复制、`rescan` 刷新与 `scan_errors` 展示 |
-| **M5：单二进制发布验收** | 生产构建 `web/dist/` + `cargo build --release`，脱离源码目录独立启动二进制指向测试配置文件与 `data_dir` | 独立二进制冷启动成功，所有 API 与 Web 页面正常加载，`cargo fmt` / `cargo clippy --all-targets -- -D warnings` / `cargo test` 全绿 |
+| **M1：多库配置与目录扫描索引** | 实现 `core/src/config`（`arcadock.toml` + CLI/Env + 单目录快捷模式）与 `core/src/catalog`（多库多目录扫描、`item_id` 生成、`data/meta/<item_id>/` 合并、无元数据降级、资产发现、单目录容错、`ETag` 计算） | `core/` 下 `cargo test` 覆盖多库多目录合并、同名多实例共存、离线目录容错、缺失/损坏 `meta.json` 降级与 `item_id` 稳定性 |
+| **M2：只读 API 与实时流式下载** | 实现 `core/src/api` 与 `core/src/distribution` 中 `libraries`、`health`、`games`（含 `?library=`、`?q=`、`ETag`/`304`）、`games/{id}`、`download`（实时流式无压缩 ZIP64）、`assets/{slot}` | 集成测试验证按库过滤、`304 Not Modified`、下载流可被标准 ZIP 解压且内容与原目录一致、符号链接逃逸拦截、非法槽位返回 `404` |
+| **M3：鉴权 `rescan`、管理修正与优雅启动** | 实现 `core/src/api` 的 `POST /api/v1/admin/rescan`（Bearer 鉴权、锁外重载配置与扫描、原子替换）与独立 `data/meta/` 人工修正接口，以及 `core/src/main.rs` 完整启动/退出流程 | 集成测试验证无 Token / 错 Token 返回 `401`、未配置 Token 返回 `503`、修改 `arcadock.toml` 或新增游戏目录后触发 `rescan` 索引与 `ETag` 同步更新 |
+| **M4：内嵌 Web UI** | 在 `web/` 实现游戏库切换、封面墙、搜索与标签筛选、沉浸式详情页与侧滑管理面板、运维状态区，并完成 `core/src/embed` `rust-embed` 内嵌 `../web/dist` 与 SPA fallback | 前端构建通过；浏览器实测按库切换、搜索筛选、流式下载触发、管理面板修正与预览、`rescan` 刷新与 `scan_errors` 展示 |
+| **M5：单二进制发布验收** | 生产构建 `web/dist/` + `core/` 下 `cargo build --release`，脱离源码目录独立启动二进制指向测试配置文件与 `data_dir` | 独立二进制冷启动成功，所有 API 与 Web 页面正常加载，`core/` 下 `cargo fmt --all -- --check` / `cargo clippy --all-targets -- -D warnings` / `cargo test` 全绿 |
 
 ### 5.2 初版 MVP 完成定义（DoD）
 
@@ -353,5 +357,5 @@ paths = [
 2. 游戏源目录全程只读零污染，元数据与封面统一读写自独立的 `<data_dir>/meta/<item_id>/`。
 3. 单个目录源离线或单条 `meta.json` 损坏时，服务仍可正常启动、展示其余游戏并在 `/api/v1/health` 与 Web 端准确报告错误。
 4. 游戏目录实时流式打包下载产出合法的 ZIP64 流（无临时文件、零路径穿越风险），解压后与原目录文件一致。
-5. `cargo build --release` 产出的单个可执行文件无需任何外部静态目录即可独立提供 API 与完整 Web UI。
-6. `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全部通过。
+5. `core/` 下 `cargo build --release` 产出的单个可执行文件无需任何外部静态目录即可独立提供 API 与完整 Web UI。
+6. `core/` 下 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全部通过。
