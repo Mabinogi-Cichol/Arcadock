@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { api, type AdminLibrary, type AdminLibraryPath } from '../api'
+import { computed, ref, watch } from 'vue'
+import { api, type AdminLibrary, type AdminLibraryPath, type ScanConfig, type ScanMode, type ScanPreviewResult } from '../api'
 import { errorMessage } from '../state/catalog'
 import DirPickerDialog from './DirPickerDialog.vue'
 import FluentIcon from './FluentIcon.vue'
@@ -17,6 +17,90 @@ const paths = ref(props.library?.paths.map(p => p.raw) || [''])
 const picker = ref<number | null>(null)
 const busy = ref(false)
 const error = ref('')
+const initialScan: ScanConfig = props.library?.scan ?? { mode: 'auto' }
+const showScanRules = ref(false)
+const mode = ref(initialScan.mode)
+const depth = ref<number | string>(initialScan.depth ?? 1)
+const maxDepth = ref<number | string>(initialScan.max_depth ?? 5)
+const standardLayout = ref(initialScan.use_standard_package_layout ?? false)
+const scanListFields = [
+  { key: 'exclude_patterns', label: '排除目录模式', placeholder: '_tools, cache*' },
+  { key: 'component_subdirs', label: '自定义组件子目录', placeholder: '本体, 补丁, 原始资源, 附加内容' },
+  { key: 'force_game_paths', label: '强制游戏路径', placeholder: '相对路径，例如 RPG/游戏名' },
+  { key: 'force_category_paths', label: '强制分类路径', placeholder: '相对路径，例如 PC/RPG' },
+] as const
+const scanLists = ref(scanListFields.map(({ key }) => initialScan[key]?.join('\n') ?? ''))
+const modes: Record<ScanMode, string> = {
+  auto: '自动识别（推荐）',
+  fixed_depth: '固定层级',
+  flat: '扁平直铺',
+}
+const scanSummary = computed(() => {
+  if (mode.value === 'fixed_depth') return `固定层级 · 深度 ${depth.value}`
+  if (mode.value === 'flat') return modes.flat
+  const customized = maxDepth.value !== 5 || standardLayout.value || scanLists.value.some(value => value.trim())
+  return customized ? `自动识别 · 最大深度 ${maxDepth.value}` : '自动识别（默认）'
+})
+const scan = computed<ScanConfig | null>(() => {
+  const activeDepth = mode.value === 'fixed_depth' ? depth.value : maxDepth.value
+  if (mode.value !== 'flat' &&
+      (typeof activeDepth !== 'number' || !Number.isInteger(activeDepth) || activeDepth < 1 || activeDepth > 10)) {
+    return null
+  }
+  const changes: Partial<ScanConfig> = {}
+  if (mode.value !== initialScan.mode) changes.mode = mode.value
+  if (mode.value === 'fixed_depth' && depth.value !== initialScan.depth) {
+    changes.depth = Number(depth.value)
+  }
+  if (mode.value === 'auto' && maxDepth.value !== (initialScan.max_depth ?? 5)) {
+    changes.max_depth = Number(maxDepth.value)
+  }
+  if (standardLayout.value !== (initialScan.use_standard_package_layout ?? false)) {
+    changes.use_standard_package_layout = standardLayout.value
+  }
+  scanListFields.forEach(({ key }, index) => {
+    const value = scanLists.value[index]
+    if (value !== (initialScan[key]?.join('\n') ?? '')) {
+      changes[key] = value.split(/[\n,]/).map(item => item.trim()).filter(Boolean)
+    }
+  })
+  return Object.keys(changes).length ? { ...initialScan, ...changes } : initialScan
+})
+const depthError = '请填写 1～10 之间的整数深度。'
+const preview = ref<ScanPreviewResult | null>(null)
+const previewBusy = ref(false)
+const previewError = ref('')
+let previewRevision = 0
+
+watch([paths, scan], () => {
+  previewRevision++
+  preview.value = null
+  previewError.value = ''
+}, { deep: true, flush: 'sync' })
+
+async function previewScan() {
+  const sourcePaths = paths.value.map(path => path.trim()).filter(Boolean)
+  if (!sourcePaths.length) {
+    previewError.value = '请先填写至少一条有效的目录路径。'
+    return
+  }
+  if (!scan.value) {
+    previewError.value = depthError
+    return
+  }
+  const revision = previewRevision
+  previewBusy.value = true
+  previewError.value = ''
+  preview.value = null
+  try {
+    const result = await api.scanPreview(sourcePaths, scan.value)
+    if (revision === previewRevision) preview.value = result
+  } catch (e) {
+    if (revision === previewRevision) previewError.value = errorMessage(e)
+  } finally {
+    previewBusy.value = false
+  }
+}
 
 function pathStatus(raw: string): AdminLibraryPath | null {
   if (!props.library) return null
@@ -38,12 +122,18 @@ async function save() {
     error.value = '请填写游戏库名称和至少一条有效目录路径。'
     return
   }
+  if (!scan.value) {
+    error.value = depthError
+    showScanRules.value = true
+    return
+  }
   busy.value = true
   error.value = ''
   try {
     const payload = {
       name: name.value.trim(),
       paths: paths.value.map(p => p.trim()),
+      scan: props.library && scan.value === initialScan ? props.library.scan : scan.value,
     }
     if (props.library) {
       await api.updateLibrary(props.library.id, payload)
@@ -146,6 +236,67 @@ async function save() {
           </button>
         </section>
 
+        <section class="editor-section">
+          <div class="scan-rule-row">
+            <h3 class="editor-section-title">目录扫描规则 <span class="muted small">· {{ scanSummary }}</span></h3>
+            <div class="actions">
+              <button type="button" :disabled="busy || previewBusy" @click="previewScan">
+                {{ previewBusy ? '正在预览…' : '预览扫描结果' }}
+              </button>
+              <button type="button" class="text-button" :aria-expanded="showScanRules" @click="showScanRules = !showScanRules">
+                {{ showScanRules ? '收起' : '自定义' }}
+              </button>
+            </div>
+          </div>
+
+          <template v-if="showScanRules">
+            <label>
+              扫描模式
+              <select v-model="mode" :disabled="busy">
+                <option v-for="(label, value) in modes" :key="value" :value="value">{{ label }}</option>
+              </select>
+            </label>
+            <label v-if="mode === 'fixed_depth'">
+              层级深度
+              <input v-model.number="depth" type="number" min="1" max="10" required :disabled="busy">
+            </label>
+            <label v-if="mode === 'auto'">
+              最大探测深度
+              <input v-model.number="maxDepth" type="number" min="1" max="10" required :disabled="busy">
+            </label>
+            <label class="scan-layout-toggle">
+              <input v-model="standardLayout" type="checkbox" role="switch" :disabled="busy" aria-describedby="standard-layout-hint">
+              启用标准组件布局
+            </label>
+            <p id="standard-layout-hint" class="muted small section-hint">
+              base / dlc / patch / update / translation / mod / archive / extras / manual / soundtrack
+            </p>
+            <label v-for="(field, index) in scanListFields" :key="field.key">
+              {{ field.label }}
+              <textarea v-model="scanLists[index]" rows="2" :placeholder="field.placeholder" :disabled="busy"></textarea>
+            </label>
+            <p class="muted small section-hint">列表可按行或用逗号分隔。强制路径相对于目录源。</p>
+          </template>
+
+          <p v-if="previewError" class="error" role="alert">{{ previewError }}</p>
+          <template v-if="preview">
+            <p class="muted small" role="status">
+              识别 {{ preview.total_games }} 款游戏 · 跳过 {{ preview.ignored_count }} 个目录 ·
+              耗时 {{ preview.duration_ms }} ms · {{ preview.truncated ? '样本已截断' : '样本未截断' }}
+            </p>
+            <ul v-if="preview.items.length" class="scan-preview-list" aria-label="扫描样本">
+              <li v-for="(item, index) in preview.items" :key="index" class="scan-preview-item">
+                <strong :title="item.relative_path">{{ item.folder_name }}</strong>
+                <span v-if="item.category_path.length" class="chip">{{ item.category_path.join(' / ') }}</span>
+                <span class="status-badge badge-user">{{ item.matched_by }}</span>
+              </li>
+            </ul>
+            <ul v-if="preview.errors.length" class="scan-preview-list error" aria-label="扫描错误">
+              <li v-for="(item, index) in preview.errors" :key="index">{{ item.path }} · {{ item.reason }}</li>
+            </ul>
+          </template>
+        </section>
+
         <p v-if="busy" class="notice editor-busy-notice" role="status">
           <FluentIcon name="refresh" class="spinning" />
           <span>正在保存配置…</span>
@@ -181,3 +332,37 @@ async function save() {
     />
   </div>
 </template>
+
+<style scoped>
+.scan-rule-row,
+.scan-preview-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.scan-rule-row {
+  justify-content: space-between;
+}
+
+.editor-section .scan-layout-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.scan-layout-toggle input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.scan-preview-list {
+  display: grid;
+  gap: 6px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+</style>

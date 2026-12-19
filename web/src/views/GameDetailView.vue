@@ -18,6 +18,25 @@ const logoFailed = ref(false)
 const coverFailed = ref(false)
 const iconFailed = ref(false)
 const stamp = ref(Date.now())
+const componentLabels: Record<string, string> = {
+  base: '本体',
+  dlc: 'DLC',
+  patch: '补丁',
+  update: '更新',
+  translation: '汉化',
+  mod: 'Mod',
+  hack: 'Mod',
+  archive: '原始归档',
+  extras: '附加内容',
+  manual: '手册',
+  soundtrack: '原声音乐',
+  ost: '原声音乐',
+}
+const libraryPath = computed(() => `/libraries/${encodeURIComponent(game.value!.library_id)}`)
+const libraryName = computed(() => {
+  const id = game.value?.library_id
+  return catalog.libraries.find(library => library.id === id)?.name ?? id
+})
 
 async function load() {
   loading.value = true
@@ -132,6 +151,16 @@ const backLabel = computed(() => {
             >
             <h1 v-else>{{ game.title }}</h1>
 
+            <nav v-if="game.category_path.length" class="category-breadcrumb small" aria-label="目录分类路径">
+              <RouterLink :to="libraryPath">{{ libraryName }}</RouterLink>
+              <template v-for="(segment, index) in game.category_path" :key="index">
+                <span aria-hidden="true">/</span>
+                <RouterLink :to="{ path: libraryPath, query: { category: game.category_path.slice(0, index + 1).join('/') } }">
+                  {{ segment }}
+                </RouterLink>
+              </template>
+            </nav>
+
             <div class="metadata">
               <img
                 v-if="game.assets.icon && !iconFailed"
@@ -140,9 +169,9 @@ const backLabel = computed(() => {
                 alt=""
                 @error="iconFailed = true"
               >
-              {{ catalog.libraries.find(l => l.id === game?.library_id)?.name || game.library_id }}
-              <template v-if="game.version"> · {{ game.version }}</template>
-              · {{ formatSize(game.size_bytes) }}
+              <template v-if="!game.category_path.length">{{ libraryName }} · </template>
+              <template v-if="game.version">{{ game.version }} · </template>
+              {{ formatSize(game.size_bytes) }}
               · {{ formatNumber(game.file_count) }} 个文件
               · 源目录名：{{ game.folder_name }}
             </div>
@@ -179,6 +208,28 @@ const backLabel = computed(() => {
         </div>
       </div>
 
+      <section v-if="game.components?.length" class="about">
+        <h2>包含内容</h2>
+        <ul class="component-list" aria-label="组件明细">
+          <li v-for="component in game.components" :key="component.name" class="component-row">
+            <div class="component-info">
+              <strong class="chip">{{ (component.kind && componentLabels[component.kind]) || component.name }}</strong>
+              <span class="muted small">
+                {{ formatNumber(component.file_count) }} 个文件 · {{ formatSize(component.size_bytes) }}
+              </span>
+            </div>
+            <a
+              :href="api.downloadUrl(game.download_url, component.name)"
+              :aria-label="`仅下载此项：${component.name}`"
+              download
+              class="button"
+            >
+              <FluentIcon name="download" /> 仅下载此项
+            </a>
+          </li>
+        </ul>
+      </section>
+
       <section v-if="game.summary" class="about">
         <h2>关于此游戏</h2>
         <p class="summary">{{ game.summary }}</p>
@@ -194,3 +245,35 @@ const backLabel = computed(() => {
     </template>
   </div>
 </template>
+
+<style scoped>
+.category-breadcrumb,
+.component-info,
+.component-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.category-breadcrumb {
+  color: var(--muted);
+}
+
+.category-breadcrumb a {
+  text-decoration: underline;
+}
+
+.component-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.component-row {
+  justify-content: space-between;
+  padding: 12px 0;
+  border-top: 1px solid var(--stroke-subtle);
+}
+</style>

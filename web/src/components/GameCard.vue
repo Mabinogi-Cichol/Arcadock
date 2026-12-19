@@ -104,6 +104,9 @@ watch(imageSrc, (next, prev) => {
           <span v-if="libraryName" class="chip library-badge">{{ libraryName }}</span>
           <span v-if="game.version">{{ game.version }}</span>
           <span>{{ formatSize(game.size_bytes) }}</span>
+          <span v-if="game.category_path.length" class="list-folder" :title="game.category_path.join(' / ')">
+            {{ game.category_path.join(' / ') }}
+          </span>
           <span class="list-folder">{{ game.folder_name }}</span>
         </div>
       </div>

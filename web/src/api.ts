@@ -81,6 +81,35 @@ export interface ScanError {
   reason: string
 }
 
+export type ScanMode = 'auto' | 'flat' | 'fixed_depth'
+
+export interface ScanConfig {
+  mode: ScanMode
+  depth?: number
+  max_depth?: number
+  exclude_patterns?: string[]
+  use_standard_package_layout?: boolean
+  component_subdirs?: string[]
+  force_game_paths?: string[]
+  force_category_paths?: string[]
+}
+
+export interface ScanPreviewItem {
+  relative_path: string
+  folder_name: string
+  category_path: string[]
+  matched_by: string
+}
+
+export interface ScanPreviewResult {
+  total_games: number
+  ignored_count: number
+  truncated: boolean
+  duration_ms: number
+  items: ScanPreviewItem[]
+  errors: ScanError[]
+}
+
 export interface AdminOverview {
   library_count: number
   game_count: number
@@ -111,6 +140,7 @@ export interface AdminLibrary {
   preview_covers: string[]
   scanning?: boolean
   paths: AdminLibraryPath[]
+  scan?: ScanConfig
 }
 
 export interface AdminLibraries {
@@ -153,6 +183,7 @@ export interface DirListing {
 export interface LibraryPayload {
   name: string
   paths: string[]
+  scan?: ScanConfig
 }
 
 export interface Launch {
@@ -183,6 +214,14 @@ export interface Game {
   has_metadata: boolean
   tags: string[]
   assets: Assets
+  category_path: string[]
+}
+
+export interface GameComponent {
+  name: string
+  kind?: string
+  size_bytes: number
+  file_count: number
 }
 
 export interface Detail extends Omit<Game, 'tags'> {
@@ -190,6 +229,7 @@ export interface Detail extends Omit<Game, 'tags'> {
   sort_title: string
   summary: string | null
   download_url: string
+  components: GameComponent[]
   launch: Launch
   steam: Steam
   external_ids: Record<string, string>
@@ -298,15 +338,25 @@ export const api = {
 
   // 游戏库浏览
   libraries: () => request<{ libraries: Library[] }>('/libraries'),
-  games: (library = '') =>
-    request<{ games: Game[] }>(
-      `/games${library ? `?library=${encodeURIComponent(library)}` : ''}`
-    ),
+  games: (library = '', category?: string) => {
+    const query = new URLSearchParams()
+    if (library) query.set('library', library)
+    if (category) query.set('category', category)
+    return request<{ games: Game[] }>(query.size ? `/games?${query}` : '/games')
+  },
   game: (id: string) => request<Detail>(`/games/${encodeURIComponent(id)}`),
+  downloadUrl: (url: string, component?: string) =>
+    component === undefined ? url : `${url}?component=${encodeURIComponent(component)}`,
 
   // 管理概览与游戏库管理
   adminOverview: () => request<AdminOverview>('/admin/overview'),
   adminLibraries: () => request<AdminLibraries>('/admin/libraries'),
+  scanPreview: (paths: string[], scan: ScanConfig) =>
+    request<ScanPreviewResult>('/admin/libraries/scan-preview', {
+      method: 'POST',
+      headers: jsonHeaders,
+      body: JSON.stringify({ paths, scan }),
+    }),
   createLibrary: (payload: LibraryPayload & { id?: string }) =>
     request<LibraryMutationResponse>('/admin/libraries', {
       method: 'POST',

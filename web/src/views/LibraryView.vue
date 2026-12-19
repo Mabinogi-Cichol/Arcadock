@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { api, type AdminLibrary, type Game } from '../api'
 import { isAdmin } from '../state/auth'
 import { catalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
@@ -41,6 +41,7 @@ function writeStorage(key: string, value: string) {
 }
 
 const route = useRoute()
+const router = useRouter()
 
 const games = ref<Game[]>([]),
   hasLoaded = ref(false),
@@ -86,8 +87,25 @@ const totalSizeBytes = computed(() => {
 })
 
 const isLibraryBusy = computed(() => scanning.value || Boolean(currentLibrary.value?.scanning))
+const categories = computed(() => {
+  const paths = new Map<string, string>()
+  for (const game of games.value) {
+    let path = ''
+    for (const segment of game.category_path) {
+      path = path ? `${path}/${segment}` : segment
+      const key = path.toLowerCase()
+      if (!paths.has(key)) paths.set(key, path)
+    }
+  }
+  return [...paths.values()].sort((a, b) => a.localeCompare(b))
+})
+const category = computed(() => typeof route.query.category === 'string' ? route.query.category : '')
+const categoryKey = computed(() => category.value.toLowerCase())
+const selectedCategory = computed(() =>
+  categories.value.find(path => path.toLowerCase() === categoryKey.value) ?? category.value
+)
 const hasActiveFilter = computed(
-  () => Boolean(search.value.trim() || tag.value || metaFilter.value !== 'all')
+  () => Boolean(search.value.trim() || tag.value || category.value || metaFilter.value !== 'all')
 )
 
 watch(viewMode, val => writeStorage(VIEW_MODE_KEY, val))
@@ -154,7 +172,12 @@ const tags = computed(() => {
 
 const filtered = computed(() => {
   const q = search.value.trim().toLocaleLowerCase()
+  const categoryPrefix = categoryKey.value
   const list = games.value.filter(g => {
+    if (categoryPrefix) {
+      const path = g.category_path.join('/').toLowerCase()
+      if (path !== categoryPrefix && !path.startsWith(`${categoryPrefix}/`)) return false
+    }
     if (tag.value && !g.tags.includes(tag.value)) return false
     if (metaFilter.value === 'complete' && !g.has_metadata) return false
     if (metaFilter.value === 'pending' && g.has_metadata) return false
@@ -190,10 +213,15 @@ function toggleSortDir() {
   sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc'
 }
 
+function setCategory(value: string) {
+  return router.push({ query: { ...route.query, category: value || undefined } })
+}
+
 function clearFilters() {
   search.value = ''
   tag.value = ''
   metaFilter.value = 'all'
+  if (category.value) void setCategory('')
 }
 
 function libraryNameOf(id: string) {
@@ -342,6 +370,18 @@ async function onCoverUpdated(coverUrl: string | null) {
       </div>
 
       <div class="toolbar-controls">
+        <select
+          v-if="categories.length"
+          :value="selectedCategory"
+          aria-label="目录分类"
+          class="sort-select category-select"
+          @change="setCategory(($event.target as HTMLSelectElement).value)"
+        >
+          <option value="">全部分类</option>
+          <option v-if="category && !categories.includes(selectedCategory)" :value="category">{{ category }}</option>
+          <option v-for="path in categories" :key="path" :value="path">{{ path.split('/').join(' / ') }}</option>
+        </select>
+
         <div class="sort-control">
           <select v-model="sortBy" aria-label="排序方式" class="sort-select">
             <option value="title">标题</option>
@@ -496,7 +536,7 @@ async function onCoverUpdated(coverUrl: string | null) {
 
     <div v-else-if="!filtered.length" class="empty">
       <h2>没有找到匹配的游戏</h2>
-      <p>尝试调整搜索关键词、元数据状态或标签。</p>
+      <p>尝试调整搜索关键词或筛选条件。</p>
       <button type="button" @click="clearFilters">清空筛选</button>
     </div>
 
@@ -534,3 +574,9 @@ async function onCoverUpdated(coverUrl: string | null) {
     />
   </div>
 </template>
+
+<style scoped>
+.category-select {
+  max-width: min(280px, 100%);
+}
+</style>
