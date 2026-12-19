@@ -540,7 +540,6 @@ pub fn read_library_cover(data_dir: &Path, library_id: &str) -> (Option<PathBuf>
 }
 
 // The preview endpoint is wired in the API phase.
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn preview_library_scan(
     paths: &[PathBuf],
     scan: &ScanConfig,

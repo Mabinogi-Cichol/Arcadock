@@ -24,7 +24,9 @@ use crate::auth::{
     AuthError, AuthStore, CreateUserInput, LibraryAccess, UpdateUserInput, UserDto, UserRole,
 };
 use crate::catalog::{self, AssetSlot, Catalog, GameRecord, LibrarySnapshot, RawMetaFile};
-use crate::config::{dedup_library_paths, AppConfig, ConfigError, LibraryConfig};
+use crate::config::{
+    dedup_library_paths, validate_scan_config, AppConfig, ConfigError, LibraryConfig, ScanConfig,
+};
 use crate::distribution::{self, ZipLimits};
 
 const SESSION_COOKIE_NAME: &str = "arcadock_session";
@@ -246,6 +248,7 @@ pub fn api_router(state: AppState) -> Router {
             "/api/v1/admin/libraries",
             get(admin_libraries).post(create_library),
         )
+        .route("/api/v1/admin/libraries/scan-preview", post(scan_preview))
         .route(
             "/api/v1/admin/libraries/{id}",
             put(update_library).delete(delete_library),
@@ -311,6 +314,7 @@ pub(crate) enum ApiError {
     AuthStoreFailed,
     ConfigReloadFailed(String),
     InvalidLibrary,
+    InvalidScanConfig(String),
     LastLibraryForbidden,
     DirNotFound,
     ConfigReadOnly,
@@ -353,6 +357,11 @@ impl IntoResponse for ApiError {
                 "invalid games query",
             ),
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", message),
+            Self::InvalidScanConfig(ref message) => (
+                StatusCode::BAD_REQUEST,
+                "INVALID_SCAN_CONFIG",
+                message.as_str(),
+            ),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "INTERNAL_ERROR",
@@ -936,6 +945,7 @@ async fn list_libraries(
 struct GamesQuery {
     library: Option<String>,
     q: Option<String>,
+    category: Option<String>,
 }
 
 async fn list_games(
@@ -956,6 +966,15 @@ async fn list_games(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
+    let category: Vec<_> = query
+        .category
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_lowercase)
+        .collect();
 
     let (etag, body) = {
         let catalog = state.read_catalog();
@@ -969,6 +988,11 @@ async fn list_games(
             catalog.libraries.iter().map(|lib| lib.id.clone()).collect();
         let fingerprint = principal.visibility_fingerprint(&all_library_ids);
         let computed_etag = scoped_etag(&catalog.etag, &fingerprint);
+        let computed_etag = if category.is_empty() {
+            computed_etag
+        } else {
+            scoped_etag(&computed_etag, &json!(category).to_string())
+        };
         let etag = HeaderValue::from_str(&computed_etag).map_err(|_| ApiError::Internal)?;
         let body = if etag_matches(&headers, &computed_etag) {
             None
@@ -978,6 +1002,14 @@ async fn list_games(
                 .iter()
                 .filter(|game| principal.can_access_library(&game.library_id))
                 .filter(|game| library.is_none_or(|library| game.library_id == library))
+                .filter(|game| {
+                    game.category_path.len() >= category.len()
+                        && game
+                            .category_path
+                            .iter()
+                            .zip(&category)
+                            .all(|(actual, expected)| actual.to_lowercase() == *expected)
+                })
                 .filter(|game| {
                     search.as_ref().is_none_or(|q| {
                         game.title.to_lowercase().contains(q)
@@ -994,6 +1026,7 @@ async fn list_games(
                         "id": game.id,
                         "library_id": game.library_id,
                         "folder_name": game.folder_name,
+                        "category_path": game.category_path,
                         "title": game.title,
                         "version": game.version,
                         "size_bytes": game.size_bytes,
@@ -1080,6 +1113,8 @@ fn game_details(game: &GameRecord) -> Value {
         "library_id": game.library_id,
         "folder_name": game.folder_name,
         "source_kind": game.source_kind,
+        "category_path": game.category_path,
+        "components": game.components,
         "has_metadata": game.has_metadata,
         "title": game.title,
         "sort_title": game.sort_title,
@@ -1152,15 +1187,23 @@ async fn get_asset(
     Ok(response)
 }
 
+#[derive(Deserialize)]
+struct DownloadQuery {
+    component: Option<String>,
+}
+
 async fn download_game(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     path: Result<Path<String>, PathRejection>,
+    query: Result<Query<DownloadQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
+    let Query(query) = query.map_err(|_| ApiError::BadRequest("invalid download query"))?;
     download_with_limits(
         state,
         Some(principal),
         path,
+        query.component,
         distribution::ZipLimits::STANDARD,
     )
     .await
@@ -1170,6 +1213,7 @@ async fn download_with_limits(
     state: AppState,
     principal: Option<Principal>,
     path: Result<Path<String>, PathRejection>,
+    component: Option<String>,
     limits: ZipLimits,
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| GAME_NOT_FOUND)?;
@@ -1181,7 +1225,19 @@ async fn download_with_limits(
                 return Err(GAME_NOT_FOUND);
             }
         }
-        (game.folder_name.clone(), game.root_path.clone())
+        if let Some(name) = component.filter(|name| !name.trim().is_empty()) {
+            let component = game
+                .components
+                .iter()
+                .find(|component| component.name == name)
+                .ok_or(ApiError::NotFound("component not found"))?;
+            (
+                format!("{}-{}", game.folder_name, component.name),
+                component.root_path.clone(),
+            )
+        } else {
+            (game.folder_name.clone(), game.root_path.clone())
+        }
     };
     distribution::download(id, folder_name, root, limits).await
 }
@@ -1442,6 +1498,41 @@ async fn admin_libraries(State(state): State<AppState>) -> Result<Response, ApiE
     .map_err(|_| ApiError::Internal)?
 }
 
+#[derive(Deserialize)]
+struct ScanPreviewRequest {
+    paths: Vec<PathBuf>,
+    #[serde(default)]
+    scan: ScanConfig,
+}
+
+async fn scan_preview(
+    State(state): State<AppState>,
+    payload: Result<Json<ScanPreviewRequest>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(ScanPreviewRequest { paths, mut scan }) =
+        payload.map_err(|_| ApiError::BadRequest("invalid scan preview request"))?;
+    if paths.is_empty()
+        || paths
+            .iter()
+            .any(|path| path.to_string_lossy().trim().is_empty())
+    {
+        return Err(ApiError::BadRequest(
+            "scan preview requires non-empty paths",
+        ));
+    }
+    validate_scan_config("preview", &mut scan).map_err(library_save_error)?;
+    let resolved_paths: Vec<_> = paths
+        .iter()
+        .map(|path| state.config.resolve_library_path(path))
+        .collect();
+    let preview = tokio::task::spawn_blocking(move || {
+        catalog::preview_library_scan(&resolved_paths, &scan, 500)
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    Ok(json_response(json!(preview)))
+}
+
 fn library_rows(
     state: &AppState,
     libraries: &[LibraryConfig],
@@ -1479,6 +1570,7 @@ fn library_rows(
                 "preview_covers": snapshot.map_or(&[][..], |lib| lib.preview_covers.as_slice()),
                 "scanning": state.is_library_scanning(&library.id),
                 "paths": paths,
+                "scan": library.scan,
             })
         })
         .collect()
@@ -1491,6 +1583,8 @@ struct CreateLibraryRequest {
     id: Option<String>,
     name: String,
     paths: Vec<PathBuf>,
+    #[serde(default)]
+    scan: ScanConfig,
 }
 
 fn generate_library_id(existing: &[LibraryConfig]) -> String {
@@ -1532,7 +1626,7 @@ async fn create_library(
             id: id.clone(),
             name: request.name,
             paths: request.paths,
-            scan: Default::default(),
+            scan: request.scan,
         });
         Ok(LibraryChangeOp::Upsert(id))
     })
@@ -1543,6 +1637,7 @@ async fn create_library(
 struct LibraryUpdate {
     name: String,
     paths: Vec<PathBuf>,
+    scan: Option<ScanConfig>,
 }
 
 const LIBRARY_NOT_FOUND: ApiError = ApiError::NotFound("library not found");
@@ -1560,11 +1655,13 @@ async fn update_library(
         let Json(update) = payload.map_err(|_| ApiError::InvalidLibrary)?;
         let mut new_paths = update.paths;
         dedup_library_paths(&id, &mut new_paths);
-        let paths_unchanged = library.paths == new_paths;
+        let scan = update.scan.unwrap_or_else(|| library.scan.clone());
+        let scan_inputs_unchanged = library.paths == new_paths && library.scan == scan;
         let new_name = update.name.trim().to_owned();
         library.name = update.name;
         library.paths = new_paths;
-        if paths_unchanged {
+        library.scan = scan;
+        if scan_inputs_unchanged {
             Ok(LibraryChangeOp::Rename { id, name: new_name })
         } else {
             Ok(LibraryChangeOp::Upsert(id))
@@ -1665,6 +1762,7 @@ async fn change_libraries(
 
 fn library_save_error(error: ConfigError) -> ApiError {
     match error {
+        ConfigError::InvalidScanConfig(message) => ApiError::InvalidScanConfig(message),
         ConfigError::ReadOnly => ApiError::ConfigReadOnly,
         ConfigError::MissingLibraries
         | ConfigError::InvalidLibraryId(_)
@@ -2226,7 +2324,10 @@ mod tests {
             id: id.into(),
             name: format!("库 {id}"),
             paths: paths.to_vec(),
-            scan: Default::default(),
+            scan: ScanConfig {
+                mode: config::ScanMode::Flat,
+                ..Default::default()
+            },
         }
     }
 
@@ -2413,6 +2514,7 @@ mod tests {
                     json!({
                         "id": fixture.id, "library_id": "pc", "folder_name": "Moon Folder",
                         "title": "Night Lake", "version": "1.0", "size_bytes": 0, "file_count": 0,
+                        "category_path": [],
                         "has_metadata": true, "tags": ["Deck Verified"],
                         "assets": {"cover_p": fixture.url("/assets/cover_p")},
                     })
@@ -2505,6 +2607,7 @@ mod tests {
                 "source_kind": "directory", "has_metadata": true, "title": "Night Lake",
                 "sort_title": "A Lake", "version": "1.0", "summary": "A game",
                 "size_bytes": 0, "file_count": 0, "download_url": fixture.url("/download"),
+                "category_path": [], "components": [],
                 "launch": {"exe": "bin/run.exe", "args": "", "working_dir": "bin"},
                 "steam": {
                     "tags": ["Deck Verified"],
@@ -2748,6 +2851,7 @@ mod tests {
                             state,
                             None,
                             path,
+                            None,
                             ZipLimits {
                                 size: 64,
                                 entries: 2,
@@ -2883,7 +2987,7 @@ mod tests {
         fn write_config(&self, library: &str) {
             fs::write(
                 &self.config_path,
-                format!("[[libraries]]\nid = {library:?}\nname = 'Games'\npaths = ['repo']\n",),
+                format!("[[libraries]]\nid = {library:?}\nname = 'Games'\npaths = ['repo']\n[libraries.scan]\nmode = 'flat'\n"),
             )
             .unwrap();
         }
@@ -2937,6 +3041,213 @@ mod tests {
 
     async fn assert_error(response: Response, status: StatusCode, code: &str) {
         assert_eq!(json_body(response, status).await["error"]["code"], code);
+    }
+
+    #[tokio::test]
+    async fn categorized_games_and_component_downloads_use_the_scan_index() {
+        let fixture = AdminFixture::new();
+        let game = mkdir(fixture.temp.path(), "collection/PC/RPG/Series/Moon");
+        fs::write(mkdir(&game, "base").join("game.exe"), b"game").unwrap();
+        fs::write(mkdir(&game, "patch").join("update.bin"), b"update").unwrap();
+        fs::write(
+            mkdir(fixture.temp.path(), "collection/PC/RPGs/Other").join("other.exe"),
+            [],
+        )
+        .unwrap();
+        fs::write(
+            &fixture.config_path,
+            "[[libraries]]\nid = 'local'\nname = 'Games'\npaths = ['collection']\n[libraries.scan]\nuse_standard_package_layout = true\n",
+        )
+        .unwrap();
+        let router = fixture.router(true, false);
+        let all = get_with_auth(router.clone(), GAMES, TOKEN).await;
+        let all_tag = all.headers()[header::ETAG].clone();
+        assert_eq!(
+            json_body(all, StatusCode::OK).await["games"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let filtered_url = format!("{GAMES}?category=%20//pC//rPg/%20");
+        let filtered = get_with_auth(router.clone(), &filtered_url, TOKEN).await;
+        let filtered_tag = filtered.headers()[header::ETAG].clone();
+        assert_ne!(all_tag, filtered_tag);
+        let id = compute_item_id("local", &game);
+        let body = json_body(filtered, StatusCode::OK).await;
+        let games = body["games"].as_array().unwrap();
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0]["id"], id);
+        assert_eq!(games[0]["category_path"], json!(["PC", "RPG", "Series"]));
+        for (category, tag, status) in [
+            ("PC/RPG", &filtered_tag, StatusCode::NOT_MODIFIED),
+            ("PC/RPG", &all_tag, StatusCode::OK),
+            ("PC/RPGs", &filtered_tag, StatusCode::OK),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get(format!("{GAMES}?category={category}"))
+                        .header(header::AUTHORIZATION, TOKEN)
+                        .header(header::IF_NONE_MATCH, tag)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
+
+        let url = format!("{GAMES}/{id}");
+        let detail = json_body(
+            get_with_auth(router.clone(), &url, TOKEN).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(detail["category_path"], games[0]["category_path"]);
+        assert_eq!(
+            detail["components"],
+            json!([
+                {"name":"base","kind":"base","size_bytes":4,"file_count":1},
+                {"name":"patch","kind":"patch","size_bytes":6,"file_count":1}
+            ])
+        );
+
+        let download = format!("{url}/download");
+        let response = get_with_auth(
+            router.clone(),
+            &format!("{download}?component=patch"),
+            TOKEN,
+        )
+        .await;
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"Moon-patch.zip\"; filename*=UTF-8''Moon-patch.zip"
+        );
+        assert_archive(&archive_bytes(response).await, &[("update.bin", b"update")]);
+        let whole =
+            get_with_auth(router.clone(), &format!("{download}?component=%20"), TOKEN).await;
+        assert_archive(
+            &archive_bytes(whole).await,
+            &[("base/game.exe", b"game"), ("patch/update.bin", b"update")],
+        );
+        for name in ["missing", "../other", "base/game.exe", "PATCH"] {
+            assert_not_found(
+                get_with_auth(
+                    router.clone(),
+                    &format!("{download}?component={name}"),
+                    TOKEN,
+                )
+                .await,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn library_scan_settings_persist_and_trigger_a_scan_without_path_changes() {
+        let fixture = AdminFixture::new();
+        mkdir(fixture.temp.path(), "extra/Group/Moon");
+        let router = fixture.router(true, false);
+        let url = format!("{ADMIN_LIBRARIES}/extra");
+        for (method, path, payload, status, mode) in [
+            (
+                "POST",
+                ADMIN_LIBRARIES,
+                r#"{"id":"extra","name":"Extra","paths":["extra"],"scan":{"mode":"flat"}}"#,
+                StatusCode::CREATED,
+                "flat",
+            ),
+            (
+                "PUT",
+                url.as_str(),
+                r#"{"name":"Extra","paths":["extra"],"scan":{"mode":"fixed_depth","depth":2}}"#,
+                StatusCode::OK,
+                "fixed_depth",
+            ),
+            (
+                "PUT",
+                url.as_str(),
+                r#"{"name":"Renamed","paths":["extra"]}"#,
+                StatusCode::OK,
+                "fixed_depth",
+            ),
+        ] {
+            let response = admin_request(router.clone(), method, path, Some(TOKEN), payload).await;
+            let body = json_body(response, status).await;
+            assert_eq!(body["libraries"][1]["scan"]["mode"], mode);
+            let saved: toml::Value = fs::read_to_string(&fixture.config_path)
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(saved["libraries"][1]["scan"]["mode"].as_str(), Some(mode));
+            if mode == "fixed_depth" {
+                assert_eq!(saved["libraries"][1]["scan"]["depth"].as_integer(), Some(2));
+            }
+            for attempt in 0..100 {
+                let response = get_with_auth(router.clone(), ADMIN_LIBRARIES, TOKEN).await;
+                let body = json_body(response, StatusCode::OK).await;
+                let library = &body["libraries"][1];
+                assert_eq!(library["scan"]["mode"], mode);
+                if library["scanning"] == false {
+                    let query = format!("{GAMES}?library=extra");
+                    let games = json_body(
+                        get_with_auth(router.clone(), &query, TOKEN).await,
+                        StatusCode::OK,
+                    )
+                    .await;
+                    let expected = if mode == "flat" { "Group" } else { "Moon" };
+                    assert_eq!(games["games"][0]["folder_name"], expected);
+                    break;
+                }
+                assert!(attempt < 99, "background scan did not finish");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_preview_resolves_relative_paths_and_validates_requests() {
+        let fixture = AdminFixture::new();
+        fs::write(
+            mkdir(fixture.temp.path(), "preview/RPG/Moon").join("game.exe"),
+            [],
+        )
+        .unwrap();
+        let router = fixture.router(true, false);
+        let url = format!("{ADMIN_LIBRARIES}/scan-preview");
+        let payload = r#"{"paths":["preview"]}"#;
+        let response = admin_request(router.clone(), "POST", &url, Some(TOKEN), payload).await;
+        let preview = json_body(response, StatusCode::OK).await;
+        assert_eq!(preview["total_games"], 1);
+        assert_eq!(preview["truncated"], false);
+        assert_eq!(preview["errors"], json!([]));
+        assert_eq!(preview["items"][0]["relative_path"], "RPG/Moon");
+        assert_eq!(preview["items"][0]["category_path"], json!(["RPG"]));
+        let games = json_body(
+            get_with_auth(router.clone(), GAMES, TOKEN).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(games["games"][0]["folder_name"], "original");
+
+        for (payload, field) in [
+            (
+                r#"{"paths":["preview"],"scan":{"mode":"fixed_depth"}}"#,
+                "depth",
+            ),
+            (
+                r#"{"paths":["preview"],"scan":{"force_game_paths":["RPG/../Moon"]}}"#,
+                "force_game_paths",
+            ),
+            (r#"{"paths":[]}"#, "paths"),
+            (r#"{"paths":["  "]}"#, "paths"),
+        ] {
+            let response = admin_request(router.clone(), "POST", &url, Some(TOKEN), payload).await;
+            let error = json_body(response, StatusCode::BAD_REQUEST).await;
+            assert!(error["error"]["message"].as_str().unwrap().contains(field));
+        }
     }
 
     #[tokio::test]
@@ -3001,6 +3312,7 @@ mod tests {
     #[tokio::test]
     async fn admin_libraries_combines_scan_counts_and_live_path_health() {
         let fixture = AdminFixture::new();
+        fs::write(fixture.root.join("game.exe"), []).unwrap();
         fs::write(fixture.temp.path().join("file"), "fixture").unwrap();
         fs::write(
             &fixture.config_path,
@@ -3046,6 +3358,8 @@ mod tests {
         let fixture = AdminFixture::new();
         let added = mkdir(fixture.temp.path(), "second/added");
         let updated = mkdir(fixture.temp.path(), "third/updated");
+        fs::write(added.join("game.exe"), []).unwrap();
+        fs::write(updated.join("game.exe"), []).unwrap();
         let added_id = compute_item_id("extra", &added);
         let updated_id = compute_item_id("extra", &updated);
         let meta = mkdir(&fixture.data.join("meta"), &updated_id).join("meta.json");
@@ -3239,6 +3553,7 @@ mod tests {
     #[tokio::test]
     async fn single_repo_library_routes_are_read_only() {
         let fixture = AdminFixture::new();
+        fs::write(fixture.root.join("game.exe"), []).unwrap();
         let router = fixture.router(true, true);
         let response = admin_request(router.clone(), "GET", ADMIN_LIBRARIES, Some(TOKEN), "").await;
         let body = json_body(response, StatusCode::OK).await;
@@ -3481,7 +3796,11 @@ mod tests {
     async fn a5_rescan_reloads_single_repo() {
         let fixture = AdminFixture::new();
         let router = fixture.router(true, true);
-        mkdir(fixture.temp.path(), "repo/another");
+        fs::write(
+            mkdir(fixture.temp.path(), "repo/another").join("game.exe"),
+            [],
+        )
+        .unwrap();
         fs::remove_dir(&fixture.root).unwrap();
         let response = admin_request(router.clone(), "POST", RESCAN, Some(TOKEN), "").await;
         assert_eq!(json_body(response, StatusCode::OK).await["game_count"], 1);
@@ -4059,6 +4378,7 @@ mod tests {
             ("GET", "/api/v1/admin/users"),
             ("POST", "/api/v1/admin/rescan"),
             ("GET", "/api/v1/admin/libraries"),
+            ("POST", "/api/v1/admin/libraries/scan-preview"),
         ] {
             assert_error(
                 request_with_cookie(fixture.router(), method, url, Some(&user_cookie), "").await,
@@ -4556,7 +4876,8 @@ mod tests {
     async fn rescan_single_library_supports_file_and_single_repo_modes() {
         let fixture = AdminFixture::new();
         let second = mkdir(fixture.temp.path(), "second");
-        mkdir(&second, "Keep");
+        fs::write(mkdir(&second, "Keep").join("game.exe"), []).unwrap();
+        fs::write(fixture.root.join("game.exe"), []).unwrap();
         fs::write(
             &fixture.config_path,
             "[[libraries]]\nid = 'local'\nname = 'Local'\npaths = ['repo']\n[[libraries]]\nid = 'extra'\nname = 'Extra'\npaths = ['second']\n",
@@ -4579,8 +4900,8 @@ mod tests {
 
         // Add games in both libraries, only rescan `local`.
         let added_local = mkdir(fixture.temp.path(), "repo/added-local");
-        fs::write(added_local.join("file.bin"), [0u8; 64]).unwrap();
-        mkdir(&second, "NotScannedYet");
+        fs::write(added_local.join("game.exe"), [0u8; 64]).unwrap();
+        fs::write(mkdir(&second, "NotScannedYet").join("game.exe"), []).unwrap();
         let res = admin_request(
             router.clone(),
             "POST",
@@ -4618,9 +4939,9 @@ mod tests {
     async fn create_library_generates_internal_id_when_omitted_or_blank() {
         let fixture = AdminFixture::new();
         let dir_a = mkdir(fixture.temp.path(), "auto-a");
-        mkdir(&dir_a, "GameA");
+        fs::write(mkdir(&dir_a, "GameA").join("game.exe"), []).unwrap();
         let dir_b = mkdir(fixture.temp.path(), "auto-b");
-        mkdir(&dir_b, "GameB");
+        fs::write(mkdir(&dir_b, "GameB").join("game.exe"), []).unwrap();
         let router = fixture.router(true, false);
 
         // Omit `id` completely.
