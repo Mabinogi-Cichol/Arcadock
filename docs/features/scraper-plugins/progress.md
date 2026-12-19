@@ -1,6 +1,6 @@
 # 插件化多源刮削体系（Lua 脚本插件）施工记录
 
-> 当前状态：**待实现**
+> 当前状态：**已实现（待验收）**
 
 ## 2026-12-20
 
@@ -19,7 +19,7 @@
 - [x] 阶段 2：编写官方 `plugins/steam/{plugin.toml,main.lua}` 与 `plugins/vndb/{plugin.toml,main.lua}` 并通过 `rust-embed` 内嵌，实现 `plugin/writer.rs`（名称清洗、相似度判定、两档合并策略、原子落盘与索引刷新）与 `plugin/mod.rs` 并补齐单测。
 - [x] 阶段 3：实现 `plugin/jobs.rs`（同库防重入、单游戏互斥、低并发限流、取消），在 `core/src/api.rs` 挂载插件与刮削 API 路由并补齐集成测试。
 - [x] 阶段 4：`web/` 实现控制台「刮削插件」面板、`LibraryEditorDialog.vue` 刮削编排区、批量刮削入口与 `GameScrapeDialog.vue` 单游戏搜索匹配弹窗。
-- [ ] 阶段 5：完成 `core/`（`cargo fmt`、`cargo clippy`、`cargo test`）与 `web/`（`typecheck`、`build`）全量校验及单二进制内嵌核验，更新文档状态。
+- [x] 阶段 5：完成 `core/`（`cargo fmt`、`cargo clippy`、`cargo test`）与 `web/`（`typecheck`、`build`）全量校验及单二进制内嵌核验，更新文档状态。
 
 ### 阶段记录
 - **阶段 1（配置模型与 Lua 沙箱宿主，Codex `gpt-6.2-sol` / `01a28ff2-8e08-75a1-ac4c-c830cbaf89fb`，commit `cec892f`）**：
@@ -36,3 +36,6 @@
   - 改动：`web/src/api.ts`、`web/src/views/ConsoleView.vue`（「刮削插件」分区、代理与超时设置、插件启停/参数/测试/重载、任务进度轮询取消与明细）、`web/src/components/LibraryEditorDialog.vue`（可折叠「元数据刮削」配置区）、新建 `web/src/components/LibraryScrapeDialog.vue` 与 `web/src/views/LibraryView.vue`（整库批量刮削入口）、新建 `web/src/components/GameScrapeDialog.vue` 与 `web/src/views/GameDetailView.vue` / `web/src/components/GameManageDrawer.vue`（单游戏在线刮削弹窗与即时刷新）、`web/src/components/FluentIcon.vue`。
   - 备注：后端暂未在任务摘要返回 `mode` 字段，前端不强行猜测并省略该标签；自动匹配与手动应用各自按真实响应字段展示结果。
   - 验证：`npm --prefix web run typecheck` 通过（零错误）；`npm --prefix web run build` 通过（1.26s）。
+- **阶段 5（全量联调验证与文档收尾）**：
+  - 验证：`npm --prefix web run build` 通过（1.26s）；`cargo fmt --manifest-path core/Cargo.toml --all -- --check` 通过；`cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings` 通过；`cargo test --manifest-path core/Cargo.toml` 沿用阶段 3 通过结果（123 passed, 0 failed，阶段 4/5 未改动后端代码）；`cargo build --manifest-path core/Cargo.toml --release` 通过（52.65s，单二进制已内嵌 `web/dist` 与 `plugins/{steam,vndb}`）。
+  - 待用户实测：配置真实 Steam 游戏库（可选填写 SteamGridDB API Key）与 Galgame 库（`vndb` 免 Key）进行端到端刮削与浏览器画面验收。
