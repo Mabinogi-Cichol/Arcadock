@@ -6,6 +6,7 @@ import { isAdmin } from '../state/auth'
 import { catalog, errorMessage } from '../state/catalog'
 import { formatNumber, formatSize } from '../utils/format'
 import FluentIcon from '../components/FluentIcon.vue'
+import GameScrapeDialog from '../components/GameScrapeDialog.vue'
 import GameManageDrawer from '../components/GameManageDrawer.vue'
 
 const route = useRoute()
@@ -13,6 +14,8 @@ const game = ref<Detail | null>(null)
 const loading = ref(true)
 const error = ref('')
 const drawer = ref(false)
+const scraping = ref(false)
+watch(() => route.params.id, () => { scraping.value = false })
 const hint = ref(false)
 const logoFailed = ref(false)
 const coverFailed = ref(false)
@@ -187,6 +190,9 @@ const backLabel = computed(() => {
               <button class="button" @click="hint = !hint">
                 <FluentIcon name="gamepad" /> 一键安装至 Steam
               </button>
+              <button v-if="isAdmin" class="button" @click="scraping = true">
+                <FluentIcon name="wand" /> 在线刮削
+              </button>
               <button v-if="isAdmin" class="button" @click="drawer = true">
                 <FluentIcon name="more" /> 预配置与素材管理
               </button>
@@ -235,6 +241,13 @@ const backLabel = computed(() => {
         <p class="summary">{{ game.summary }}</p>
       </section>
 
+      <GameScrapeDialog
+        v-if="isAdmin && scraping"
+        :key="game.id"
+        :game="game"
+        @close="scraping = false"
+        @applied="updated"
+      />
       <GameManageDrawer
         v-if="isAdmin && drawer"
         :game="game"

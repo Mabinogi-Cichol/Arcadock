@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { isAdmin } from '../state/auth'
+import GameScrapeDialog from './GameScrapeDialog.vue'
 import FluentIcon from './FluentIcon.vue'
 import { api, type Detail, type Executable, type Meta, type Slot } from '../api'
 import { catalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
@@ -41,6 +43,7 @@ const busy = ref(false)
 const candidateError = ref('')
 const deleteSlot = ref<Slot | null>(null)
 const visible = ref(true)
+const scraping = ref(false)
 
 const proton = computed(() => ({
   ...form.value.steam.proton,
@@ -145,7 +148,7 @@ function close() {
 }
 
 function onKey(event: KeyboardEvent) {
-  if (event.key === 'Escape') close()
+  if (event.key === 'Escape' && !scraping.value) close()
 }
 
 onMounted(() => {
@@ -175,6 +178,11 @@ onUnmounted(() => {
         </header>
 
         <div class="drawer-body">
+          <div v-if="isAdmin" class="actions">
+            <button type="button" :disabled="busy" @click="scraping = true">
+              <FluentIcon name="wand" /> 在线刮削
+            </button>
+          </div>
           <div class="copy-row">
             <span>item_id：{{ game.id }}</span>
             <button @click="copy(game.id)">
@@ -344,4 +352,11 @@ onUnmounted(() => {
       </aside>
     </div>
   </Transition>
+  <GameScrapeDialog
+    v-if="isAdmin && scraping && visible"
+    :key="game.id"
+    :game="game"
+    @close="scraping = false"
+    @applied="emit('updated', $event)"
+  />
 </template>

@@ -9,6 +9,7 @@ import FluentIcon from '../components/FluentIcon.vue'
 import GameCard from '../components/GameCard.vue'
 import LibraryCover from '../components/LibraryCover.vue'
 import LibraryEditorDialog from '../components/LibraryEditorDialog.vue'
+import LibraryScrapeDialog from '../components/LibraryScrapeDialog.vue'
 import LibraryImageDialog from '../components/LibraryImageDialog.vue'
 
 type ViewMode = 'poster' | 'wide' | 'list'
@@ -60,6 +61,23 @@ const managingLibrary = ref<AdminLibrary | null>(null)
 const showEditor = ref(false)
 const imageEditing = ref<AdminLibrary | null>(null)
 const loadingManage = ref(false)
+const scrapingLibrary = ref<AdminLibrary | null>(null)
+
+async function openScrapeLibrary() {
+  const id = currentLibrary.value?.id
+  if (!id || !isAdmin.value || loadingManage.value) return
+  loadingManage.value = true
+  try {
+    const { libraries } = await api.adminLibraries()
+    if (id !== currentLibrary.value?.id || !isAdmin.value) return
+    scrapingLibrary.value = libraries.find(library => library.id === id) ?? null
+    if (!scrapingLibrary.value) toast('未找到该游戏库的刮削配置')
+  } catch {
+    toast('无法读取游戏库的刮削配置')
+  } finally {
+    loadingManage.value = false
+  }
+}
 
 const libraryId = computed(() => {
   if (typeof route.params.id === 'string' && route.params.id) {
@@ -337,6 +355,9 @@ async function onCoverUpdated(coverUrl: string | null) {
             <FluentIcon name="settings" />
             <span>管理此库</span>
           </button>
+          <button type="button" :disabled="loadingManage" @click="openScrapeLibrary">
+            <FluentIcon name="wand" /> <span>刮削元数据</span>
+          </button>
         </div>
       </div>
     </section>
@@ -557,6 +578,12 @@ async function onCoverUpdated(coverUrl: string | null) {
         :from="!libraryId ? 'all' : undefined"
       />
     </div>
+
+    <LibraryScrapeDialog
+      v-if="isAdmin && scrapingLibrary && scrapingLibrary.id === libraryId"
+      :library="scrapingLibrary"
+      @close="scrapingLibrary = null"
+    />
 
     <LibraryEditorDialog
       v-if="showEditor && managingLibrary"
