@@ -1,91 +1,536 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { api, type Game } from '../api'
-import { catalog, errorMessage } from '../state/catalog'
+import { api, type AdminLibrary, type Game } from '../api'
+import { isAdmin } from '../state/auth'
+import { catalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
+import { formatSize } from '../utils/format'
 import FluentIcon from '../components/FluentIcon.vue'
 import GameCard from '../components/GameCard.vue'
-const route = useRoute(), games = ref<Game[]>([]), hasLoaded = ref(false), fetching = ref(false), error = ref(''), search = ref(''), tag = ref('')
-const library = computed(() => typeof route.query.library === 'string' ? route.query.library : '')
-const missingLibrary = computed(() => !!library.value && catalog.revision > 0 && !catalog.libraries.some(l => l.id === library.value))
-const title = computed(() => catalog.libraries.find(l => l.id === library.value)?.name || '全部游戏')
+import LibraryCover from '../components/LibraryCover.vue'
+import LibraryEditorDialog from '../components/LibraryEditorDialog.vue'
+import LibraryImageDialog from '../components/LibraryImageDialog.vue'
+
+type ViewMode = 'poster' | 'wide' | 'list'
+type SortBy = 'title' | 'size' | 'folder' | 'metadata'
+type SortDir = 'asc' | 'desc'
+type MetaFilter = 'all' | 'complete' | 'pending'
+
+const VIEW_MODE_KEY = 'arcadock:view-mode'
+const SORT_BY_KEY = 'arcadock:sort-by'
+const SORT_DIR_KEY = 'arcadock:sort-dir'
+
+function readStorage<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
+  try {
+    const val = window.localStorage.getItem(key)
+    if (val && (allowed as readonly string[]).includes(val)) {
+      return val as T
+    }
+  } catch {
+    // 隐私模式或禁用存储时回退默认值
+  }
+  return fallback
+}
+
+function writeStorage(key: string, value: string) {
+  try {
+    window.localStorage.setItem(key, value)
+  } catch {
+    // 忽略存储写入异常
+  }
+}
+
+const route = useRoute()
+
+const games = ref<Game[]>([]),
+  hasLoaded = ref(false),
+  fetching = ref(false),
+  error = ref(''),
+  search = ref(''),
+  tag = ref(''),
+  metaFilter = ref<MetaFilter>('all')
+
+const viewMode = ref<ViewMode>(readStorage(VIEW_MODE_KEY, ['poster', 'wide', 'list'] as const, 'poster'))
+const sortBy = ref<SortBy>(readStorage(SORT_BY_KEY, ['title', 'size', 'folder', 'metadata'] as const, 'title'))
+const sortDir = ref<SortDir>(readStorage(SORT_DIR_KEY, ['asc', 'desc'] as const, 'asc'))
+
+const scanning = ref(false)
+const managingLibrary = ref<AdminLibrary | null>(null)
+const showEditor = ref(false)
+const imageEditing = ref<AdminLibrary | null>(null)
+const loadingManage = ref(false)
+
+const libraryId = computed(() => {
+  if (typeof route.params.id === 'string' && route.params.id) {
+    return route.params.id
+  }
+  if (typeof route.query.library === 'string' && route.query.library) {
+    return route.query.library
+  }
+  return ''
+})
+
+const currentLibrary = computed(() =>
+  libraryId.value ? catalog.libraries.find(l => l.id === libraryId.value) || null : null
+)
+
+const missingLibrary = computed(
+  () => !!libraryId.value && catalog.revision > 0 && !currentLibrary.value
+)
+
+const title = computed(() => currentLibrary.value?.name || (libraryId.value ? libraryId.value : '全部游戏'))
+
+const totalSizeBytes = computed(() => {
+  if (currentLibrary.value) return currentLibrary.value.total_size_bytes
+  return games.value.reduce((sum, g) => sum + g.size_bytes, 0)
+})
+
+const isLibraryBusy = computed(() => scanning.value || Boolean(currentLibrary.value?.scanning))
+const hasActiveFilter = computed(
+  () => Boolean(search.value.trim() || tag.value || metaFilter.value !== 'all')
+)
+
+watch(viewMode, val => writeStorage(VIEW_MODE_KEY, val))
+watch(sortBy, val => writeStorage(SORT_BY_KEY, val))
+watch(sortDir, val => writeStorage(SORT_DIR_KEY, val))
+
 let requestId = 0
 let fetchTimer: number | undefined
-function clearFetchTimer() { if (fetchTimer !== undefined) { window.clearTimeout(fetchTimer); fetchTimer = undefined } }
+
+function clearFetchTimer() {
+  if (fetchTimer !== undefined) {
+    window.clearTimeout(fetchTimer)
+    fetchTimer = undefined
+  }
+}
+
 async function load() {
   const current = ++requestId
   clearFetchTimer()
   error.value = ''
   if (hasLoaded.value) {
-    fetchTimer = window.setTimeout(() => { if (current === requestId) fetching.value = true }, 180)
+    fetchTimer = window.setTimeout(() => {
+      if (current === requestId) fetching.value = true
+    }, 180)
   }
   try {
-    const data = await api.games(library.value)
-    if (current === requestId) games.value = data.games
+    const data = await api.games(libraryId.value)
+    if (current === requestId) {
+      games.value = data.games
+    }
   } catch (e) {
-    if (current === requestId) error.value = errorMessage(e)
+    if (current === requestId) {
+      error.value = errorMessage(e)
+    }
   } finally {
-    if (current === requestId) { clearFetchTimer(); fetching.value = false; hasLoaded.value = true }
+    if (current === requestId) {
+      clearFetchTimer()
+      fetching.value = false
+      hasLoaded.value = true
+    }
   }
 }
+
 onUnmounted(clearFetchTimer)
-watch([library, () => catalog.revision], () => { tag.value = ''; load() }, { immediate: true })
-const tags = computed(() => { const counts = new Map<string, number>(); games.value.forEach(g => new Set(g.tags).forEach(t => counts.set(t, (counts.get(t) || 0) + 1))); return [...counts.keys()].sort((a,b) => counts.get(b)! - counts.get(a)! || a.localeCompare(b)) })
-const filtered = computed(() => { const q = search.value.trim().toLocaleLowerCase(); return games.value.filter(g => (!tag.value || g.tags.includes(tag.value)) && (!q || [g.title,g.folder_name,...g.tags].some(x => x.toLocaleLowerCase().includes(q)))) })
-function clear() { search.value = ''; tag.value = '' }
+
+watch(
+  [libraryId, () => catalog.revision],
+  ([nextLib], [prevLib]) => {
+    if (nextLib !== prevLib) {
+      tag.value = ''
+    }
+    load()
+  },
+  { immediate: true }
+)
+
+const tags = computed(() => {
+  const counts = new Map<string, number>()
+  games.value.forEach(g =>
+    new Set(g.tags).forEach(t => counts.set(t, (counts.get(t) || 0) + 1))
+  )
+  return [...counts.keys()].sort((a, b) => counts.get(b)! - counts.get(a)! || a.localeCompare(b))
+})
+
+const filtered = computed(() => {
+  const q = search.value.trim().toLocaleLowerCase()
+  const list = games.value.filter(g => {
+    if (tag.value && !g.tags.includes(tag.value)) return false
+    if (metaFilter.value === 'complete' && !g.has_metadata) return false
+    if (metaFilter.value === 'pending' && g.has_metadata) return false
+    if (q) {
+      const matched = [g.title, g.folder_name, ...g.tags].some(item =>
+        item.toLocaleLowerCase().includes(q)
+      )
+      if (!matched) return false
+    }
+    return true
+  })
+
+  const dir = sortDir.value === 'asc' ? 1 : -1
+  return [...list].sort((a, b) => {
+    let diff = 0
+    if (sortBy.value === 'size') {
+      diff = a.size_bytes - b.size_bytes
+    } else if (sortBy.value === 'folder') {
+      diff = a.folder_name.localeCompare(b.folder_name)
+    } else if (sortBy.value === 'metadata') {
+      diff = Number(b.has_metadata) - Number(a.has_metadata)
+    } else {
+      diff = a.title.localeCompare(b.title)
+    }
+    if (diff === 0) {
+      diff = a.title.localeCompare(b.title)
+    }
+    return diff * dir
+  })
+})
+
+function toggleSortDir() {
+  sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc'
+}
+
+function clearFilters() {
+  search.value = ''
+  tag.value = ''
+  metaFilter.value = 'all'
+}
+
+function libraryNameOf(id: string) {
+  return catalog.libraries.find(l => l.id === id)?.name
+}
+
+async function rescanCurrentLibrary() {
+  if (!currentLibrary.value || scanning.value) return
+  scanning.value = true
+  try {
+    const data = await api.rescanLibrary(currentLibrary.value.id)
+    await refreshCatalog()
+    toast(
+      `「${currentLibrary.value.name}」扫描完成：耗时 ${data.duration_ms} ms · ${data.scan_errors.length} 条异常`
+    )
+  } catch (e) {
+    toast(`扫描失败：${errorMessage(e)}`)
+  } finally {
+    scanning.value = false
+  }
+}
+
+async function openManageLibrary() {
+  if (!currentLibrary.value || loadingManage.value) return
+  loadingManage.value = true
+  try {
+    const data = await api.adminLibraries()
+    const found = data.libraries.find(l => l.id === currentLibrary.value?.id)
+    if (!found) {
+      toast('未找到该游戏库的管理信息')
+      return
+    }
+    managingLibrary.value = found
+    if (data.config_writable) {
+      showEditor.value = true
+    } else {
+      imageEditing.value = found
+    }
+  } catch (e) {
+    toast(`加载管理信息失败：${errorMessage(e)}`)
+  } finally {
+    loadingManage.value = false
+  }
+}
+
+function openImageFromEditor() {
+  if (!managingLibrary.value) return
+  showEditor.value = false
+  imageEditing.value = managingLibrary.value
+}
+
+async function onLibrarySaved() {
+  showEditor.value = false
+  managingLibrary.value = null
+  try {
+    await refreshCatalog()
+    toast('游戏库设置已保存')
+  } catch (e) {
+    toast(`刷新失败：${errorMessage(e)}`)
+  }
+}
+
+async function onCoverUpdated(coverUrl: string | null) {
+  if (imageEditing.value) {
+    imageEditing.value = { ...imageEditing.value, cover_url: coverUrl }
+  }
+  toast(coverUrl ? '游戏库封面已更新' : '已恢复自动拼贴封面')
+  try {
+    await refreshCatalog()
+  } catch (e) {
+    toast(`刷新失败：${errorMessage(e)}`)
+  }
+}
 </script>
+
 <template>
-  <div class="page">
-    <header class="page-heading">
+  <div class="page library-page">
+    <section v-if="currentLibrary" class="library-banner">
+      <div class="library-banner-bg" aria-hidden="true">
+        <LibraryCover
+          :library-id="currentLibrary.id"
+          :name="currentLibrary.name"
+          :cover-url="currentLibrary.cover_url"
+          :preview-covers="currentLibrary.preview_covers"
+        />
+      </div>
+      <div class="library-banner-scrim" aria-hidden="true"></div>
+
+      <div class="library-banner-content">
+        <div class="library-banner-info">
+          <h1>{{ currentLibrary.name }}</h1>
+          <p class="library-banner-meta">
+            <span>{{ currentLibrary.game_count }} 款游戏</span>
+            <span>·</span>
+            <span>{{ formatSize(totalSizeBytes) }}</span>
+          </p>
+        </div>
+
+        <div v-if="isAdmin" class="library-banner-actions">
+          <button
+            type="button"
+            :disabled="isLibraryBusy"
+            @click="rescanCurrentLibrary"
+          >
+            <FluentIcon name="refresh" :class="{ spinning: isLibraryBusy }" />
+            <span>{{ isLibraryBusy ? '后台扫描中…' : '扫描此库' }}</span>
+          </button>
+          <button
+            type="button"
+            :disabled="loadingManage"
+            @click="openManageLibrary"
+          >
+            <FluentIcon name="settings" />
+            <span>管理此库</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <header v-else class="page-heading library-simple-heading">
       <div>
-        <h1>{{ title }} <span class="count">{{ search || tag ? `${filtered.length} / ${games.length}` : games.length }}</span>
-      </h1>
+        <h1>
+          {{ title }}
+          <span class="count">
+            {{ hasActiveFilter ? `${filtered.length} / ${games.length}` : games.length }}
+          </span>
+        </h1>
+      </div>
+    </header>
+
+    <div class="browse-toolbar">
+      <div class="search toolbar-search">
+        <FluentIcon name="search" />
+        <input v-model="search" aria-label="搜索游戏" placeholder="搜索标题、文件夹或标签">
+        <Transition name="fade-scale">
+          <button
+            v-if="search"
+            type="button"
+            class="icon-button"
+            aria-label="清空搜索"
+            @click="search = ''"
+          >
+            <FluentIcon name="close" />
+          </button>
+        </Transition>
+      </div>
+
+      <div class="toolbar-controls">
+        <div class="sort-control">
+          <select v-model="sortBy" aria-label="排序方式" class="sort-select">
+            <option value="title">标题</option>
+            <option value="size">体积</option>
+            <option value="folder">文件夹名</option>
+            <option value="metadata">元数据状态</option>
+          </select>
+          <button
+            type="button"
+            class="sort-dir-btn"
+            :aria-label="sortDir === 'asc' ? '当前升序，点击切换降序' : '当前降序，点击切换升序'"
+            :title="sortDir === 'asc' ? '升序' : '降序'"
+            @click="toggleSortDir"
+          >
+            <FluentIcon :name="sortDir === 'asc' ? 'sort-asc' : 'sort-desc'" />
+          </button>
+        </div>
+
+        <div class="segmented-control" role="group" aria-label="切换视图">
+          <button
+            type="button"
+            class="segmented-btn"
+            :class="{ active: viewMode === 'poster' }"
+            :aria-pressed="viewMode === 'poster'"
+            title="竖版海报"
+            aria-label="竖版海报视图"
+            @click="viewMode = 'poster'"
+          >
+            <FluentIcon name="poster-view" />
+          </button>
+          <button
+            type="button"
+            class="segmented-btn"
+            :class="{ active: viewMode === 'wide' }"
+            :aria-pressed="viewMode === 'wide'"
+            title="宽屏横版"
+            aria-label="宽屏横版视图"
+            @click="viewMode = 'wide'"
+          >
+            <FluentIcon name="wide-view" />
+          </button>
+          <button
+            type="button"
+            class="segmented-btn"
+            :class="{ active: viewMode === 'list' }"
+            :aria-pressed="viewMode === 'list'"
+            title="紧凑列表"
+            aria-label="紧凑列表视图"
+            @click="viewMode = 'list'"
+          >
+            <FluentIcon name="list-view" />
+          </button>
+        </div>
+      </div>
     </div>
-    <div class="search">
-      <FluentIcon name="search" />
-      <input v-model="search" aria-label="搜索游戏" placeholder="搜索标题、文件夹或标签">
+
+    <div class="filters library-filters">
+      <div class="filter-group">
+        <span class="muted small">状态</span>
+        <button
+          type="button"
+          class="chip"
+          :class="{ active: metaFilter === 'all' }"
+          @click="metaFilter = 'all'"
+        >
+          全部
+        </button>
+        <button
+          type="button"
+          class="chip"
+          :class="{ active: metaFilter === 'complete' }"
+          @click="metaFilter = 'complete'"
+        >
+          已补齐
+        </button>
+        <button
+          type="button"
+          class="chip"
+          :class="{ active: metaFilter === 'pending' }"
+          @click="metaFilter = 'pending'"
+        >
+          待补齐
+        </button>
+      </div>
+
+      <div v-if="tags.length" class="filter-group">
+        <span class="muted small">标签</span>
+        <button
+          type="button"
+          class="chip"
+          :class="{ active: !tag }"
+          @click="tag = ''"
+        >
+          全部
+        </button>
+        <button
+          v-for="t in tags"
+          :key="t"
+          type="button"
+          class="chip"
+          :class="{ active: tag === t }"
+          @click="tag = tag === t ? '' : t"
+        >
+          {{ t }}
+        </button>
+      </div>
+
       <Transition name="fade-scale">
-        <button v-if="search" class="icon-button" aria-label="清空搜索" @click="search = ''">
-          <FluentIcon name="close" />
+        <button
+          v-if="hasActiveFilter"
+          type="button"
+          class="text-button"
+          @click="clearFilters"
+        >
+          清空筛选
         </button>
       </Transition>
     </div>
-  </header>
-  <div class="filters">
-    <span class="muted">标签</span>
-    <button class="chip" :class="{active: !tag}" @click="tag = ''">全部</button>
-    <button v-for="t in tags" :key="t" class="chip" :class="{active:tag === t}" @click="tag = tag === t ? '' : t">{{ t }}</button>
-    <Transition name="fade-scale">
-      <button v-if="tag || search" class="text-button" @click="clear">清空筛选</button>
-    </Transition>
-  </div>
-  <div v-if="missingLibrary" class="empty">
-    <h2>该游戏库不存在或已移除</h2>
-    <RouterLink to="/" class="button">查看全部游戏</RouterLink>
-  </div>
-  <div v-else-if="!hasLoaded" class="game-grid">
-    <div v-for="i in 8" :key="i" class="skeleton">
+
+    <div v-if="missingLibrary" class="empty">
+      <h2>该游戏库不存在或已移除</h2>
+      <RouterLink to="/all" class="button">查看全部游戏</RouterLink>
     </div>
-  </div>
-  <div v-else-if="error" class="empty">
-    <h2>无法加载游戏</h2>
-    <p>{{ error }}</p>
-    <button @click="load">重试</button>
-  </div>
-  <div v-else-if="!games.length" class="empty">
-    <div class="empty-icon">
-      <FluentIcon name="all" />
+
+    <div v-else-if="!hasLoaded" class="game-grid">
+      <div v-for="i in 8" :key="i" class="skeleton"></div>
     </div>
-    <h2>这里还没有游戏</h2>
-    <p>游戏库为空，或尚未完成扫描。</p>
-  </div>
-  <div v-else-if="!filtered.length" class="empty">
-    <h2>没有找到匹配的游戏</h2>
-    <p>尝试其他关键词或标签。</p>
-    <button @click="clear">清空筛选</button>
-  </div>
-  <div v-else class="game-grid" :class="{ 'is-fetching': fetching }">
-    <GameCard v-for="game in filtered" :key="game.id" :game="game" :library-name="!library ? catalog.libraries.find(l => l.id === game.library_id)?.name : undefined" />
+
+    <div v-else-if="error" class="empty">
+      <h2>无法加载游戏</h2>
+      <p>{{ error }}</p>
+      <button @click="load">重试</button>
     </div>
+
+    <div v-else-if="!games.length" class="empty">
+      <div class="empty-icon">
+        <FluentIcon name="all" />
+      </div>
+      <h2>这里还没有游戏</h2>
+      <p>游戏库为空，或尚未完成扫描。</p>
+      <button
+        v-if="isAdmin && currentLibrary"
+        type="button"
+        class="primary"
+        :disabled="scanning"
+        @click="rescanCurrentLibrary"
+      >
+        <FluentIcon name="refresh" :class="{ spinning: scanning }" />
+        <span>{{ scanning ? '正在扫描…' : '扫描此库' }}</span>
+      </button>
+    </div>
+
+    <div v-else-if="!filtered.length" class="empty">
+      <h2>没有找到匹配的游戏</h2>
+      <p>尝试调整搜索关键词、元数据状态或标签。</p>
+      <button type="button" @click="clearFilters">清空筛选</button>
+    </div>
+
+    <div
+      v-else
+      :class="[
+        viewMode === 'list' ? 'game-list' : viewMode === 'wide' ? 'game-grid-wide' : 'game-grid',
+        { 'is-fetching': fetching },
+      ]"
+    >
+      <GameCard
+        v-for="game in filtered"
+        :key="game.id"
+        :game="game"
+        :variant="viewMode"
+        :library-name="!libraryId ? libraryNameOf(game.library_id) : undefined"
+        :from-library="libraryId || undefined"
+        :from="!libraryId ? 'all' : undefined"
+      />
+    </div>
+
+    <LibraryEditorDialog
+      v-if="showEditor && managingLibrary"
+      :library="managingLibrary"
+      @close="showEditor = false; managingLibrary = null"
+      @saved="onLibrarySaved"
+      @edit-image="openImageFromEditor"
+    />
+
+    <LibraryImageDialog
+      v-if="imageEditing"
+      :library="imageEditing"
+      @close="imageEditing = null"
+      @updated="onCoverUpdated"
+    />
   </div>
 </template>
