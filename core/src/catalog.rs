@@ -1388,6 +1388,7 @@ mod tests {
                 mode: ScanMode::Flat,
                 ..ScanConfig::default()
             },
+            scraper: crate::config::ScraperConfig::default(),
         }
     }
 

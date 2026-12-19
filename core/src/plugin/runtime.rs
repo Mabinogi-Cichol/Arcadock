@@ -1,0 +1,566 @@
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use mlua::{
+    ChunkMode, Function, HookTriggers, IntoLuaMulti, Lua, LuaOptions, LuaSerdeExt, StdLib, Table,
+    Value, VmState,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+use super::http::{HttpOptions, PluginHttpClient};
+use super::manifest::{PluginManifest, PluginSettingType};
+use super::settings::NetworkSettings;
+
+const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
+const HOOK_TIMEOUT: Duration = Duration::from_secs(45);
+const TIMEOUT_MESSAGE: &str = "plugin hook timed out";
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct PluginContext {
+    pub language: String,
+    #[serde(default)]
+    pub settings: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub external_ids: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct SearchCandidate {
+    pub id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub thumb_url: Option<String>,
+    pub year: Option<String>,
+    pub confidence: Option<f64>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct FetchRequest {
+    pub id: String,
+    pub want_artwork: bool,
+    pub slots: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ScrapePayload {
+    pub external_id: String,
+    #[serde(default)]
+    pub metadata: ScrapeMetadata,
+    #[serde(default)]
+    pub assets: BTreeMap<String, AssetUrls>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum AssetUrls {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub struct ScrapeMetadata {
+    pub title: Option<String>,
+    pub sort_title: Option<String>,
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PluginTestResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+pub struct PluginRuntime {
+    plugin_id: String,
+    script: String,
+    http: PluginHttpClient,
+    secret_keys: Vec<String>,
+    timeout: Duration,
+}
+
+impl PluginRuntime {
+    pub fn new(
+        manifest: &PluginManifest,
+        script: String,
+        network: &NetworkSettings,
+    ) -> Result<Self, &'static str> {
+        Ok(Self {
+            plugin_id: manifest.id.clone(),
+            script,
+            http: PluginHttpClient::new(manifest.allowed_hosts.clone(), network)?,
+            secret_keys: manifest
+                .settings
+                .iter()
+                .filter(|setting| setting.kind == PluginSettingType::Secret)
+                .map(|setting| setting.key.clone())
+                .collect(),
+            timeout: HOOK_TIMEOUT,
+        })
+    }
+
+    pub async fn call_search(
+        &self,
+        ctx: &PluginContext,
+        query: &str,
+    ) -> mlua::Result<Vec<SearchCandidate>> {
+        self.call("search", ctx, Some(&query)).await
+    }
+
+    pub async fn call_fetch(
+        &self,
+        ctx: &PluginContext,
+        request: &FetchRequest,
+    ) -> mlua::Result<ScrapePayload> {
+        self.call("fetch", ctx, Some(request)).await
+    }
+
+    pub async fn call_test(&self, ctx: &PluginContext) -> mlua::Result<PluginTestResult> {
+        self.call("test", ctx, None::<&()>).await
+    }
+
+    async fn call<A: Serialize, R: DeserializeOwned>(
+        &self,
+        hook: &str,
+        ctx: &PluginContext,
+        arg: Option<&A>,
+    ) -> mlua::Result<R> {
+        let deadline = Instant::now() + self.timeout;
+        let mut secrets: Vec<_> = self
+            .secret_keys
+            .iter()
+            .filter_map(|key| ctx.settings.get(key)?.as_str())
+            .filter(|secret| !secret.is_empty())
+            .map(str::to_owned)
+            .collect();
+        secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
+        let secrets = std::rc::Rc::new(secrets);
+        let result = tokio::time::timeout(self.timeout, async {
+            let lua = self.sandbox(secrets.clone())?;
+            let module: Table = run_function(
+                &lua,
+                lua.load(&self.script)
+                    .set_name("main.lua")
+                    .set_mode(ChunkMode::Text)
+                    .into_function()?,
+                (),
+                deadline,
+            )
+            .await?;
+            let Some(function) = module.raw_get::<Option<Function>>(hook)? else {
+                return Err(mlua::Error::runtime(format!(
+                    "plugin does not implement {hook}"
+                )));
+            };
+            let context = lua.to_value(ctx)?;
+            let result: Value = if let Some(arg) = arg {
+                run_function(&lua, function, (context, lua.to_value(arg)?), deadline).await?
+            } else {
+                run_function(&lua, function, context, deadline).await?
+            };
+            lua.from_value(result)
+        })
+        .await;
+        if Instant::now() >= deadline {
+            return Err(mlua::Error::runtime(TIMEOUT_MESSAGE));
+        }
+        match result {
+            Ok(Err(error)) if !secrets.is_empty() => {
+                Err(mlua::Error::runtime(redact(&error.to_string(), &secrets)))
+            }
+            Ok(result) => result,
+            Err(_) => Err(mlua::Error::runtime(TIMEOUT_MESSAGE)),
+        }
+    }
+
+    fn sandbox(&self, secrets: std::rc::Rc<Vec<String>>) -> mlua::Result<Lua> {
+        let lua = Lua::new_with(
+            StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE,
+            LuaOptions::default(),
+        )?;
+        lua.set_memory_limit(MEMORY_LIMIT)?;
+        let globals = lua.globals();
+        // Block bytecode loading, protected calls, and finalizers that run without hooks.
+        for name in [
+            "io",
+            "os",
+            "package",
+            "debug",
+            "loadfile",
+            "dofile",
+            "load",
+            "require",
+            "pcall",
+            "xpcall",
+            "print",
+            "warn",
+            "setmetatable",
+        ] {
+            globals.raw_set(name, Value::Nil)?;
+        }
+        // Only the host may create threads with instruction hooks.
+        let coroutine: Table = globals.raw_get("coroutine")?;
+        coroutine.raw_set("create", Value::Nil)?;
+        coroutine.raw_set("wrap", Value::Nil)?;
+
+        let arcadock = lua.create_table()?;
+        let http = lua.create_table()?;
+        for (name, method) in [("get", "GET"), ("post", "POST")] {
+            let client = self.http.clone();
+            http.raw_set(
+                name,
+                lua.create_async_function(move |lua, (url, opts): (String, Option<Table>)| {
+                    let client = client.clone();
+                    async move {
+                        let options = opts
+                            .map(|opts| lua.from_value(Value::Table(opts)))
+                            .transpose()?
+                            .unwrap_or_default();
+                        lua_request(&lua, &client, method, &url, options).await
+                    }
+                })?,
+            )?;
+        }
+        let client = self.http.clone();
+        http.raw_set(
+            "request",
+            lua.create_async_function(move |lua, request: Table| {
+                let client = client.clone();
+                async move {
+                    let request: LuaHttpRequest = lua.from_value(Value::Table(request))?;
+                    lua_request(
+                        &lua,
+                        &client,
+                        &request.method,
+                        &request.url,
+                        request.options,
+                    )
+                    .await
+                }
+            })?,
+        )?;
+        arcadock.raw_set("http", http)?;
+
+        let json = lua.create_table()?;
+        json.raw_set(
+            "decode",
+            lua.create_function(|lua, input: mlua::String| {
+                let value: serde_json::Value =
+                    serde_json::from_slice(&input.as_bytes()).map_err(mlua::Error::external)?;
+                lua.to_value(&value)
+            })?,
+        )?;
+        json.raw_set(
+            "encode",
+            lua.create_function(|lua, input: Value| {
+                let value: serde_json::Value = lua.from_value(input)?;
+                serde_json::to_string(&value).map_err(mlua::Error::external)
+            })?,
+        )?;
+        arcadock.raw_set("json", json)?;
+
+        let html = lua.create_table()?;
+        html.raw_set(
+            "strip_tags",
+            lua.create_function(|_, input: String| Ok(strip_tags(&input)))?,
+        )?;
+        arcadock.raw_set("html", html)?;
+
+        let log = lua.create_table()?;
+        for (name, level) in [
+            ("info", tracing::Level::INFO),
+            ("warn", tracing::Level::WARN),
+            ("debug", tracing::Level::DEBUG),
+        ] {
+            let plugin_id = self.plugin_id.clone();
+            let secrets = secrets.clone();
+            log.raw_set(
+                name,
+                lua.create_function(move |_, message: String| {
+                    let message = redact(&message, &secrets);
+                    match level {
+                        tracing::Level::INFO => tracing::info!(%plugin_id, "{message}"),
+                        tracing::Level::WARN => tracing::warn!(%plugin_id, "{message}"),
+                        _ => tracing::debug!(%plugin_id, "{message}"),
+                    }
+                    Ok(())
+                })?,
+            )?;
+        }
+        arcadock.raw_set("log", log)?;
+        globals.raw_set("arcadock", arcadock)?;
+        Ok(lua)
+    }
+}
+
+async fn run_function<R: mlua::FromLuaMulti>(
+    lua: &Lua,
+    function: Function,
+    args: impl IntoLuaMulti,
+    deadline: Instant,
+) -> mlua::Result<R> {
+    let thread = lua.create_thread(function)?;
+    thread.set_hook(
+        HookTriggers::new().every_nth_instruction(10_000),
+        move |_, _| {
+            if Instant::now() >= deadline {
+                return Err(mlua::Error::runtime(TIMEOUT_MESSAGE));
+            }
+            Ok(VmState::Continue)
+        },
+    );
+    thread.into_async::<R>(args).await
+}
+
+#[derive(Deserialize)]
+struct LuaHttpRequest {
+    method: String,
+    url: String,
+    #[serde(flatten)]
+    options: HttpOptions,
+}
+
+async fn lua_request(
+    lua: &Lua,
+    client: &PluginHttpClient,
+    method: &str,
+    url: &str,
+    opts: HttpOptions,
+) -> mlua::Result<Table> {
+    let response = client
+        .send_request(method, url, opts)
+        .await
+        .map_err(mlua::Error::runtime)?;
+    let headers = lua.create_table()?;
+    for (name, value) in &response.headers {
+        headers.raw_set(name.as_str(), lua.create_string(value.as_bytes())?)?;
+    }
+    let table = lua.create_table()?;
+    table.raw_set("status", response.status)?;
+    table.raw_set("headers", headers)?;
+    table.raw_set("body", lua.create_string(&response.body)?)?;
+    Ok(table)
+}
+
+fn redact(message: &str, secrets: &[String]) -> String {
+    let mut message = message.to_owned();
+    for secret in secrets {
+        message = message.replace(secret, "[redacted]");
+    }
+    message
+}
+
+fn strip_tags(input: &str) -> String {
+    let mut output = String::new();
+    let mut rest = input;
+    let mut hidden = None;
+    while let Some(offset) = rest.find('<') {
+        if hidden.is_none() {
+            output.push_str(&rest[..offset]);
+        }
+        rest = &rest[offset + 1..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            let Some((_, tail)) = comment.split_once("-->") else {
+                return decode_entities(&output);
+            };
+            rest = tail;
+            continue;
+        }
+        let name_input = rest.strip_prefix('/').unwrap_or(rest);
+        if !name_input
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && !rest.starts_with('!')
+        {
+            if hidden.is_none() {
+                output.push('<');
+            }
+            continue;
+        }
+        let name_end = name_input
+            .find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | '>'))
+            .unwrap_or(name_input.len());
+        let name = &name_input[..name_end];
+        let closing = rest.starts_with('/');
+        if let Some(tag) = hidden {
+            if !closing || !name.eq_ignore_ascii_case(tag) {
+                continue;
+            }
+        }
+
+        let mut quote = None;
+        let end = rest.char_indices().find_map(|(index, ch)| {
+            match quote {
+                Some(delimiter) if delimiter == ch => quote = None,
+                None if matches!(ch, '\'' | '"') => quote = Some(ch),
+                None if ch == '>' => return Some(index),
+                _ => {}
+            }
+            None
+        });
+        let Some(end) = end else {
+            if hidden.is_none() {
+                output.push('<');
+                output.push_str(rest);
+            }
+            return decode_entities(&output);
+        };
+        rest = &rest[end + 1..];
+        if hidden.is_some() {
+            hidden = None;
+        } else if !closing && name.eq_ignore_ascii_case("script") {
+            hidden = Some("script");
+        } else if !closing && name.eq_ignore_ascii_case("style") {
+            hidden = Some("style");
+        } else if name.eq_ignore_ascii_case("br")
+            || (closing
+                && ["p", "div", "li"]
+                    .iter()
+                    .any(|tag| name.eq_ignore_ascii_case(tag)))
+        {
+            output.push('\n');
+        }
+    }
+    if hidden.is_none() {
+        output.push_str(rest);
+    }
+    decode_entities(&output)
+}
+
+fn decode_entities(mut input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    while let Some((prefix, rest)) = input.split_once('&') {
+        output.push_str(prefix);
+        let semicolon = rest
+            .as_bytes()
+            .iter()
+            .take(12)
+            .position(|byte| *byte == b';');
+        if let Some(end) = semicolon {
+            let entity = &rest[..end];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ => entity.strip_prefix('#').and_then(|number| {
+                    let (digits, radix) = number
+                        .strip_prefix(['x', 'X'])
+                        .map_or((number, 10), |hex| (hex, 16));
+                    u32::from_str_radix(digits, radix)
+                        .ok()
+                        .and_then(char::from_u32)
+                }),
+            };
+            if let Some(ch) = decoded {
+                output.push(ch);
+                input = &rest[end + 1..];
+                continue;
+            }
+        }
+        output.push('&');
+        input = rest;
+    }
+    output.push_str(input);
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime(script: &str) -> PluginRuntime {
+        let manifest =
+            PluginManifest::parse(super::super::manifest::tests::MANIFEST, None).unwrap();
+        PluginRuntime::new(&manifest, script.into(), &NetworkSettings::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sandbox_removes_forbidden_globals_and_limits_memory() {
+        let ctx = PluginContext::default();
+        let script = r#"
+assert(io == nil and os == nil and package == nil and debug == nil)
+assert(loadfile == nil and dofile == nil)
+assert(load == nil and require == nil and pcall == nil and xpcall == nil)
+assert(coroutine.create == nil and coroutine.wrap == nil and setmetatable == nil)
+return { test = function() return { ok = true, message = "sandbox" } end }
+"#;
+        assert!(runtime(script).call_test(&ctx).await.unwrap().ok);
+        let script = r#"return { test = function() return string.rep("x", 33 * 1024 * 1024) end }"#;
+        assert!(matches!(
+            runtime(script).call_test(&ctx).await,
+            Err(mlua::Error::MemoryError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn parses_hooks_and_supports_json_and_html() {
+        let runtime = runtime(
+            r#"
+return {
+    search = function(ctx, query)
+        local obj = arcadock.json.decode(arcadock.json.encode({ id = query }))
+        assert(ctx.language == "schinese")
+        return {{ id = obj.id, title = "Game", confidence = 0.9 }}
+    end,
+    fetch = function(_, req)
+        assert(req.want_artwork and req.slots[1] == "cover_p")
+        return {
+            external_id = req.id,
+            metadata = { summary = arcadock.html.strip_tags(
+                '<p>A &amp; B<br>Line &#x32;</p><SCRIPT>if (a < b) f()</SCRIPT><style>ignore</style>last\nline') },
+            assets = { cover_p = "https://example.com/image", hero = {"https://example.com/hero"} },
+        }
+    end,
+}
+"#,
+        );
+        let ctx = PluginContext {
+            language: "schinese".into(),
+            ..PluginContext::default()
+        };
+        let candidates = runtime.call_search(&ctx, "42").await.unwrap();
+        assert_eq!(candidates[0].id, "42");
+        assert_eq!(candidates[0].confidence, Some(0.9));
+        let req = FetchRequest {
+            id: "42".into(),
+            want_artwork: true,
+            slots: vec!["cover_p".into()],
+        };
+        let payload = runtime.call_fetch(&ctx, &req).await.unwrap();
+        assert_eq!(payload.external_id, "42");
+        assert_eq!(
+            payload.metadata.summary.as_deref(),
+            Some("A & B\nLine 2\nlast\nline")
+        );
+        assert!(matches!(&payload.assets["cover_p"], AssetUrls::Single(_)));
+        assert!(matches!(&payload.assets["hero"], AssetUrls::Multiple(_)));
+        assert!(runtime
+            .call_test(&ctx)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("does not implement test"));
+    }
+
+    #[tokio::test]
+    async fn interrupts_cpu_bound_hooks_and_module_initialization() {
+        for script in [
+            "while true do end",
+            "return { test = function() while true do end end }",
+        ] {
+            let mut runtime = runtime(script);
+            runtime.timeout = Duration::from_millis(30);
+            let error = runtime
+                .call_test(&PluginContext::default())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(TIMEOUT_MESSAGE));
+        }
+    }
+}

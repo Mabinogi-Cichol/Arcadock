@@ -42,6 +42,36 @@ pub struct LibraryConfig {
     pub paths: Vec<PathBuf>,
     #[serde(default)]
     pub scan: ScanConfig,
+    #[serde(default)]
+    pub scraper: ScraperConfig,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrapeMode {
+    #[default]
+    FillMissing,
+    ReplaceAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScraperConfig {
+    pub enabled: bool,
+    pub providers: Vec<String>,
+    pub default_mode: ScrapeMode,
+    pub language: String,
+}
+
+impl Default for ScraperConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            providers: vec!["steam".into()],
+            default_mode: ScrapeMode::FillMissing,
+            language: "schinese".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -130,6 +160,7 @@ pub enum ConfigError {
     EmptyLibraryPaths(String),
     BlankLibraryPath(String),
     InvalidScanConfig(String),
+    InvalidScraperConfig(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -156,7 +187,9 @@ impl fmt::Display for ConfigError {
             Self::EmptyLibraryName(id) => write!(f, "library {id:?} has a blank name"),
             Self::EmptyLibraryPaths(id) => write!(f, "library {id:?} has no paths"),
             Self::BlankLibraryPath(id) => write!(f, "library {id:?} has a blank path"),
-            Self::InvalidScanConfig(message) => f.write_str(message),
+            Self::InvalidScanConfig(message) | Self::InvalidScraperConfig(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -291,6 +324,7 @@ fn single_library(path: &Path) -> Vec<LibraryConfig> {
         name: "游戏库".into(),
         paths: vec![path.to_path_buf()],
         scan: ScanConfig::default(),
+        scraper: ScraperConfig::default(),
     }]
 }
 
@@ -353,17 +387,20 @@ fn replace_config(path: &Path, contents: &[u8]) -> io::Result<()> {
     result
 }
 
+pub(crate) fn valid_config_id(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let alphanumeric = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    bytes.next().is_some_and(alphanumeric)
+        && bytes.all(|b| alphanumeric(b) || matches!(b, b'_' | b'-'))
+}
+
 fn validate_libraries(libraries: &mut [LibraryConfig]) -> Result<(), ConfigError> {
     if libraries.is_empty() {
         return Err(ConfigError::MissingLibraries);
     }
     let mut ids = HashSet::new();
     for library in libraries {
-        let mut id = library.id.bytes();
-        let is_alphanumeric = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-        if !id.next().is_some_and(is_alphanumeric)
-            || !id.all(|b| is_alphanumeric(b) || matches!(b, b'_' | b'-'))
-        {
+        if !valid_config_id(&library.id) {
             return Err(ConfigError::InvalidLibraryId(library.id.clone()));
         }
         if !ids.insert(&library.id) {
@@ -380,7 +417,33 @@ fn validate_libraries(libraries: &mut [LibraryConfig]) -> Result<(), ConfigError
         }
         dedup_library_paths(&library.id, &mut library.paths);
         validate_scan_config(&library.id, &mut library.scan)?;
+        validate_scraper_config(&library.id, &mut library.scraper)?;
     }
+    Ok(())
+}
+
+pub(crate) fn validate_scraper_config(
+    library_id: &str,
+    scraper: &mut ScraperConfig,
+) -> Result<(), ConfigError> {
+    let invalid = |message| {
+        ConfigError::InvalidScraperConfig(format!("library {library_id:?} scraper: {message}"))
+    };
+    if scraper.providers.is_empty() {
+        return Err(invalid("providers must not be empty".into()));
+    }
+    if let Some(id) = scraper.providers.iter().find(|id| !valid_config_id(id)) {
+        return Err(invalid(format!("invalid provider ID {id:?}")));
+    }
+    let language = scraper.language.trim();
+    if language.is_empty() {
+        return Err(invalid("language must not be blank".into()));
+    }
+    if language.len() != scraper.language.len() {
+        scraper.language = language.into();
+    }
+    let mut seen = HashSet::new();
+    scraper.providers.retain(|id| seen.insert(id.clone()));
     Ok(())
 }
 
@@ -461,6 +524,59 @@ paths = ["games", "other", "games"]
             config: Some(path),
             ..CliArgs::default()
         })
+    }
+
+    #[test]
+    fn scraper_config_defaults_and_round_trips() {
+        let file: FileConfig = toml::from_str(LIBRARY).unwrap();
+        let scraper = &file.libraries[0].scraper;
+        assert!(scraper.enabled);
+        assert_eq!(scraper.providers, ["steam"]);
+        assert_eq!(scraper.default_mode, ScrapeMode::FillMissing);
+        assert_eq!(scraper.language, "schinese");
+
+        let contents = format!(
+            "{LIBRARY}\n[libraries.scraper]\nenabled = false\nproviders = [\"vndb\", \"steam\"]\n\
+             default_mode = \"replace_all\"\nlanguage = \"japanese\""
+        );
+        let file: FileConfig = toml::from_str(&contents).unwrap();
+        let scraper = &file.libraries[0].scraper;
+        assert!(!scraper.enabled);
+        assert_eq!(scraper.default_mode, ScrapeMode::ReplaceAll);
+        assert_eq!(scraper.providers, ["vndb", "steam"]);
+        assert_eq!(scraper.language, "japanese");
+        let serialized = toml::to_string(&file).unwrap();
+        let round_trip: FileConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(round_trip.libraries, file.libraries);
+        assert!(toml::from_str::<ScraperConfig>("unknown = true").is_err());
+    }
+
+    #[test]
+    fn validates_and_normalizes_library_scraper_config() {
+        let dir = tempfile::tempdir().unwrap();
+        for setting in [
+            "providers = []",
+            "providers = [\"Steam\"]",
+            "providers = [\"_steam\"]",
+            "providers = [\"steam.com\"]",
+            "language = \"  \"",
+        ] {
+            let path = write_config(&dir, &format!("{LIBRARY}\n[libraries.scraper]\n{setting}"));
+            assert!(
+                matches!(load_file(path), Err(ConfigError::InvalidScraperConfig(_))),
+                "{setting}"
+            );
+        }
+        let path = write_config(
+            &dir,
+            &format!(
+                "{LIBRARY}\n[libraries.scraper]\nproviders = [\"vndb\", \"steam-1\", \"vndb\"]\nlanguage = \" english \""
+            ),
+        );
+        let config = load_file(path).unwrap();
+        let scraper = &config.libraries[0].scraper;
+        assert_eq!(scraper.providers, ["vndb", "steam-1"]);
+        assert_eq!(scraper.language, "english");
     }
 
     #[test]
@@ -702,6 +818,7 @@ paths = ["indie"]
                 name: "游戏库".into(),
                 paths: vec![path],
                 scan: ScanConfig::default(),
+                scraper: ScraperConfig::default(),
             }]
         );
         assert_eq!(config.reload_libraries().unwrap(), config.libraries);

@@ -4,6 +4,7 @@ mod catalog;
 mod config;
 mod distribution;
 mod embed;
+mod plugin;
 
 use std::process::ExitCode;
 use std::sync::Arc;

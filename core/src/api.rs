@@ -1627,6 +1627,7 @@ async fn create_library(
             name: request.name,
             paths: request.paths,
             scan: request.scan,
+            scraper: crate::config::ScraperConfig::default(),
         });
         Ok(LibraryChangeOp::Upsert(id))
     })
@@ -2328,6 +2329,7 @@ mod tests {
                 mode: config::ScanMode::Flat,
                 ..Default::default()
             },
+            scraper: config::ScraperConfig::default(),
         }
     }
 
