@@ -39,3 +39,15 @@
 - **阶段 5（全量联调验证与文档收尾）**：
   - 验证：`npm --prefix web run build` 通过（1.26s）；`cargo fmt --manifest-path core/Cargo.toml --all -- --check` 通过；`cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings` 通过；`cargo test --manifest-path core/Cargo.toml` 沿用阶段 3 通过结果（123 passed, 0 failed，阶段 4/5 未改动后端代码）；`cargo build --manifest-path core/Cargo.toml --release` 通过（52.65s，单二进制已内嵌 `web/dist` 与 `plugins/{steam,vndb}`）。
   - 待用户实测：配置真实 Steam 游戏库（可选填写 SteamGridDB API Key）与 Galgame 库（`vndb` 免 Key）进行端到端刮削与浏览器画面验收。
+- **默认配置优化与端到端实机验收（Codex `gpt-6.2-sol` / `01a2902d-e718-7310-a5d0-10e5b9f89c5b` + 主调度端实机验证）**：
+  - 改动：`core/src/config.rs`、`web/src/api.ts`、`web/src/components/LibraryEditorDialog.vue` 将默认 `providers` 更新为 `["steam", "vndb"]`（两个官方内置插件开箱即默认开启）；`plugins/steam/{plugin.toml,main.lua}` 移除多余的 `use_steamgriddb` 开关，留空即免 Key 使用 Steam 官方元数据与 4 类封面，填入个人 API Key 自动启用 SteamGridDB 艺术图增强并补充说明；同步更新 `core/src/plugin/mod.rs`、`core/src/api.rs` 单测及 `design.md`。
+  - 编译与测试：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（123 passed, 0 failed）、`npm --prefix web run typecheck`、`npm --prefix web run build`（1.18s）、`cargo build --release`（17.03s）全部通过。
+  - 真实联网端到端实机验证（启动 `core/target/release/arcadock.exe` 独立监听 `127.0.0.1:18089`，未手写 `[libraries.scraper]`）：
+    - `GET /api/v1/admin/plugins`：`steam`（`enabled: true`，已无 `use_steamgriddb`）与 `vndb`（`enabled: true`）均内置加载成功，`errors: []`。
+    - `GET /api/v1/admin/libraries`：`pc` 与 `gal` 两库默认均为 `enabled: true, providers: ["steam", "vndb"], default_mode: "fill_missing", language: "schinese"`。
+    - 连通性测试：Steam Store 直连 `779ms` 成功，VNDB API 直连 `1309ms` 成功。
+    - Steam 实测（`Hades`）：搜索返回 10 条，应用成功（4 个字段 + `cover_p`/`cover_wide`/`hero`/`logo` 4 类官方图，0 警告），`cover_p` 返回 HTTP `200`（`185,833` 字节 JPEG）。
+    - VNDB 实测（`Steins;Gate`）：搜索返回 10 条（首条 `v2002: 命运石之门`），应用成功（4 个字段 + `cover_p`/`cover_wide`/`hero`，0 警告），`cover_p` 返回 HTTP `200`（`168,405` 字节 JPEG）。
+    - 批量任务：`POST /api/v1/admin/libraries/pc/scrape` 启动并完成（`scrape-0000000000000001`，`processed: 1/1`, `status: "completed"`）。
+    - 内嵌前端响应：`GET /` 与 `GET /console` 均返回 HTTP `200`。
+    - 浏览器画面检查：本机 Chrome 未开启远程调试（缺失 `DevToolsActivePort`），暂未执行真实浏览器渲染截图检查。

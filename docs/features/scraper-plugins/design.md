@@ -102,7 +102,6 @@ flowchart LR
       "enabled": true,
       "values": {
         "region": "cn",
-        "use_steamgriddb": false,
         "steamgriddb_api_key": ""
       }
     }
@@ -128,7 +127,7 @@ paths = ["/mnt/disk1/pc-games"]
 
 [libraries.scraper]
 enabled = true
-providers = ["steam"]
+providers = ["steam", "vndb"]
 default_mode = "fill_missing" # 可选："fill_missing" | "replace_all"
 language = "schinese"
 
@@ -147,11 +146,11 @@ language = "schinese"
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `enabled` | `bool` | `true` | 是否允许对该库执行批量刮削（单游戏手动刮削仍可选用已启用的插件） |
-| `providers` | `Vec<String>` | `["steam"]` | 按优先级排列的插件 ID 列表，须非空去重且符合 ID 格式规则 |
+| `providers` | `Vec<String>` | `["steam", "vndb"]` | 按优先级排列的插件 ID 列表，须非空去重且符合 ID 格式规则 |
 | `default_mode` | `ScrapeMode` | `fill_missing` | `fill_missing`（仅补缺失）或 `replace_all`（全量覆盖） |
 | `language` | `String` | `"schinese"` | 传给插件的首选元数据语言标识（如 `schinese`、`tchinese`、`english`、`japanese`） |
 
-- `single_repo`（`--repo-dir`）只读快捷模式下，内存默认合成上述默认值（`enabled = true`、`providers = ["steam"]`、`default_mode = "fill_missing"`、`language = "schinese"`），无需写回配置文件。
+- `single_repo`（`--repo-dir`）只读快捷模式下，内存默认合成上述默认值（`enabled = true`、`providers = ["steam", "vndb"]`、`default_mode = "fill_missing"`、`language = "schinese"`），无需写回配置文件。
 
 ---
 
@@ -190,7 +189,7 @@ api_version = 1
 id = "steam"
 name = "Steam"
 version = "1.0.0"
-description = "使用 Steam Store 获取元数据与官方封面，可选接入 SteamGridDB 增强 5 类艺术图。"
+description = "开箱免 Key 获取 Steam Store 元数据与官方封面，可选填写 SteamGridDB API Key 增强社区高清艺术图。"
 author = "Arcadock"
 capabilities = ["metadata", "artwork"]
 external_id_key = "steam"
@@ -217,17 +216,11 @@ options = [
 ]
 
 [[settings]]
-key = "use_steamgriddb"
-label = "启用 SteamGridDB 艺术图增强"
-type = "boolean"
-default = false
-
-[[settings]]
 key = "steamgriddb_api_key"
 label = "SteamGridDB API Key"
 type = "secret"
 default = ""
-description = "可选。填写后优先从 SteamGridDB 获取高清竖版/横版封面、Hero、Logo 与图标。"
+description = "可选。留空即免 Key 使用 Steam 官方元数据与封面；如需社区高清艺术图，可在 steamgriddb.com 个人设置免费生成个人 API Key 填入（第三方工具按官方 API 规范需各自申请）。"
 ```
 
 **字段约束**：
@@ -325,7 +318,7 @@ return M
      - `hero`：`https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{id}/library_hero.jpg`
      - `logo`：`https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{id}/logo.png`
      - `icon`：Steam 官方 CDN 无统一稳定公开直链，留空或由 SteamGridDB 补齐。
-   - **可选 SteamGridDB 增强**：当 `use_steamgriddb == true` 且配置了非空 `steamgriddb_api_key` 时，携带 `Authorization: Bearer <key>` 请求 `https://www.steamgriddb.com/api/v2/`：
+   - **可选 SteamGridDB 增强**：当配置了非空 `steamgriddb_api_key` 时，携带 `Authorization: Bearer <key>` 请求 `https://www.steamgriddb.com/api/v2/`：
      - 通过 `/games/steam/{id}` 换取 SGDB `game_id`；
      - 并行/顺序查询 `grids`（竖版 `600x900` → `cover_p`，横版 `920x430`/`460x215` → `cover_wide`）、`heroes` → `hero`、`logos` → `logo`、`icons` → `icon`；
      - 将 SGDB 优选图片排在候选数组首位，保留 Steam CDN URL 作为 fallback；若 SGDB 返回 401/404/429/超时，仅记录 `warn` 日志并自动降级使用 Steam 官方 CDN 图片，不阻断整个刮削流程。
