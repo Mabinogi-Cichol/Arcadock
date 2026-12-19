@@ -1,0 +1,22 @@
+# 插件化多源刮削体系（Lua 脚本插件）施工记录
+
+> 当前状态：**待实现**
+
+## 2026-12-20
+
+### 已完成
+- 完成现状调研：
+  - 审查 `core/Cargo.toml`、`core/src/config.rs`、`core/src/catalog.rs`、`core/src/api.rs` 与 `web/src/`，确认现有元数据存储（`<data_dir>/meta/<item_id>/`）、`Catalog::reload_game_meta` 即时重载能力与管理员路由结构。
+- 与用户对齐 3 项核心设计决策：
+  1. 官方首批插件将 **Steam Store 元数据 + Steam CDN 官方图 + 可选 SteamGridDB 艺术图增强**整合在同一个 `plugins/steam/` Lua 插件内，而非将 SteamGridDB 拆分为独立插件；
+  2. 参考 Jellyfin 提供 **`fill_missing`（仅补缺失，默认）** 与 **`replace_all`（全量覆盖）** 两档落盘策略，始终保留本地 `launch.*` / `steam.proton.*` 运行配置；
+  3. 首期交付完整端到端范围：后端插件宿主与沙箱 + 官方 `steam` 插件 + Web 插件/库配置 + 单游戏搜索匹配 + 整库批量刮削异步任务。
+- 起草 [design.md](design.md) 并更新 [docs/features/README.md](../README.md) 索引；本轮未修改任何业务代码。
+- 根据用户补充需求，将面向 Galgame / 视觉小说的官方内置插件 **`vndb`（VNDB Kana API v2，开箱免 Key）** 纳入设计方案（同步补充 `arcadock.http.post` 快捷 API、多库编排示例、多语言标题回退、BBCode 清洗与分级过滤规则）。
+
+### 待办（设计确认后执行）
+- [ ] 阶段 1：`core/` 引入 `mlua` 与 `reqwest`，扩展 `LibraryConfig.scraper`，实现 `plugin/manifest.rs`、`plugin/settings.rs`、`plugin/http.rs`、`plugin/runtime.rs` 并补齐单测。
+- [ ] 阶段 2：编写官方 `plugins/steam/{plugin.toml,main.lua}` 与 `plugins/vndb/{plugin.toml,main.lua}` 并通过 `rust-embed` 内嵌，实现 `plugin/writer.rs`（名称清洗、相似度判定、两档合并策略、原子落盘与索引刷新）与 `plugin/mod.rs` 并补齐单测。
+- [ ] 阶段 3：实现 `plugin/jobs.rs`（同库防重入、单游戏互斥、低并发限流、取消），在 `core/src/api.rs` 挂载插件与刮削 API 路由并补齐集成测试。
+- [ ] 阶段 4：`web/` 实现控制台「刮削插件」面板、`LibraryEditorDialog.vue` 刮削编排区、批量刮削入口与 `GameScrapeDialog.vue` 单游戏搜索匹配弹窗。
+- [ ] 阶段 5：完成 `core/`（`cargo fmt`、`cargo clippy`、`cargo test`）与 `web/`（`typecheck`、`build`）全量校验及单二进制内嵌核验，更新文档状态。
