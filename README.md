@@ -56,6 +56,24 @@ ARCADOCK_ADMIN_TOKEN=your-secret-token arcadock --config ./arcadock.toml
 
 启动后在浏览器访问 `http://<服务器IP>:8080` 即可使用。
 
+### Docker 部署
+
+将 `/path/to/games` 替换为游戏目录，设置管理员令牌后运行：
+
+```bash
+docker run -d --name arcadock --restart unless-stopped \
+  -p 8080:8080 \
+  -e ARCADOCK_REPO_DIR=/games \
+  -e ARCADOCK_ADMIN_TOKEN=your-secret-token \
+  -v /path/to/games:/games:ro \
+  -v "$(pwd)/data:/data" \
+  ghcr.io/mabinogi-cichol/arcadock:latest
+```
+
+游戏目录通过 `:ro` 只读挂载；`/data` 用于持久保存元数据和封面。
+
+也可使用项目提供的 `docker-compose.yml`：将游戏目录挂载路径改为实际路径，设置 `ARCADOCK_ADMIN_TOKEN` 后执行 `docker compose up -d`。默认端口为 8080，可通过 `ARCADOCK_PORT` 修改宿主机端口。多游戏库模式需按文件中的注释挂载配置文件和游戏目录，并移除 `ARCADOCK_REPO_DIR`。
+
 ## 命令行参数与环境变量
 
 优先级：**命令行参数 > 环境变量 > `arcadock.toml` > 默认值**。

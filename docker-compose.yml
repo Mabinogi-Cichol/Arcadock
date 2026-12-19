@@ -1,0 +1,16 @@
+services:
+  arcadock:
+    image: ghcr.io/mabinogi-cichol/arcadock:latest
+    # build: .
+    ports:
+      - "${ARCADOCK_PORT:-8080}:8080"
+    environment:
+      ARCADOCK_REPO_DIR: /games # 使用多游戏库配置时删除此行
+      ARCADOCK_DATA_DIR: /data
+      ARCADOCK_ADMIN_TOKEN: ${ARCADOCK_ADMIN_TOKEN:-}
+      # ARCADOCK_CONFIG: /config/arcadock.toml
+    volumes:
+      - ./games:/games:ro
+      - ./data:/data
+      # - ./arcadock.toml:/config/arcadock.toml:ro
+    restart: unless-stopped
