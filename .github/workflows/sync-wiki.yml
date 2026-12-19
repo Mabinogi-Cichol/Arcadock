@@ -1,0 +1,48 @@
+name: Sync Wiki
+
+on:
+  push:
+    branches: [main]
+    paths: ['docs/wiki/**', '.github/workflows/sync-wiki.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Sync Wiki pages
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          wiki_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$wiki_dir"' EXIT
+          wiki_url="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git"
+          if ! git clone "$wiki_url" "$wiki_dir"; then
+            echo '::error::无法克隆 Wiki。请在 GitHub 仓库 Settings → Features → Wikis 开启 Wiki，并在 Wiki 页面创建首个初始化页面。'
+            echo 'Could not clone the Wiki. Enable Wikis under repository Settings → Features, then create the first Wiki page.'
+            exit 1
+          fi
+
+          find "$wiki_dir" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf -- {} +
+          cp -a docs/wiki/. "$wiki_dir/"
+          cd "$wiki_dir"
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          changes="$(git status --porcelain)"
+          if [[ -n "$changes" ]]; then
+            git add -A
+            git commit -m "docs(wiki): sync from docs/wiki (${GITHUB_SHA::7})"
+            git push
+          else
+            echo 'Wiki 内容无变化。'
+          fi

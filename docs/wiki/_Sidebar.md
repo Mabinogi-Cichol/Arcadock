@@ -1,0 +1,3 @@
+- [首页](Home)
+- [游戏库目录结构指南](Library-Structure-Guide)
+- [自适应扫描与规则配置](Adaptive-Scanning-and-Rules)
