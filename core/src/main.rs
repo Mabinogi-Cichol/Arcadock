@@ -96,7 +96,20 @@ async fn shutdown_signal() {
             _ = terminate.recv() => {}
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
+        let mut close = ctrl_close().expect("cannot install Ctrl+Close handler");
+        let mut break_sig = ctrl_break().expect("cannot install Ctrl+Break handler");
+        let mut shutdown = ctrl_shutdown().expect("cannot install Ctrl+Shutdown handler");
+        tokio::select! {
+            () = ctrl_c => {}
+            _ = close.recv() => {}
+            _ = break_sig.recv() => {}
+            _ = shutdown.recv() => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     ctrl_c.await;
 
     tracing::info!("shutting down...");
