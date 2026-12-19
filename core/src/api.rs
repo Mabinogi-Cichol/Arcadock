@@ -1532,6 +1532,7 @@ async fn create_library(
             id: id.clone(),
             name: request.name,
             paths: request.paths,
+            scan: Default::default(),
         });
         Ok(LibraryChangeOp::Upsert(id))
     })
@@ -2225,6 +2226,7 @@ mod tests {
             id: id.into(),
             name: format!("库 {id}"),
             paths: paths.to_vec(),
+            scan: Default::default(),
         }
     }
 

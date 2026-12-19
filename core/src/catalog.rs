@@ -879,6 +879,7 @@ mod tests {
             id: id.into(),
             name: format!("库 {id}"),
             paths: paths.iter().map(|path| path.to_path_buf()).collect(),
+            scan: Default::default(),
         }
     }
 

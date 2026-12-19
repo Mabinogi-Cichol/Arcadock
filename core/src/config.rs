@@ -40,6 +40,50 @@ pub struct LibraryConfig {
     pub id: String,
     pub name: String,
     pub paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub scan: ScanConfig,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanMode {
+    #[default]
+    Auto,
+    Flat,
+    FixedDepth,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScanConfig {
+    pub mode: ScanMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u8>,
+    pub max_depth: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_patterns: Vec<String>,
+    pub use_standard_package_layout: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub component_subdirs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub force_game_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub force_category_paths: Vec<String>,
+}
+
+impl Default for ScanConfig {
+    fn default() -> Self {
+        Self {
+            mode: ScanMode::Auto,
+            depth: None,
+            max_depth: 5,
+            exclude_patterns: Vec::new(),
+            use_standard_package_layout: false,
+            component_subdirs: Vec::new(),
+            force_game_paths: Vec::new(),
+            force_category_paths: Vec::new(),
+        }
+    }
 }
 
 pub(crate) fn dedup_library_paths(id: &str, paths: &mut Vec<PathBuf>) {
@@ -85,6 +129,7 @@ pub enum ConfigError {
     EmptyLibraryName(String),
     EmptyLibraryPaths(String),
     BlankLibraryPath(String),
+    InvalidScanConfig(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -111,6 +156,7 @@ impl fmt::Display for ConfigError {
             Self::EmptyLibraryName(id) => write!(f, "library {id:?} has a blank name"),
             Self::EmptyLibraryPaths(id) => write!(f, "library {id:?} has no paths"),
             Self::BlankLibraryPath(id) => write!(f, "library {id:?} has a blank path"),
+            Self::InvalidScanConfig(message) => f.write_str(message),
         }
     }
 }
@@ -244,6 +290,7 @@ fn single_library(path: &Path) -> Vec<LibraryConfig> {
         id: "default".into(),
         name: "游戏库".into(),
         paths: vec![path.to_path_buf()],
+        scan: ScanConfig::default(),
     }]
 }
 
@@ -332,6 +379,62 @@ fn validate_libraries(libraries: &mut [LibraryConfig]) -> Result<(), ConfigError
             return Err(ConfigError::BlankLibraryPath(library.id.clone()));
         }
         dedup_library_paths(&library.id, &mut library.paths);
+        validate_scan_config(&library.id, &mut library.scan)?;
+    }
+    Ok(())
+}
+
+pub fn validate_scan_config(library_id: &str, scan: &mut ScanConfig) -> Result<(), ConfigError> {
+    let invalid =
+        |message| ConfigError::InvalidScanConfig(format!("library {library_id:?} scan: {message}"));
+    if !(1..=10).contains(&scan.max_depth) {
+        return Err(invalid("max_depth must be between 1 and 10".into()));
+    }
+    if scan.mode == ScanMode::FixedDepth
+        && !scan.depth.is_some_and(|depth| (1..=10).contains(&depth))
+    {
+        return Err(invalid(
+            "fixed_depth mode requires depth between 1 and 10".into(),
+        ));
+    }
+
+    for (field, paths) in [
+        ("force_game_paths", &mut scan.force_game_paths),
+        ("force_category_paths", &mut scan.force_category_paths),
+    ] {
+        for path in paths.iter_mut() {
+            let normalized = path.trim().replace('\\', "/");
+            let has_drive_prefix = matches!(
+                normalized.as_bytes(),
+                [letter, b':', ..] if letter.is_ascii_alphabetic()
+            );
+            if normalized.is_empty()
+                || normalized.starts_with('/')
+                || has_drive_prefix
+                || normalized.split('/').any(|part| part == "..")
+            {
+                return Err(invalid(format!(
+                    "{field} entry {path:?} must be a nonempty relative path without '..' segments"
+                )));
+            }
+            *path = normalized.trim_end_matches('/').into();
+        }
+        let mut seen = HashSet::new();
+        paths.retain(|path| seen.insert(path.to_lowercase()));
+    }
+
+    for entries in [&mut scan.exclude_patterns, &mut scan.component_subdirs] {
+        let mut seen = HashSet::new();
+        entries.retain_mut(|entry| {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_lowercase()) {
+                return false;
+            }
+            if trimmed.len() != entry.len() {
+                *entry = trimmed.into();
+            }
+            true
+        });
     }
     Ok(())
 }
@@ -358,6 +461,116 @@ paths = ["games", "other", "games"]
             config: Some(path),
             ..CliArgs::default()
         })
+    }
+
+    #[test]
+    fn omitted_scan_config_uses_defaults() {
+        let file: FileConfig = toml::from_str(LIBRARY).unwrap();
+        let scan = &file.libraries[0].scan;
+        assert_eq!(scan.mode, ScanMode::Auto);
+        assert_eq!(scan.max_depth, 5);
+        assert!(!scan.use_standard_package_layout);
+    }
+
+    #[test]
+    fn complete_scan_config_round_trips() {
+        let contents = format!(
+            r#"{LIBRARY}
+[libraries.scan]
+mode = "fixed_depth"
+depth = 2
+max_depth = 8
+exclude_patterns = ["_tools"]
+use_standard_package_layout = true
+component_subdirs = ["本体"]
+force_game_paths = ["Action/Game"]
+force_category_paths = ["Action"]
+"#
+        );
+        let file: FileConfig = toml::from_str(&contents).unwrap();
+        assert_eq!(
+            file.libraries[0].scan,
+            ScanConfig {
+                mode: ScanMode::FixedDepth,
+                depth: Some(2),
+                max_depth: 8,
+                exclude_patterns: vec!["_tools".into()],
+                use_standard_package_layout: true,
+                component_subdirs: vec!["本体".into()],
+                force_game_paths: vec!["Action/Game".into()],
+                force_category_paths: vec!["Action".into()],
+            }
+        );
+        let serialized = toml::to_string_pretty(&file).unwrap();
+        let reparsed: FileConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.libraries, file.libraries);
+    }
+
+    #[test]
+    fn rejects_invalid_scan_depths_when_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        for settings in [
+            "mode = 'fixed_depth'",
+            "mode = 'fixed_depth'\ndepth = 0",
+            "mode = 'fixed_depth'\ndepth = 11",
+            "max_depth = 0",
+            "max_depth = 11",
+        ] {
+            let contents = format!("{LIBRARY}[libraries.scan]\n{settings}");
+            assert!(
+                matches!(
+                    load_file(write_config(&dir, &contents)),
+                    Err(ConfigError::InvalidScanConfig(_))
+                ),
+                "{settings}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_forced_paths_in_both_fields() {
+        for field in ["force_game_paths", "force_category_paths"] {
+            for path in [
+                "  ",
+                " /Game ",
+                r"\Game",
+                "C:/Game",
+                r"c:\Game",
+                "C:Game",
+                r"\\server\share",
+                "//server/share",
+                r"Genre\..\Game",
+                "../Game",
+            ] {
+                let contents = format!("{field} = ['{path}']");
+                let mut scan = toml::from_str(&contents).unwrap();
+                assert!(
+                    matches!(
+                        validate_scan_config("pc-main", &mut scan),
+                        Err(ConfigError::InvalidScanConfig(message)) if message.contains(field)
+                    ),
+                    "{field}: {path:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalizes_and_deduplicates_scan_lists() {
+        let mut scan: ScanConfig = toml::from_str(
+            r#"
+force_game_paths = [' Action\Game\ ', 'action/game/', 'RPG/Other']
+force_category_paths = [' Action\Sub/ ', 'action/sub', 'RPG/']
+exclude_patterns = [' _Tools ', '', '_tools', ' ', '**/Cache']
+component_subdirs = [' DLC ', ' ', 'dlc', ' 原始资源 ', '']
+"#,
+        )
+        .unwrap();
+        validate_scan_config("pc-main", &mut scan).unwrap();
+        assert_eq!(scan.force_game_paths, ["Action/Game", "RPG/Other"]);
+        assert_eq!(scan.force_category_paths, ["Action/Sub", "RPG"]);
+        assert_eq!(scan.exclude_patterns, ["_Tools", "**/Cache"]);
+        assert_eq!(scan.component_subdirs, ["DLC", "原始资源"]);
     }
 
     #[test]
@@ -488,6 +701,7 @@ paths = ["indie"]
                 id: "default".into(),
                 name: "游戏库".into(),
                 paths: vec![path],
+                scan: ScanConfig::default(),
             }]
         );
         assert_eq!(config.reload_libraries().unwrap(), config.libraries);
