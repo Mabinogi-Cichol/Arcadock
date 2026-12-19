@@ -7,5 +7,6 @@
 | M3–M5：MVP 剩余阶段统一交付 | 已完成 | [design.md](m3-m5-mvp-completion/design.md) | [progress.md](m3-m5-mvp-completion/progress.md) |
 | 部署与工程化：本地调试脚本、Docker 支持与 Tag 自动发布 CI | 已完成 | [design.md](deploy-docker-ci/design.md) | [progress.md](deploy-docker-ci/progress.md) |
 | Web 前端 Fluent Design 2 视觉与动效重设计 | 已实现（待验收） | [design.md](web-fluent-redesign/design.md) | [progress.md](web-fluent-redesign/progress.md) |
+| Web 管理员控制台、游戏库管理与全站体验打磨 | 已实现（待验收） | [design.md](web-console-and-polish/design.md) | [progress.md](web-console-and-polish/progress.md) |
 
 功能目录位于 `docs/features/<feature-name>/`（kebab-case），至少包含 `design.md` 和 `progress.md`，额外的调研、修复计划及验收材料也放在所属功能目录内。新增功能时同步更新本索引，具体完成范围与验证证据以各功能的施工记录为准。
