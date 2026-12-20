@@ -1,6 +1,6 @@
 # 嵌入式 SQLite 混合架构重构 — 施工记录
 
-> 当前状态：**进行中**（设计方案已定稿，按阶段施工）。
+> 当前状态：**已实现（待验收）**（阶段 1～5 全部完成，待本地 `debug-local.bat` 实机二次启动秒开抽验）。
 
 ## 2026-12-20
 
@@ -32,3 +32,7 @@
 - **阶段 4 完成（`gpt-6.1-terra`，`thread_id: 01a29478-ba24-7893-a5ed-4cc9e24f6729`）**：
   - 改动：`web/src/api.ts` 为 `ScrapeJobItem`/`ScanError` 补充可选 `item_title`；`web/src/views/ConsoleView.vue` 展示游戏库名称与可读标题；`web/src/components/GameManageDrawer.vue` 顶部展示相对分类与文件夹名，将 ID 与元数据路径收纳至底部 `<details>` 折叠区。
   - 验证：Codex 跑通 `npm run typecheck`，质检方补跑 `npm --prefix web run build` 通过（1.79s）。
+- **阶段 5 完成**：
+  - 按 [design.md](design.md) 第 10 节同步修订 [docs/positioning.md](../../positioning.md)（第 2、3、5.1、5.2、5.3、6 节），未修改 `AGENTS.md`。
+  - 验证汇总：沿用本次会话已完成且未再修改代码的验证结果——`core/` 通过 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（136 passed）；`web/` 通过 `npm run typecheck` 与 `npm run build`。
+  - 待人工实机抽验：运行 `debug-local.bat` 验证第二次启动从 `arcadock.db` 秒开不重扫。
