@@ -29,3 +29,6 @@
 - **阶段 3 完成（`gpt-6.2-sol`，`thread_id: 01a2946f-6307-79c2-848a-5319d98163d9`）**：
   - 改动：`core/src/{auth,db,main,api}.rs` 与 `core/src/plugin/{mod,settings,jobs,writer}.rs` 将账户会话、插件网络/单插件配置、刮削任务历史迁入 SQLite（无旧 JSON 迁移代码）；刮削落盘按“原子写文件 → 单次 SQLite 事务 → 更新内存 `Catalog`”执行并复用同库写序锁；任务明细 API 关联带出可读 `item_title`（已移除回退“已移除的游戏”）。
   - 验证：Codex 跑通 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`（136 passed）。
+- **阶段 4 完成（`gpt-6.1-terra`，`thread_id: 01a29478-ba24-7893-a5ed-4cc9e24f6729`）**：
+  - 改动：`web/src/api.ts` 为 `ScrapeJobItem`/`ScanError` 补充可选 `item_title`；`web/src/views/ConsoleView.vue` 展示游戏库名称与可读标题；`web/src/components/GameManageDrawer.vue` 顶部展示相对分类与文件夹名，将 ID 与元数据路径收纳至底部 `<details>` 折叠区。
+  - 验证：Codex 跑通 `npm run typecheck`，质检方补跑 `npm --prefix web run build` 通过（1.79s）。
