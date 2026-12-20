@@ -23,3 +23,6 @@
 - **阶段 1 完成（`gpt-6.2-sol`，`thread_id: 01a2945b-dbf7-7800-9190-b5ea1de1163c`）**：
   - 改动：`core/Cargo.toml` 引入 `rusqlite = { version = "0.32", features = ["bundled"] }`并更新 `core/Cargo.lock`；`core/src/main.rs` 仅声明 `mod db;`；新建 `core/src/db.rs` 实现 Schema v1（含 `app_meta`）、`StoredGameComponent`、事务化 CRUD、任务中断收敛与历史裁剪，以及 11 个单元测试。
   - 验证：由质检方补拉依赖后跑通 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`（零警告）与 `cargo test db::`（11 passed）。
+- **阶段 2 完成（`gpt-6.2-sol`，`thread_id: 01a29463-bf89-7053-b3e3-109de884fb46`）**：
+  - 改动：`core/src/{main,config,catalog,api,db}.rs` 接入 SQLite 启动加载与秒开、`arcadock.toml` 首次初始化导入（`libraries_seeded`）、`--repo-dir` 覆盖、扫描事务双写与同库写序互斥、元数据编辑双写同步，以及 `ScanError` 响应关联带出可读标题；保留 `GameComponent.root_path` 的 `#[serde(skip)]`。
+  - 验证：Codex 跑通 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`（136 passed）。
