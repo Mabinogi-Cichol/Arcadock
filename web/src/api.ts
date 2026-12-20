@@ -267,6 +267,13 @@ export interface LibraryMutationResponse extends AdminLibraries {
   scan_errors: ScanError[]
 }
 
+export type LibraryScanMode = 'incremental' | 'fill_missing' | 'replace_all'
+export const libraryScanModeLabels: Record<LibraryScanMode, string> = {
+  incremental: '增量扫描（扫描新增并补全未刮削游戏）',
+  fill_missing: '补全缺失元数据（扫描目录并补全全库缺失项）',
+  replace_all: '全量刷新元数据（扫描目录并覆盖全库元数据与封面）',
+}
+
 export interface LibraryRescanResponse {
   library: Library
   library_count: number
@@ -275,6 +282,8 @@ export interface LibraryRescanResponse {
   duration_ms: number
   etag: string
   scan_errors: ScanError[]
+  scrape_job?: ScrapeJob | null
+  scrape_conflict?: boolean
 }
 
 export interface DirEntry {
@@ -514,10 +523,12 @@ export const api = {
     request<LibraryMutationResponse>(`/admin/libraries/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
-  rescanLibrary: (id: string) =>
-    request<LibraryRescanResponse>(`/admin/libraries/${encodeURIComponent(id)}/rescan`, {
-      method: 'POST',
-    }),
+  rescanLibrary: (id: string, payload?: { mode?: LibraryScanMode }) =>
+    payload
+      ? sendJson<LibraryRescanResponse>(`/admin/libraries/${encodeURIComponent(id)}/rescan`, 'POST', payload)
+      : request<LibraryRescanResponse>(`/admin/libraries/${encodeURIComponent(id)}/rescan`, {
+          method: 'POST',
+        }),
   uploadLibraryCover: (id: string, file: File) =>
     request<{ cover_url: string }>(`/admin/libraries/${encodeURIComponent(id)}/cover`, {
       method: 'PUT',

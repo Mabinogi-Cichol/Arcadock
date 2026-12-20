@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   api, type AdminLibrary, type AdminLibraryPath, type AdminUser, type PluginInfo, type PluginNetworkSettings,
@@ -140,13 +140,11 @@ function togglePlugin(plugin: PluginInfo, event: Event) {
   void setPluginEnabled(plugin, !plugin.settings.enabled)
 }
 
-const jobStatuses = { queued: '排队中', running: '运行中', completed: '已完成', cancelled: '已取消', failed: '失败' }
 const itemStatuses = { succeeded: '成功', skipped: '跳过', unmatched: '未匹配', failed: '失败' }
 const jobs = ref<ScrapeJob[]>([])
 const jobDetails = ref<Record<string, ScrapeJobDetail>>({})
 const cancelling = ref<string[]>([])
 const jobsLoading = ref(false)
-const jobsLoaded = ref(false)
 const jobsError = ref('')
 let jobTimer: number | undefined
 let disposed = false
@@ -155,12 +153,48 @@ function isActiveJob(job: ScrapeJob) {
   return job.status === 'queued' || job.status === 'running'
 }
 
+interface LibraryJobView {
+  job: ScrapeJob
+  detail?: ScrapeJobDetail
+  counts: Record<ScrapeItemStatus, number>
+  percent: number
+  active: boolean
+}
+
 const jobRows = computed(() => jobs.value.map(job => {
   const detail = jobDetails.value[job.id]
   const counts: Record<ScrapeItemStatus, number> = { succeeded: 0, skipped: 0, unmatched: 0, failed: 0 }
   for (const item of detail?.items ?? []) counts[item.status]++
   return { job, detail, counts }
 }).sort((a, b) => Number(isActiveJob(b.job)) - Number(isActiveJob(a.job))))
+
+const latestJobByLibrary = computed<Record<string, LibraryJobView>>(() => {
+  const map: Record<string, LibraryJobView> = {}
+  for (const row of jobRows.value) {
+    if (map[row.job.library_id]) continue
+    const percent = row.job.total > 0
+      ? Math.min(100, Math.round((row.job.processed / row.job.total) * 100))
+      : 0
+    map[row.job.library_id] = {
+      ...row,
+      percent,
+      active: isActiveJob(row.job),
+    }
+  }
+  return map
+})
+
+function scrapeStatusLabel(view: LibraryJobView): string {
+  if (view.job.status === 'queued') return '排队中'
+  if (view.job.status === 'running') {
+    return `刮削中 · ${view.job.processed} / ${view.job.total} (${view.percent}%)`
+  }
+  if (view.job.status === 'completed') {
+    return `最近刮削已完成 · ${view.job.processed} / ${view.job.total}`
+  }
+  if (view.job.status === 'cancelled') return `刮削已取消 · ${view.job.processed} / ${view.job.total}`
+  return `刮削失败 · ${view.job.processed} / ${view.job.total}`
+}
 
 async function loadJobs() {
   if (disposed || tab.value !== 'libraries' || jobsLoading.value) return
@@ -181,7 +215,6 @@ async function loadJobs() {
     jobs.value = data.jobs.map(job => byId[job.id] ?? job)
     jobDetails.value = byId
     cancelling.value = cancelling.value.filter(id => jobs.value.some(job => job.id === id && isActiveJob(job)))
-    jobsLoaded.value = true
     if (details.some(result => result.status === 'rejected')) jobsError.value = '部分任务详情暂不可用。'
     if (jobs.value.some(job => !isActiveJob(job) && previous.some(old => old.id === job.id && isActiveJob(old)))) {
       void refreshCatalog().catch(() => toast('刮削任务已结束，游戏库摘要刷新失败。'))
@@ -219,7 +252,6 @@ const deleting = ref<AdminLibrary | null>(null)
 const imageEditing = ref<AdminLibrary | null>(null)
 const openMenuId = ref<string | null>(null)
 const expandedPaths = ref<Set<string>>(new Set())
-const scanningIds = ref<Set<string>>(new Set())
 
 const userEditor = ref(false)
 const editingUser = ref<AdminUser | null>(null)
@@ -303,7 +335,6 @@ function healthStatus(lib: AdminLibrary): { label: string; kind: 'ok' | 'warn' }
 }
 
 function isScanning(id: string) {
-  if (scanningIds.value.has(id)) return true
   return Boolean(libraries.value.find(lib => lib.id === id)?.scanning)
 }
 
@@ -357,13 +388,6 @@ async function loadUsers() {
   }
 }
 
-function scrollToScrapeJobs() {
-  if (tab.value !== 'libraries' || route.hash !== '#scrape-jobs') return
-  void nextTick(() => {
-    document.getElementById('scrape-jobs')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  })
-}
-
 watch(
   tab,
   current => {
@@ -373,7 +397,6 @@ watch(
     if (current === 'libraries') {
       void loadLibraries()
       void loadJobs()
-      scrollToScrapeJobs()
     }
     if (current === 'users') void loadUsers()
     if (current === 'plugins' && !pluginReport.value) {
@@ -382,10 +405,6 @@ watch(
   },
   { immediate: true }
 )
-
-watch(() => route.hash, () => {
-  scrollToScrapeJobs()
-})
 
 watch(
   () => catalog.revision,
@@ -431,28 +450,18 @@ async function rescan() {
   }
 }
 
-async function rescanSingleLibrary(lib: AdminLibrary) {
+function openScanLibrary(lib: AdminLibrary) {
   closeCardMenu()
-  if (scanningIds.value.has(lib.id)) return
-  const next = new Set(scanningIds.value)
-  next.add(lib.id)
-  scanningIds.value = next
-  error.value = ''
+  scrapingLibrary.value = lib
+}
+
+async function onLibraryScanned() {
   try {
-    const data = await api.rescanLibrary(lib.id)
     await Promise.all([refreshCatalog(), loadLibraries()])
-    void loadJobs()
-    toast(
-      `「${lib.name}」扫描完成：耗时 ${data.duration_ms} ms · ${data.scan_errors.length} 条异常`
-    )
   } catch (e) {
     error.value = errorMessage(e)
-    toast(`「${lib.name}」扫描失败：${errorMessage(e)}`)
-  } finally {
-    const done = new Set(scanningIds.value)
-    done.delete(lib.id)
-    scanningIds.value = done
   }
+  void loadJobs()
 }
 
 function openCreateLibrary() {
@@ -736,6 +745,11 @@ async function removeUser() {
         当前以 --repo-dir 单目录模式运行，游戏库配置为只读；仍可在此触发单库扫描与修改封面图。改用 arcadock.toml 启动后即可增删游戏库与目录。
       </div>
 
+      <p v-if="jobsError" class="notice error jobs-error-banner" role="alert">
+        <span>{{ jobsError }}</span>
+        <button type="button" :disabled="jobsLoading" @click="loadJobs">重试</button>
+      </p>
+
       <div class="library-card-grid">
         <article
           v-for="lib in libraries"
@@ -751,6 +765,17 @@ async function removeUser() {
               :preview-covers="lib.preview_covers"
               :loading="isScanning(lib.id)"
             />
+
+            <div
+              v-if="latestJobByLibrary[lib.id]?.active"
+              class="library-scrape-bar"
+              role="progressbar"
+              :aria-valuenow="latestJobByLibrary[lib.id].job.processed"
+              :aria-valuemax="latestJobByLibrary[lib.id].job.total || 1"
+              :aria-label="`${lib.name} 刮削进度`"
+            >
+              <span :style="{ width: `${latestJobByLibrary[lib.id].percent}%` }"></span>
+            </div>
 
             <span
               class="health-pill"
@@ -783,8 +808,8 @@ async function removeUser() {
                     type="button"
                     class="dropdown-item"
                     role="menuitem"
-                    :disabled="isScanning(lib.id)"
-                    @click="rescanSingleLibrary(lib)"
+                    :disabled="isScanning(lib.id) || latestJobByLibrary[lib.id]?.active"
+                    @click="openScanLibrary(lib)"
                   >
                     <span class="dropdown-item-label">
                       <FluentIcon name="refresh" :class="{ spinning: isScanning(lib.id) }" />
@@ -875,9 +900,72 @@ async function removeUser() {
             </p>
 
             <div class="actions">
-              <button type="button" @click="scrapingLibrary = lib">
-                <FluentIcon name="wand" /> 刮削元数据
+              <button
+                type="button"
+                :disabled="isScanning(lib.id) || latestJobByLibrary[lib.id]?.active"
+                @click="openScanLibrary(lib)"
+              >
+                <FluentIcon
+                  name="refresh"
+                  :class="{ spinning: isScanning(lib.id) || latestJobByLibrary[lib.id]?.active }"
+                />
+                <template v-if="isScanning(lib.id)">扫描中…</template>
+                <template v-else-if="latestJobByLibrary[lib.id]?.job.status === 'queued'">排队中…</template>
+                <template v-else-if="latestJobByLibrary[lib.id]?.active">
+                  刮削中（{{ latestJobByLibrary[lib.id].job.processed }}/{{ latestJobByLibrary[lib.id].job.total }}）
+                </template>
+                <template v-else>扫描游戏库</template>
               </button>
+            </div>
+
+            <div
+              v-if="latestJobByLibrary[lib.id]"
+              class="library-scrape-status"
+              :class="{ 'is-active': latestJobByLibrary[lib.id].active }"
+            >
+              <template v-for="libJob in [latestJobByLibrary[lib.id]]" :key="libJob.job.id">
+                <div class="library-scrape-head">
+                  <div class="library-scrape-title">
+                    <strong class="small">{{ scrapeStatusLabel(libJob) }}</strong>
+                    <span class="muted small">{{ formatTime(libJob.job.created_at) }}</span>
+                  </div>
+                  <button
+                    v-if="libJob.active"
+                    type="button"
+                    class="library-scrape-cancel"
+                    :disabled="cancelling.includes(libJob.job.id)"
+                    @click="cancelJob(libJob.job)"
+                  >
+                    {{ cancelling.includes(libJob.job.id) ? '取消中…' : '取消' }}
+                  </button>
+                </div>
+
+                <progress
+                  v-if="libJob.active || libJob.job.total > 0"
+                  :value="libJob.job.processed"
+                  :max="libJob.job.total || 1"
+                  :aria-label="`${lib.name} 刮削任务进度`"
+                ></progress>
+
+                <div v-if="libJob.detail" class="library-scrape-meta small">
+                  <div class="library-scrape-counts muted">
+                    <span v-for="(label, status) in itemStatuses" :key="status">
+                      {{ label }} {{ libJob.counts[status] }}
+                    </span>
+                  </div>
+                  <details class="library-scrape-details">
+                    <summary>明细</summary>
+                    <ul v-if="libJob.detail.items.length" class="scrape-items">
+                      <li v-for="item in libJob.detail.items" :key="item.item_id">
+                        <RouterLink :to="`/games/${encodeURIComponent(item.item_id)}`">{{ item.item_id }}</RouterLink>
+                        · {{ itemStatuses[item.status] }}
+                        <div v-for="(warning, index) in item.warnings" :key="index" class="muted small">{{ warning }}</div>
+                      </li>
+                    </ul>
+                    <p v-else class="muted small">暂无已处理的游戏。</p>
+                  </details>
+                </div>
+              </template>
             </div>
 
             <Transition name="fade-slide">
@@ -921,47 +1009,6 @@ async function removeUser() {
           </div>
         </button>
       </div>
-
-      <section id="scrape-jobs" class="panel surface scrape-panel scrape-jobs-section">
-        <div class="scrape-heading">
-          <h2>批量刮削任务</h2>
-          <button type="button" :disabled="jobsLoading" @click="loadJobs">
-            <FluentIcon name="refresh" /> 刷新任务
-          </button>
-        </div>
-        <p v-if="jobsError" class="notice error" role="alert">{{ jobsError }}</p>
-        <p v-if="!jobsLoaded && jobsLoading" class="muted" role="status">正在读取任务…</p>
-        <p v-if="jobsLoaded && !jobs.length" class="muted">暂无批量刮削任务。</p>
-        <article v-for="{ job, detail, counts } in jobRows" :key="job.id" class="notice scrape-job">
-          <div class="scrape-heading">
-            <div>
-              <h3>{{ catalog.libraries.find(library => library.id === job.library_id)?.name ?? job.library_id }}</h3>
-              <span class="muted small">{{ formatTime(job.created_at) }} · {{ jobStatuses[job.status] }}</span>
-            </div>
-            <button v-if="isActiveJob(job)" type="button" :disabled="cancelling.includes(job.id)" @click="cancelJob(job)">
-              {{ cancelling.includes(job.id) ? '正在取消…' : '取消任务' }}
-            </button>
-          </div>
-          <progress :value="job.processed" :max="job.total || 1" aria-label="处理进度"></progress>
-          <div class="scrape-heading small">
-            <span>已处理 {{ job.processed }} / {{ job.total }}</span>
-            <div v-if="detail" class="scrape-counts">
-              <span v-for="(label, status) in itemStatuses" :key="status">{{ label }} {{ counts[status] }}</span>
-            </div>
-          </div>
-          <details>
-            <summary>游戏明细</summary>
-            <ul v-if="detail?.items.length" class="scrape-items">
-              <li v-for="item in detail.items" :key="item.item_id">
-                <RouterLink :to="`/games/${encodeURIComponent(item.item_id)}`">{{ item.item_id }}</RouterLink>
-                · {{ itemStatuses[item.status] }}
-                <div v-for="(warning, index) in item.warnings" :key="index" class="muted small">{{ warning }}</div>
-              </li>
-            </ul>
-            <p v-else class="muted small">{{ detail ? '暂无已处理的游戏。' : '任务详情暂不可用。' }}</p>
-          </details>
-        </article>
-      </section>
     </template>
 
     <template v-else-if="tab === 'plugins'">
@@ -1094,7 +1141,7 @@ async function removeUser() {
       v-if="scrapingLibrary"
       :library="scrapingLibrary"
       @close="scrapingLibrary = null"
-      @started="loadJobs"
+      @scanned="onLibraryScanned"
     />
 
     <div v-if="networkDialogOpen && network" class="modal-overlay" @click.self="closeNetworkDialog">
@@ -1265,39 +1312,87 @@ async function removeUser() {
   margin-top: auto;
   justify-content: flex-end;
 }
-.scrape-panel {
-  margin-bottom: 16px;
-  border-radius: 12px;
-  overflow-wrap: anywhere;
-}
-.scrape-jobs-section {
-  margin-top: 24px;
-  scroll-margin-top: 24px;
-}
-.scrape-panel h2,
-.scrape-panel h3,
-.scrape-panel p,
-.scrape-panel label {
-  margin: 0;
-}
-.scrape-heading {
+.jobs-error-banner {
   display: flex;
   flex-wrap: wrap;
-  justify-content: space-between;
   align-items: center;
+  justify-content: space-between;
   gap: 12px;
+  margin-bottom: 16px;
+}
+.library-scrape-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+  pointer-events: none;
+}
+.library-scrape-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 220ms var(--ease-out-fast);
+}
+.library-scrape-status {
+  margin-top: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--stroke-subtle);
+  background: var(--card-fill);
+  display: grid;
+  gap: 6px;
+}
+.library-scrape-status.is-active {
+  border-color: var(--accent);
+}
+.library-scrape-head {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.library-scrape-title {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.library-scrape-cancel {
+  padding: 4px 10px;
+  font-size: 12px;
+  flex: none;
+}
+.library-scrape-status progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--accent);
+}
+.library-scrape-meta {
+  display: grid;
+  gap: 4px;
+}
+.library-scrape-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.library-scrape-details summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.library-scrape-details .scrape-items {
+  margin: 6px 0 0;
+  max-height: 180px;
+  overflow: auto;
+  padding-inline-start: 18px;
+}
+.scrape-items li + li {
+  margin-top: 4px;
 }
 .scrape-settings {
   max-width: 660px;
-}
-.scrape-panel details > form {
-  margin-top: 12px;
-}
-.scrape-panel summary {
-  cursor: pointer;
-}
-.scrape-panel details p {
-  margin-top: 6px;
 }
 .scrape-check {
   display: flex;
@@ -1307,23 +1402,5 @@ async function removeUser() {
 .scrape-check input {
   width: auto;
   margin: 0;
-}
-.scrape-job progress {
-  width: 100%;
-  height: 8px;
-  accent-color: var(--accent);
-}
-.scrape-counts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-}
-.scrape-items {
-  max-height: 260px;
-  overflow: auto;
-  padding-inline-start: 24px;
-}
-.scrape-items li + li {
-  margin-top: 6px;
 }
 </style>

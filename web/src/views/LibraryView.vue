@@ -56,14 +56,13 @@ const viewMode = ref<ViewMode>(readStorage(VIEW_MODE_KEY, ['poster', 'wide', 'li
 const sortBy = ref<SortBy>(readStorage(SORT_BY_KEY, ['title', 'size', 'folder', 'metadata'] as const, 'title'))
 const sortDir = ref<SortDir>(readStorage(SORT_DIR_KEY, ['asc', 'desc'] as const, 'asc'))
 
-const scanning = ref(false)
 const managingLibrary = ref<AdminLibrary | null>(null)
 const showEditor = ref(false)
 const imageEditing = ref<AdminLibrary | null>(null)
 const loadingManage = ref(false)
 const scrapingLibrary = ref<AdminLibrary | null>(null)
 
-async function openScrapeLibrary() {
+async function openScanLibrary() {
   const id = currentLibrary.value?.id
   if (!id || !isAdmin.value || loadingManage.value) return
   loadingManage.value = true
@@ -71,11 +70,19 @@ async function openScrapeLibrary() {
     const { libraries } = await api.adminLibraries()
     if (id !== currentLibrary.value?.id || !isAdmin.value) return
     scrapingLibrary.value = libraries.find(library => library.id === id) ?? null
-    if (!scrapingLibrary.value) toast('未找到该游戏库的刮削配置')
+    if (!scrapingLibrary.value) toast('未找到该游戏库的配置信息')
   } catch {
-    toast('无法读取游戏库的刮削配置')
+    toast('无法读取游戏库配置信息')
   } finally {
     loadingManage.value = false
+  }
+}
+
+async function onLibraryScanned() {
+  try {
+    await refreshCatalog()
+  } catch (e) {
+    toast(`刷新失败：${errorMessage(e)}`)
   }
 }
 
@@ -104,7 +111,7 @@ const totalSizeBytes = computed(() => {
   return games.value.reduce((sum, g) => sum + g.size_bytes, 0)
 })
 
-const isLibraryBusy = computed(() => scanning.value || Boolean(currentLibrary.value?.scanning))
+const isLibraryBusy = computed(() => Boolean(currentLibrary.value?.scanning))
 const categories = computed(() => {
   const paths = new Map<string, string>()
   for (const game of games.value) {
@@ -246,22 +253,6 @@ function libraryNameOf(id: string) {
   return catalog.libraries.find(l => l.id === id)?.name
 }
 
-async function rescanCurrentLibrary() {
-  if (!currentLibrary.value || scanning.value) return
-  scanning.value = true
-  try {
-    const data = await api.rescanLibrary(currentLibrary.value.id)
-    await refreshCatalog()
-    toast(
-      `「${currentLibrary.value.name}」扫描完成：耗时 ${data.duration_ms} ms · ${data.scan_errors.length} 条异常`
-    )
-  } catch (e) {
-    toast(`扫描失败：${errorMessage(e)}`)
-  } finally {
-    scanning.value = false
-  }
-}
-
 async function openManageLibrary() {
   if (!currentLibrary.value || loadingManage.value) return
   loadingManage.value = true
@@ -341,8 +332,8 @@ async function onCoverUpdated(coverUrl: string | null) {
         <div v-if="isAdmin" class="library-banner-actions">
           <button
             type="button"
-            :disabled="isLibraryBusy"
-            @click="rescanCurrentLibrary"
+            :disabled="isLibraryBusy || loadingManage"
+            @click="openScanLibrary"
           >
             <FluentIcon name="refresh" :class="{ spinning: isLibraryBusy }" />
             <span>{{ isLibraryBusy ? '后台扫描中…' : '扫描此库' }}</span>
@@ -354,9 +345,6 @@ async function onCoverUpdated(coverUrl: string | null) {
           >
             <FluentIcon name="settings" />
             <span>管理此库</span>
-          </button>
-          <button type="button" :disabled="loadingManage" @click="openScrapeLibrary">
-            <FluentIcon name="wand" /> <span>刮削元数据</span>
           </button>
         </div>
       </div>
@@ -547,11 +535,11 @@ async function onCoverUpdated(coverUrl: string | null) {
         v-if="isAdmin && currentLibrary"
         type="button"
         class="primary"
-        :disabled="scanning"
-        @click="rescanCurrentLibrary"
+        :disabled="isLibraryBusy || loadingManage"
+        @click="openScanLibrary"
       >
-        <FluentIcon name="refresh" :class="{ spinning: scanning }" />
-        <span>{{ scanning ? '正在扫描…' : '扫描此库' }}</span>
+        <FluentIcon name="refresh" :class="{ spinning: isLibraryBusy }" />
+        <span>{{ isLibraryBusy ? '后台扫描中…' : '扫描此库' }}</span>
       </button>
     </div>
 
@@ -582,7 +570,9 @@ async function onCoverUpdated(coverUrl: string | null) {
     <LibraryScrapeDialog
       v-if="isAdmin && scrapingLibrary && scrapingLibrary.id === libraryId"
       :library="scrapingLibrary"
+      show-console-link
       @close="scrapingLibrary = null"
+      @scanned="onLibraryScanned"
     />
 
     <LibraryEditorDialog
