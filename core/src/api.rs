@@ -1344,11 +1344,35 @@ async fn rescan(State(state): State<AppState>) -> Result<Response, ApiError> {
     .await
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum LibraryScanMode {
+    #[default]
+    Incremental,
+    FillMissing,
+    ReplaceAll,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LibraryRescanRequest {
+    #[serde(default)]
+    mode: LibraryScanMode,
+}
+
 async fn rescan_library(
     State(state): State<AppState>,
     path: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| LIBRARY_NOT_FOUND)?;
+    let bytes = body.map_err(|_| ApiError::BadRequest("invalid rescan request"))?;
+    let req = if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        LibraryRescanRequest::default()
+    } else {
+        serde_json::from_slice::<LibraryRescanRequest>(&bytes)
+            .map_err(|_| ApiError::BadRequest("invalid rescan request"))?
+    };
     run_admin(state, move |state| {
         let libraries = state.config.reload_libraries().map_err(|error| {
             let message = error.public_message();
@@ -1374,22 +1398,48 @@ async fn rescan_library(
             "cover_url": snapshot.cover_url(),
             "preview_covers": snapshot.preview_covers,
         });
-        let body = {
+        let (scrape_mode, missing_only) = match req.mode {
+            LibraryScanMode::Incremental => (ScrapeMode::FillMissing, true),
+            LibraryScanMode::FillMissing => (ScrapeMode::FillMissing, false),
+            LibraryScanMode::ReplaceAll => (ScrapeMode::ReplaceAll, false),
+        };
+        let (library_count, game_count, scanned_at_out, duration_ms_out, etag, scan_errors) = {
             let mut catalog = state
                 .catalog
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             catalog.replace_library(&id, snapshot, games, errors, scanned_at, duration_ms);
-            json!({
-                "library": lib_json,
-                "library_count": catalog.libraries.len(),
-                "game_count": catalog.games.len(),
-                "scanned_at": catalog.scanned_at,
-                "duration_ms": catalog.duration_ms,
-                "etag": catalog.etag,
-                "scan_errors": catalog.scan_errors,
-            })
+            (
+                catalog.libraries.len(),
+                catalog.games.len(),
+                catalog.scanned_at.clone(),
+                catalog.duration_ms,
+                catalog.etag.clone(),
+                catalog.scan_errors.clone(),
+            )
         };
+        let (scrape_job, scrape_conflict) = match state.scrape_jobs.start_library_scrape_with_mode(
+            &state.scraper,
+            &id,
+            &library.scraper,
+            scrape_mode,
+            missing_only,
+        ) {
+            Ok(Some(snapshot)) => (Some(snapshot.summary), false),
+            Ok(None) => (None, false),
+            Err(_) => (None, true),
+        };
+        let body = json!({
+            "library": lib_json,
+            "library_count": library_count,
+            "game_count": game_count,
+            "scanned_at": scanned_at_out,
+            "duration_ms": duration_ms_out,
+            "etag": etag,
+            "scan_errors": scan_errors,
+            "scrape_job": scrape_job,
+            "scrape_conflict": scrape_conflict,
+        });
         Ok(json_response(body))
     })
     .await
@@ -3779,6 +3829,138 @@ mod tests {
         }
         assert_eq!(rescan().await.status(), StatusCode::OK);
         assert_eq!(state.scrape_jobs.list_jobs().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn rescan_library_supports_incremental_fill_missing_replace_all_and_rejects_invalid_mode()
+    {
+        let fixture = AdminFixture::new();
+        let mut config = fs::read_to_string(&fixture.config_path).unwrap();
+        config.push_str("[libraries.scraper]\nproviders = ['steam']\n");
+        fs::write(&fixture.config_path, config).unwrap();
+        fs::create_dir_all(fixture.meta_dir()).unwrap();
+        fs::write(
+            fixture.meta_dir().join("meta.json"),
+            r#"{"schema_version":1,"title":"Already filled"}"#,
+        )
+        .unwrap();
+        let unscraped_root = mkdir(fixture.root.parent().unwrap(), "New Game");
+        let unscraped_id = compute_item_id("local", &unscraped_root);
+        scraper_override(
+            &fixture,
+            r#"
+            return {
+                search = function(_, query) return {{id="123", title=query}} end,
+                fetch = function(_, req)
+                    return {external_id=req.id, metadata={title="Scraped title", summary="Scraped summary"}}
+                end
+            }
+            "#,
+        );
+        let state = fixture.state(true, false);
+        *state.scraper.mock.lock().unwrap() =
+            Some(|_, _, _| Ok(scraper_mock_response(200, json!({"results":[]}))));
+        state.scraper.initialize().await;
+        let router = crate::build_app(state.clone());
+
+        // 1. Invalid mode returns 400.
+        let bad = admin_request(
+            router.clone(),
+            "POST",
+            "/api/v1/admin/libraries/local/rescan",
+            Some(TOKEN),
+            json!({"mode":"unknown"}).to_string(),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Empty body defaults to incremental (only unscraped games).
+        let inc = json_body(
+            admin_request(
+                router.clone(),
+                "POST",
+                "/api/v1/admin/libraries/local/rescan",
+                Some(TOKEN),
+                "",
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(inc["scrape_conflict"], false);
+        let inc_job_id = inc["scrape_job"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(inc["scrape_job"]["total"], 1);
+        wait_for_scrape_job(&router, &format!("{SCRAPE_JOBS}/{inc_job_id}"), "completed").await;
+        {
+            let catalog = state.read_catalog();
+            assert_eq!(
+                catalog.get_game(&fixture.id).unwrap().title,
+                "Already filled"
+            );
+            assert_eq!(
+                catalog.get_game(&unscraped_id).unwrap().title,
+                "Scraped title"
+            );
+        }
+
+        // 3. fill_missing scans all games without overwriting existing title.
+        let fill = json_body(
+            admin_request(
+                router.clone(),
+                "POST",
+                "/api/v1/admin/libraries/local/rescan",
+                Some(TOKEN),
+                json!({"mode":"fill_missing"}).to_string(),
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(fill["scrape_conflict"], false);
+        let fill_job_id = fill["scrape_job"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(fill["scrape_job"]["total"], 2);
+        wait_for_scrape_job(
+            &router,
+            &format!("{SCRAPE_JOBS}/{fill_job_id}"),
+            "completed",
+        )
+        .await;
+        {
+            let catalog = state.read_catalog();
+            let existing = catalog.get_game(&fixture.id).unwrap();
+            assert_eq!(existing.title, "Already filled");
+            assert_eq!(existing.summary.as_deref(), Some("Scraped summary"));
+        }
+
+        // 4. replace_all overwrites existing metadata title across the whole library.
+        let replace = json_body(
+            admin_request(
+                router.clone(),
+                "POST",
+                "/api/v1/admin/libraries/local/rescan",
+                Some(TOKEN),
+                json!({"mode":"replace_all"}).to_string(),
+            )
+            .await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(replace["scrape_conflict"], false);
+        let replace_job_id = replace["scrape_job"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(replace["scrape_job"]["total"], 2);
+        wait_for_scrape_job(
+            &router,
+            &format!("{SCRAPE_JOBS}/{replace_job_id}"),
+            "completed",
+        )
+        .await;
+        {
+            let catalog = state.read_catalog();
+            assert_eq!(
+                catalog.get_game(&fixture.id).unwrap().title,
+                "Scraped title"
+            );
+        }
     }
 
     #[tokio::test]

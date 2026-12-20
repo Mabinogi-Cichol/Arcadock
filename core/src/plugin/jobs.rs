@@ -87,20 +87,21 @@ impl Default for ScrapeJobManager {
 }
 
 impl ScrapeJobManager {
-    pub fn start_auto_scrape_if_needed(
+    pub fn start_library_scrape_with_mode(
         self: &Arc<Self>,
         scraper: &Arc<ScraperManager>,
         library_id: &str,
         config: &ScraperConfig,
+        mode: ScrapeMode,
         missing_only: bool,
-    ) -> Option<ScrapeJobSnapshot> {
+    ) -> Result<Option<ScrapeJobSnapshot>, LibraryJobConflict> {
         if !config.enabled {
-            return None;
+            return Ok(None);
         }
         // Scans in tests without a mock must never reach a real provider.
         #[cfg(test)]
         if scraper.mock.lock().unwrap().is_none() {
-            return None;
+            return Ok(None);
         }
 
         // Keep the catalog stable until the job is registered or rejected as active.
@@ -115,16 +116,34 @@ impl ScrapeJobManager {
             .map(|game| game.id.clone())
             .collect();
         if item_ids.is_empty() {
-            return None;
+            return Ok(None);
         }
         self.start_library_job(
             scraper.clone(),
             library_id.into(),
             item_ids,
             config.clone(),
-            Some(ScrapeMode::FillMissing),
+            Some(mode),
+        )
+        .map(Some)
+    }
+
+    pub fn start_auto_scrape_if_needed(
+        self: &Arc<Self>,
+        scraper: &Arc<ScraperManager>,
+        library_id: &str,
+        config: &ScraperConfig,
+        missing_only: bool,
+    ) -> Option<ScrapeJobSnapshot> {
+        self.start_library_scrape_with_mode(
+            scraper,
+            library_id,
+            config,
+            ScrapeMode::FillMissing,
+            missing_only,
         )
         .ok()
+        .flatten()
     }
 
     pub fn start_library_job(
