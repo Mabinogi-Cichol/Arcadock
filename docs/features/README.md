@@ -13,5 +13,6 @@
 | 自适应游戏库目录扫描与官方结构规范 | 已实现（待验收） | [design.md](adaptive-library-scanning/design.md) | [progress.md](adaptive-library-scanning/progress.md) |
 | 插件化多源刮削体系（Lua 脚本插件） | 已实现（待验收） | [design.md](scraper-plugins/design.md) | [progress.md](scraper-plugins/progress.md) |
 | 嵌入式 SQLite 混合架构重构 | 已实现（待验收） | [design.md](sqlite-storage/design.md) | [progress.md](sqlite-storage/progress.md) |
+| 刮削搜索与目录上下文消歧匹配 | 待实现 | [design.md](scraper-context-matching/design.md) | [progress.md](scraper-context-matching/progress.md) |
 
 功能目录位于 `docs/features/<feature-name>/`（kebab-case），至少包含 `design.md` 和 `progress.md`，额外的调研、修复计划及验收材料也放在所属功能目录内。新增功能时同步更新本索引，具体完成范围与验证证据以各功能的施工记录为准。
