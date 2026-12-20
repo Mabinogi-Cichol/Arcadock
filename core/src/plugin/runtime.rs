@@ -30,6 +30,10 @@ pub struct SearchCandidate {
     pub title: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub developers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publishers: Vec<String>,
     pub subtitle: Option<String>,
     pub thumb_url: Option<String>,
     pub year: Option<String>,

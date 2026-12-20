@@ -3872,7 +3872,11 @@ mod tests {
             let game = catalog.get_game(&item_id).unwrap();
             assert!(game.has_metadata);
             assert_eq!(game.title, "Steam title");
-            assert_eq!(game.summary.as_deref(), Some("VNDB summary"));
+            assert_eq!(game.summary, None);
+            assert_eq!(
+                game.external_ids,
+                BTreeMap::from([("steam".into(), "123".into())])
+            );
             assert_eq!(
                 catalog.get_game(&fixture.id).unwrap().title,
                 "Already filled"
@@ -4145,17 +4149,17 @@ mod tests {
         assert_eq!(both["query"], "Moon");
         let candidates = both["candidates"].as_array().unwrap();
         assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[0]["id"], "v17");
-        assert_eq!(candidates[0]["plugin_id"], "vndb");
-        assert_eq!(candidates[0]["plugin_name"], "VNDB");
-        assert_eq!(candidates[1]["id"], "123");
-        assert_eq!(candidates[1]["title"], "Moon");
-        assert_eq!(candidates[1]["plugin_id"], "steam");
-        assert_eq!(candidates[1]["plugin_name"], "Steam");
+        assert_eq!(candidates[0]["id"], "123");
+        assert_eq!(candidates[0]["title"], "Moon");
+        assert_eq!(candidates[0]["plugin_id"], "steam");
+        assert_eq!(candidates[0]["plugin_name"], "Steam");
+        assert_eq!(candidates[1]["id"], "v17");
+        assert_eq!(candidates[1]["plugin_id"], "vndb");
+        assert_eq!(candidates[1]["plugin_name"], "VNDB");
         assert_eq!(both["errors"], json!([]));
 
         let partial = json_body(search(r#"{"query":"Broken"}"#).await, StatusCode::OK).await;
-        assert_eq!(partial["candidates"], json!([candidates[0]]));
+        assert_eq!(partial["candidates"], json!([candidates[1]]));
         let errors = partial["errors"].as_array().unwrap();
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0]["plugin_id"], "steam");
