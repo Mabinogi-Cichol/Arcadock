@@ -6,7 +6,7 @@ import { toast } from '../state/catalog'
 import FluentIcon from './FluentIcon.vue'
 
 const props = defineProps<{ library: AdminLibrary }>()
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: []; started: [] }>()
 const router = useRouter()
 const dialog = ref<HTMLDialogElement>()
 const mode = ref<ScrapeMode>(props.library.scraper.default_mode)
@@ -14,7 +14,7 @@ const showJobs = ref(false)
 const busy = ref(false)
 const error = ref('')
 const conflict = ref(false)
-const jobsRoute = { path: '/console', query: { tab: 'plugins' } }
+const jobsRoute = { path: '/console', query: { tab: 'libraries' }, hash: '#scrape-jobs' }
 
 onMounted(() => dialog.value?.showModal())
 
@@ -34,13 +34,14 @@ async function start() {
   } catch (e) {
     conflict.value = e instanceof ApiError && e.status === 409
     error.value = conflict.value
-      ? '此游戏库已有活跃的刮削任务，可前往控制台查看进度。'
+      ? '此游戏库已有活跃的刮削任务，可在游戏库管理页查看进度。'
       : '无法启动批量刮削，请检查插件和游戏库配置。'
     return
   } finally {
     busy.value = false
   }
   toast(`已启动「${props.library.name}」的刮削任务`)
+  emit('started')
   close()
   if (showJobs.value) void router.push(jobsRoute)
 }

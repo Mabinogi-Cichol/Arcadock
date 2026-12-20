@@ -137,5 +137,9 @@ defineProps<{ name: string }>()
       <path d="M9.5 10.5 17 3" />
       <path d="M16 11.5V16a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h4.5" />
     </template>
+    <path
+      v-else-if="name === 'puzzle'"
+      d="M7 4a2 2 0 1 1 4 0h3a1 1 0 0 1 1 1v3a2 2 0 1 1 0 4v3a1 1 0 0 1-1 1h-3a2 2 0 1 0-4 0H5a1 1 0 0 1-1-1v-3a2 2 0 1 1 0-4V5a1 1 0 0 1 1-1Z"
+    />
   </svg>
 </template>

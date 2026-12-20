@@ -149,7 +149,7 @@ async function apply(candidate?: ScrapeCandidate) {
     <div ref="body" class="scrape-body">
       <p v-if="busy === 'load'" role="status" class="muted">正在加载刮削配置…</p>
       <p v-else-if="busy === 'search'" role="status" class="muted">正在搜索刮削来源…</p>
-      <p v-else-if="!plugins.length && !error" class="notice">请先在控制台启用刮削插件。</p>
+      <p v-else-if="!plugins.length && !error" class="notice">请先在控制台的「插件」页启用可用插件。</p>
       <p v-if="error" class="error small" role="alert">{{ error }}</p>
       <div v-if="result" class="notice scrape-result" role="status">
         <template v-if="'status' in result">
