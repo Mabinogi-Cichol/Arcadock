@@ -20,3 +20,6 @@
   - 补充 **数据库损坏显式报错退出**（严禁静默删库重建）与 **同库并发扫描/元数据编辑写序互斥**条款。
 - **下一步**：待用户最终确认修订后的 [design.md](design.md)，再进入阶段 1 编码及正式修订 `docs/positioning.md`。
 - **设计定稿**：用户确认最终方案，开始按 5 个阶段依次施工、验收与分阶段提交。
+- **阶段 1 完成（`gpt-6.2-sol`，`thread_id: 01a2945b-dbf7-7800-9190-b5ea1de1163c`）**：
+  - 改动：`core/Cargo.toml` 引入 `rusqlite = { version = "0.32", features = ["bundled"] }`并更新 `core/Cargo.lock`；`core/src/main.rs` 仅声明 `mod db;`；新建 `core/src/db.rs` 实现 Schema v1（含 `app_meta`）、`StoredGameComponent`、事务化 CRUD、任务中断收敛与历史裁剪，以及 11 个单元测试。
+  - 验证：由质检方补拉依赖后跑通 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`（零警告）与 `cargo test db::`（11 passed）。
