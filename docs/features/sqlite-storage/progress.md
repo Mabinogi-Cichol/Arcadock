@@ -26,3 +26,6 @@
 - **阶段 2 完成（`gpt-6.2-sol`，`thread_id: 01a29463-bf89-7053-b3e3-109de884fb46`）**：
   - 改动：`core/src/{main,config,catalog,api,db}.rs` 接入 SQLite 启动加载与秒开、`arcadock.toml` 首次初始化导入（`libraries_seeded`）、`--repo-dir` 覆盖、扫描事务双写与同库写序互斥、元数据编辑双写同步，以及 `ScanError` 响应关联带出可读标题；保留 `GameComponent.root_path` 的 `#[serde(skip)]`。
   - 验证：Codex 跑通 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`（136 passed）。
+- **阶段 3 完成（`gpt-6.2-sol`，`thread_id: 01a2946f-6307-79c2-848a-5319d98163d9`）**：
+  - 改动：`core/src/{auth,db,main,api}.rs` 与 `core/src/plugin/{mod,settings,jobs,writer}.rs` 将账户会话、插件网络/单插件配置、刮削任务历史迁入 SQLite（无旧 JSON 迁移代码）；刮削落盘按“原子写文件 → 单次 SQLite 事务 → 更新内存 `Catalog`”执行并复用同库写序锁；任务明细 API 关联带出可读 `item_title`（已移除回退“已移除的游戏”）。
+  - 验证：Codex 跑通 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`（136 passed）。
