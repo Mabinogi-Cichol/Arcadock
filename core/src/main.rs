@@ -7,6 +7,7 @@ mod distribution;
 mod embed;
 mod plugin;
 
+use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use tracing::Level;
 use tracing_subscriber::EnvFilter;
 
 use crate::api::AppState;
-use crate::config::{AppConfig, CliArgs, ConfigSource};
+use crate::config::{AppConfig, CliArgs, Command, ConfigSource, InspectAction};
 use crate::db::{Db, DbError};
 
 pub fn build_app(state: AppState) -> Router {
@@ -67,8 +68,37 @@ fn load_index(
     Ok((db, catalog, pending))
 }
 
+async fn inspect(action: InspectAction) -> Result<(), String> {
+    let args = match &action {
+        InspectAction::Scan(args) | InspectAction::Scrape { args, .. } => args,
+    };
+    let (config, library) = config::load_inspect_library(args)?;
+    let output = match action {
+        InspectAction::Scan(args) => catalog::inspect_scan(&library, args.limit),
+        InspectAction::Scrape { args, online } => {
+            plugin::inspect_scrape(&config.data_dir, &library, args.limit, online)
+                .await
+                .map_err(|error| error.to_string())?
+        }
+    };
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer_pretty(&mut stdout, &output).map_err(|error| error.to_string())?;
+    writeln!(stdout).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    let mut cli = CliArgs::parse();
+    if let Some(Command::Inspect { action }) = cli.command.take() {
+        return match inspect(action).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -76,7 +106,7 @@ async fn main() -> ExitCode {
         )
         .init();
 
-    let config = match config::load_from_cli(CliArgs::parse()) {
+    let config = match config::load_from_cli(cli) {
         Ok(config) => Arc::new(config),
         Err(error) => {
             eprintln!("{}", error.public_message());

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Semaphore};
@@ -455,7 +455,7 @@ async fn scrape_item(
     item_id: String,
     config: Arc<ScraperConfig>,
     mode: Option<ScrapeMode>,
-    mut cancelled: watch::Receiver<bool>,
+    cancelled: watch::Receiver<bool>,
 ) -> Option<ScrapeJobItem> {
     if *cancelled.borrow() {
         return None;
@@ -468,51 +468,33 @@ async fn scrape_item(
             warnings: Vec::new(),
         });
     }
-    for attempt in 0..=2 {
-        let (status, transient, mut warnings) = match scraper
-            .auto_scrape_game(&item_id, &config, None, mode)
-            .await
-        {
-            Ok(result) => {
-                let status = match result.status {
-                    AutoScrapeStatus::Succeeded => ScrapeItemStatus::Succeeded,
-                    AutoScrapeStatus::Unmatched => ScrapeItemStatus::Unmatched,
-                    AutoScrapeStatus::Failed => ScrapeItemStatus::Failed,
-                };
-                let mut warnings = result.warnings;
-                warnings.extend(
-                    result
-                        .applied
-                        .into_iter()
-                        .flat_map(|(_, _, applied)| applied.warnings),
-                );
-                (status, result.transient_status, warnings)
-            }
-            Err(error) => (
-                ScrapeItemStatus::Failed,
-                error.transient_status,
-                vec!["scrape failed".into()],
-            ),
-        };
-        if let Some(code) = transient {
-            warnings.push(format!("upstream HTTP {code}"));
+    let (status, warnings) = match scraper
+        .auto_scrape_game(&item_id, &config, None, mode)
+        .await
+    {
+        Ok(result) => {
+            let status = match result.status {
+                AutoScrapeStatus::Succeeded => ScrapeItemStatus::Succeeded,
+                AutoScrapeStatus::Unmatched => ScrapeItemStatus::Unmatched,
+                AutoScrapeStatus::Failed => ScrapeItemStatus::Failed,
+            };
+            let mut warnings = result.warnings;
+            warnings.extend(
+                result
+                    .applied
+                    .into_iter()
+                    .flat_map(|(_, _, applied)| applied.warnings),
+            );
+            (status, warnings)
         }
-        let item = ScrapeJobItem {
-            item_id: item_id.clone(),
-            item_title: None,
-            status,
-            warnings,
-        };
-        if transient.is_none() || attempt == 2 {
-            return Some(item);
-        }
-        tokio::select! {
-            biased;
-            _ = cancelled.wait_for(|requested| *requested) => return Some(item),
-            _ = tokio::time::sleep(Duration::from_millis(200 << attempt)) => {}
-        }
-    }
-    unreachable!("the last attempt returns the result")
+        Err(error) => (ScrapeItemStatus::Failed, vec![error.message]),
+    };
+    Some(ScrapeJobItem {
+        item_id,
+        item_title: None,
+        status,
+        warnings,
+    })
 }
 
 #[cfg(test)]
@@ -520,6 +502,7 @@ mod tests {
     use super::*;
     use crate::catalog;
     use std::sync::RwLock;
+    use std::time::Duration;
 
     async fn wait_until(
         jobs: &ScrapeJobManager,

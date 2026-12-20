@@ -371,6 +371,8 @@ pub struct GameComponent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScanPreviewItem {
+    #[serde(skip)]
+    pub root_path: PathBuf,
     pub relative_path: String,
     pub folder_name: String,
     pub category_path: Vec<String>,
@@ -578,9 +580,88 @@ pub fn preview_library_scan(
     }
 }
 
+pub(crate) fn hash_name(name: &str) -> bool {
+    matches!(name.len(), 32 | 40 | 64) && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub fn inspect_scan(library: &LibraryConfig, limit: usize) -> serde_json::Value {
+    let start = Instant::now();
+    let preview = preview_library_scan(&library.paths, &library.scan, usize::MAX);
+    let mut errors = preview.errors;
+    let mut component_counts = BTreeMap::new();
+    let mut suspects = BTreeMap::from([("package_name", 0), ("numeric", 0), ("hash", 0)]);
+    let mut items = Vec::new();
+    let component_layout =
+        library.scan.use_standard_package_layout || !library.scan.component_subdirs.is_empty();
+    for (index, item) in preview.items.into_iter().enumerate() {
+        let name = item.folder_name.to_lowercase();
+        if standard_component_kind(&name).is_some() {
+            *suspects.get_mut("package_name").unwrap() += 1;
+        }
+        if !name.is_empty() && name.chars().all(char::is_numeric) {
+            *suspects.get_mut("numeric").unwrap() += 1;
+        }
+        if hash_name(&name) {
+            *suspects.get_mut("hash").unwrap() += 1;
+        }
+        let mut count_component = |kind: Option<&str>| {
+            *component_counts
+                .entry(kind.unwrap_or("custom").to_owned())
+                .or_insert(0) += 1;
+        };
+        if index < limit {
+            let id = compute_item_id(&library.id, &item.root_path);
+            let (_, file_count, components) =
+                measure_directory(&item.root_path, library, &id, &mut errors);
+            for component in &components {
+                count_component(component.kind.as_deref());
+            }
+            items.push(serde_json::json!({
+                "folder_name": item.folder_name,
+                "category_path": item.category_path,
+                "root_path": item.root_path,
+                "matched_by": item.matched_by,
+                "components": components,
+                "file_count": file_count,
+            }));
+        } else if component_layout {
+            let id = compute_item_id(&library.id, &item.root_path);
+            for entry in read_entries(&item.root_path, &library.id, Some(&id), &mut errors) {
+                let kind = entry
+                    .and_then(|entry| Ok(entry.file_type()?.is_dir().then(|| entry.file_name())));
+                match kind {
+                    Ok(Some(name)) => {
+                        if let Some(kind) =
+                            component_kind(&library.scan, &name.to_string_lossy().to_lowercase())
+                        {
+                            count_component(kind);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        errors.push(scan_error(&library.id, Some(&id), &item.root_path, error))
+                    }
+                }
+            }
+        }
+    }
+    errors.sort_unstable();
+    serde_json::json!({
+        "library": library.id,
+        "use_standard_package_layout": library.scan.use_standard_package_layout,
+        "total": preview.total_games,
+        "ignored_count": preview.ignored_count,
+        "duration_ms": start.elapsed().as_millis(),
+        "component_counts": component_counts,
+        "suspect_counts": suspects,
+        "truncated": preview.total_games > items.len(),
+        "items": items,
+        "scan_errors": errors,
+    })
+}
+
 struct DiscoveredGame {
     id: String,
-    root_path: PathBuf,
     item: ScanPreviewItem,
 }
 
@@ -753,8 +834,8 @@ impl Discovery<'_> {
                 if self.seen_ids.insert(id.clone()) {
                     emit(DiscoveredGame {
                         id,
-                        root_path: path,
                         item: ScanPreviewItem {
+                            root_path: path,
                             relative_path,
                             folder_name,
                             category_path: category.clone(),
@@ -990,7 +1071,7 @@ fn classify_directory(
     }
 }
 
-fn component_kind(scan: &ScanConfig, name: &str) -> Option<Option<&'static str>> {
+fn standard_component_kind(name: &str) -> Option<&'static str> {
     const STANDARD: &[&str] = &[
         "base",
         "dlc",
@@ -1005,8 +1086,12 @@ fn component_kind(scan: &ScanConfig, name: &str) -> Option<Option<&'static str>>
         "soundtrack",
         "ost",
     ];
+    STANDARD.iter().copied().find(|slot| *slot == name)
+}
+
+fn component_kind(scan: &ScanConfig, name: &str) -> Option<Option<&'static str>> {
     if scan.use_standard_package_layout {
-        if let Some(slot) = STANDARD.iter().copied().find(|slot| *slot == name) {
+        if let Some(slot) = standard_component_kind(name) {
             return Some(Some(slot));
         }
     }
@@ -1246,11 +1331,8 @@ fn scan_game(
     data_dir: &Path,
     scan_errors: &mut Vec<ScanError>,
 ) -> GameRecord {
-    let DiscoveredGame {
-        id,
-        root_path,
-        item,
-    } = found;
+    let DiscoveredGame { id, item } = found;
+    let root_path = item.root_path;
     let (size_bytes, file_count, components) =
         measure_directory(&root_path, library, &id, scan_errors);
     let mut game = GameRecord {
@@ -1504,6 +1586,42 @@ pub fn format_utc(time: SystemTime) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn scan_inspection_counts_components_and_suspects_past_the_display_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_fixture(root, "Vendor/011603/base/game.exe", b"game");
+        write_fixture(root, "Vendor/Patch Game/archive/files.zip", b"archive");
+        write_fixture(root, "Vendor/Extras/manual/guide.pdf", b"guide");
+        let library = library("gal", &[root]);
+        let config = LibraryConfig {
+            scan: ScanConfig {
+                mode: ScanMode::Auto,
+                use_standard_package_layout: true,
+                force_category_paths: vec!["Vendor".into()],
+                ..Default::default()
+            },
+            ..library
+        };
+        let report = inspect_scan(&config, 1);
+        assert_eq!(report["total"], 3);
+        assert_eq!(report["truncated"], true);
+        assert_eq!(
+            report["component_counts"],
+            serde_json::json!({"base": 1, "archive": 1, "manual": 1})
+        );
+        assert_eq!(report["suspect_counts"]["numeric"], 1);
+        assert_eq!(report["suspect_counts"]["package_name"], 1);
+        assert_eq!(report["items"][0]["folder_name"], "011603");
+        assert_eq!(
+            report["items"][0]["category_path"],
+            serde_json::json!(["Vendor"])
+        );
+        assert_eq!(report["items"][0]["file_count"], 1);
+        assert_eq!(report["items"][0]["components"][0]["kind"], "base");
+        assert_eq!(report["scan_errors"], serde_json::json!([]));
+    }
+
     fn library(id: &str, paths: &[&Path]) -> LibraryConfig {
         LibraryConfig {
             id: id.into(),
@@ -1555,6 +1673,7 @@ mod tests {
             assert_eq!(
                 result.items,
                 [ScanPreviewItem {
+                    root_path: root.join("Game"),
                     relative_path: "Game".into(),
                     folder_name: "Game".into(),
                     category_path: vec![],
@@ -1576,6 +1695,7 @@ mod tests {
         assert_eq!(
             result.items,
             [ScanPreviewItem {
+                root_path: root.join("Genre/Game2"),
                 relative_path: "Genre/Game2".into(),
                 folder_name: "Game2".into(),
                 category_path: vec!["Genre".into()],

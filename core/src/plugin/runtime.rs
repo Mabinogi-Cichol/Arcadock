@@ -80,6 +80,7 @@ pub struct PluginRuntime {
     script: String,
     pub(super) http: PluginHttpClient,
     secret_keys: Vec<String>,
+    proxy_secret: Option<String>,
     timeout: Duration,
 }
 
@@ -99,6 +100,10 @@ impl PluginRuntime {
                 .filter(|setting| setting.kind == PluginSettingType::Secret)
                 .map(|setting| setting.key.clone())
                 .collect(),
+            proxy_secret: url::Url::parse(&network.proxy_url)
+                .ok()
+                .and_then(|url| url.password().map(str::to_owned))
+                .filter(|password| !password.is_empty()),
             timeout: HOOK_TIMEOUT,
         })
     }
@@ -107,8 +112,8 @@ impl PluginRuntime {
         &self,
         ctx: &PluginContext,
         query: &str,
-    ) -> mlua::Result<Vec<SearchCandidate>> {
-        self.call("search", ctx, Some(&query)).await
+    ) -> Result<Vec<SearchCandidate>, String> {
+        self.call_diagnosed("search", ctx, &query).await
     }
 
     pub(super) async fn validate_script(&self) -> mlua::Result<()> {
@@ -138,12 +143,50 @@ impl PluginRuntime {
         &self,
         ctx: &PluginContext,
         request: &FetchRequest,
-    ) -> mlua::Result<ScrapePayload> {
-        self.call("fetch", ctx, Some(request)).await
+    ) -> Result<ScrapePayload, String> {
+        self.call_diagnosed("fetch", ctx, request).await
     }
 
     pub async fn call_test(&self, ctx: &PluginContext) -> mlua::Result<PluginTestResult> {
         self.call("test", ctx, None::<&()>).await
+    }
+
+    async fn call_diagnosed<A: Serialize, R: DeserializeOwned + Serialize>(
+        &self,
+        hook: &str,
+        ctx: &PluginContext,
+        arg: &A,
+    ) -> Result<R, String> {
+        let start = Instant::now();
+        self.http.take_error_status();
+        let result = self.call(hook, ctx, Some(arg)).await;
+        let status = self.http.take_error_status();
+        result.map_err(|error| {
+            let mut error = error.to_string();
+            if let Some(password) = &self.proxy_secret {
+                error = error.replace(password, "[redacted]");
+            }
+            let reason = redact_urls(error.lines().next().unwrap_or_default());
+            let category = if error.contains("timed out") {
+                "timeout".to_owned()
+            } else if let Some(status) = status {
+                format!("HTTP {status}")
+            } else if reason.contains("plugin HTTP connection failed") {
+                "network".to_owned()
+            } else if reason.contains("plugin HTTP request failed")
+                || reason.contains("cannot read HTTP response body")
+            {
+                "HTTP transport".to_owned()
+            } else {
+                "Lua error".to_owned()
+            };
+            format!(
+                "{} {hook} {category} ({} ms): {reason}",
+                self.plugin_id,
+                start.elapsed().as_millis(),
+                reason = reason.chars().take(240).collect::<String>(),
+            )
+        })
     }
 
     async fn call<A: Serialize, R: DeserializeOwned + Serialize>(
@@ -327,6 +370,20 @@ impl PluginRuntime {
     }
 }
 
+fn redact_urls(message: &str) -> String {
+    message
+        .split_whitespace()
+        .map(|word| {
+            if word.contains("://") || word.contains('?') && word.contains('=') {
+                "[redacted URL]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 async fn run_function<R: mlua::FromLuaMulti>(
     lua: &Lua,
     function: Function,
@@ -369,7 +426,19 @@ async fn lua_request(
     url: &str,
     opts: LuaHttpOptions,
 ) -> mlua::Result<Table> {
-    let response = match client.send_request(method, url, opts.options).await {
+    let budget = opts
+        .options
+        .timeout_secs
+        .filter(|seconds| opts.allow_error && (1..=60).contains(seconds));
+    let request = client.send_request(method, url, opts.options);
+    let result = if let Some(seconds) = budget {
+        tokio::time::timeout(Duration::from_secs(seconds), request)
+            .await
+            .unwrap_or(Err("plugin HTTP request timed out"))
+    } else {
+        request.await
+    };
+    let response = match result {
         Ok(response) => response,
         Err(reason) if opts.allow_error => {
             let table = lua.create_table()?;
@@ -535,6 +604,37 @@ fn decode_entities(mut input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn hook_errors_retain_provider_stage_and_status_without_credentials() {
+        let manifest =
+            PluginManifest::parse(include_str!("../../../plugins/steam/plugin.toml"), None)
+                .unwrap();
+        let mut runtime = PluginRuntime::new(
+            &manifest,
+            r#"return { search = function(ctx)
+                arcadock.http.get("https://store.steampowered.com/search")
+                error(ctx.settings.steamgriddb_api_key .. " proxy-secret https://example.com/?token=query-secret")
+            end }"#.into(),
+            &NetworkSettings { proxy_url: "http://user:proxy-secret@example.com".into(), ..Default::default() },
+        ).unwrap();
+        runtime.http.mock = Some(|_, _, _| {
+            Ok(super::super::http::HttpResponse {
+                status: 401,
+                headers: Default::default(),
+                body: Vec::new(),
+            })
+        });
+        let ctx = PluginContext {
+            settings: BTreeMap::from([("steamgriddb_api_key".into(), "api-secret".into())]),
+            ..PluginContext::default()
+        };
+        let error = runtime.call_search(&ctx, "Example").await.unwrap_err();
+        assert!(error.contains("steam search HTTP 401 ("));
+        assert!(error.contains(" ms)"));
+        assert!(error.contains("[redacted]"));
+        assert!(!error.contains("secret"));
+    }
 
     fn runtime(script: &str) -> PluginRuntime {
         let manifest =

@@ -16,66 +16,143 @@ use super::ScraperManager;
 
 pub const DEFAULT_MATCH_THRESHOLD: f64 = 0.72;
 
-pub fn clean_search_query(folder_name: &str) -> String {
+fn clean_search_query(folder_name: &str) -> String {
     let normalized = folder_name
         .split(|ch: char| ch.is_whitespace() || ch == '_')
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    let mut name = normalized.as_str();
+    let mut title = normalized.as_str();
     loop {
-        let suffix = if name.ends_with(')') {
-            name.rsplit_once('(')
-                .map(|(prefix, rest)| (prefix, &rest[..rest.len() - 1]))
-        } else if name.ends_with(']') {
-            name.rsplit_once('[')
-                .map(|(prefix, rest)| (prefix, &rest[..rest.len() - 1]))
+        let leading =
+            edge_block_end(title.char_indices(), false).map(|offset| title[offset..].trim_start());
+        let trailing = edge_block_end(title.char_indices().rev(), true)
+            .map(|offset| title[..offset].trim_end());
+        if let Some(core) = leading
+            .into_iter()
+            .chain(trailing)
+            .find(|core| title_letters(core) >= 2)
+            .or_else(|| without_format_suffix(title))
+        {
+            title = core;
         } else {
-            let (prefix, word) = name.rsplit_once(' ').unwrap_or(("", name));
-            if word.bytes().all(|ch| ch.is_ascii_digit()) {
-                let (base, label) = prefix.rsplit_once(' ').unwrap_or(("", prefix));
-                if label.eq_ignore_ascii_case("build") || label.eq_ignore_ascii_case("version") {
-                    name = base.trim_end();
-                    continue;
-                }
-            }
-            Some((prefix, word))
-        };
-        match suffix {
-            Some((prefix, suffix)) if release_suffix(suffix) => name = prefix.trim_end(),
-            _ => break,
+            return title.to_owned();
         }
-    }
-    if name.is_empty() {
-        folder_name.to_owned()
-    } else {
-        name.to_owned()
     }
 }
 
-fn release_suffix(suffix: &str) -> bool {
-    let suffix = suffix.to_ascii_lowercase();
-    if matches!(
-        suffix.as_str(),
-        "portable" | "repack" | "release" | "gog" | "steam"
-    ) {
-        return true;
+pub(super) fn title_letters(title: &str) -> usize {
+    title
+        .chars()
+        .filter(|ch| ch.is_alphabetic() && !ch.is_numeric())
+        .count()
+}
+
+fn edge_block_end(mut chars: impl Iterator<Item = (usize, char)>, reverse: bool) -> Option<usize> {
+    let brackets = |ch| match ch {
+        '(' | ')' => Some(('(', ')')),
+        '[' | ']' => Some(('[', ']')),
+        '（' | '）' => Some(('（', '）')),
+        '【' | '】' => Some(('【', '】')),
+        _ => None,
+    };
+    let pair = |(open, close)| {
+        if reverse {
+            (close, open)
+        } else {
+            (open, close)
+        }
+    };
+    let first = chars.next()?.1;
+    let (open, close) = pair(brackets(first)?);
+    if first != open {
+        return None;
     }
-    let version = suffix
-        .strip_prefix("v.")
-        .or_else(|| suffix.strip_prefix("version "))
-        .or_else(|| suffix.strip_prefix("build "))
-        .or_else(|| suffix.strip_prefix('v'))
-        .unwrap_or(&suffix);
-    let mut numbers = version.split(['.', '-', '/']);
-    let first = numbers.next().unwrap_or_default();
-    let parts: Vec<_> = numbers.collect();
-    let digits = |part: &str| !part.is_empty() && part.bytes().all(|ch| ch.is_ascii_digit());
-    digits(first)
-        && parts.iter().all(|part| digits(part))
-        && (version != suffix
-            || (version.contains('.') && !parts.is_empty())
-            || (first.len() == 4 && parts.len() == 2))
+    let mut expected = vec![close];
+    for (offset, ch) in chars {
+        if let Some((open, close)) = brackets(ch).map(pair) {
+            if ch == open {
+                expected.push(close);
+            } else if expected.pop() != Some(ch) {
+                return None;
+            } else if expected.is_empty() {
+                return Some(if reverse {
+                    offset
+                } else {
+                    offset + ch.len_utf8()
+                });
+            }
+        }
+    }
+    None
+}
+
+fn without_format_suffix(title: &str) -> Option<&str> {
+    let (prefix, word) = title.rsplit_once(' ')?;
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let version = |part: &str| part.split('.').all(digits);
+
+    let label_end = word.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let (label, number) = word.split_at(label_end);
+    if (label.len() == 2 && number.len() >= 5 && digits(number))
+        || (["v", "ver", "version"]
+            .iter()
+            .any(|part| label.eq_ignore_ascii_case(part))
+            && version(number))
+    {
+        return Some(prefix);
+    }
+
+    let (core, label) = prefix.rsplit_once(' ')?;
+    ((label.eq_ignore_ascii_case("version") && version(word))
+        || (label.eq_ignore_ascii_case("build") && digits(word)))
+    .then_some(core)
+}
+
+pub(super) fn build_search_queries(folder_name: &str) -> Vec<String> {
+    let title = clean_search_query(folder_name);
+    let valid = |query: &str| title_letters(query) > 0 && !catalog::hash_name(query);
+    if !valid(&title) {
+        return Vec::new();
+    }
+
+    let mut queries = Vec::<String>::new();
+    let mut push_query = |query: &str| {
+        if valid(query) && !queries.iter().any(|seen| seen.eq_ignore_ascii_case(query)) {
+            queries.push(query.to_owned());
+        }
+    };
+    push_query(&title);
+    if let Some((main, _)) = title.split_once(" + ") {
+        push_query(main);
+    }
+    if let Some((offset, delimiter)) = title
+        .char_indices()
+        .find(|(_, ch)| matches!(ch, '～' | '~'))
+    {
+        let main = title[..offset].trim_end();
+        let subtitle = &title[offset + delimiter.len_utf8()..];
+        if title_letters(main) >= 3
+            && subtitle.match_indices(delimiter).any(|(offset, _)| {
+                let tail = &subtitle[offset + delimiter.len_utf8()..];
+                !subtitle[..offset].trim().is_empty()
+                    && (tail.is_empty() || tail.starts_with(char::is_whitespace))
+            })
+        {
+            push_query(main);
+        }
+    }
+
+    let original = folder_name.trim();
+    if original.contains('_')
+        && original
+            .split(|ch: char| ch.is_whitespace() || ch == '_')
+            .filter(|part| !part.is_empty())
+            .eq(title.split_whitespace())
+    {
+        push_query(original);
+    }
+    queries
 }
 
 pub fn match_score(query: &str, candidate_title: &str) -> f64 {
@@ -434,21 +511,87 @@ mod tests {
     use std::sync::{Arc, RwLock};
 
     #[test]
-    fn cleans_release_suffixes_and_measures_title_similarity() {
+    fn cleans_structural_metadata_and_format_suffixes() {
         for (folder, query) in [
-            ("RPG__World (v1.0.9) [Build 12345] Portable", "RPG World"),
+            (
+                "(18禁ゲーム) [140926] [エレクトリップ] 标题 (iso+rr)",
+                "标题",
+            ),
+            ("【(tag)】 Full__Title [(nested)]", "Full Title"),
+            ("Maggot baits（マゴット ベイツ）", "Maggot baits"),
             ("Game v2.3.1 (2025-09-10)", "Game"),
+            ("Game v1.0", "Game"),
+            ("Game Ver1.0", "Game"),
+            ("Game Version 1.0", "Game"),
             ("Game Build 1200", "Game"),
-            ("Final Fantasy VII (Remake)", "Final Fantasy VII (Remake)"),
-            ("[Build 12345]", "[Build 12345]"),
+            ("Game ZZ12345", "Game"),
+            ("Game Z12345", "Game Z12345"),
+            ("Game 2", "Game 2"),
+            ("[Title]", "[Title]"),
+            ("【(Title)】", "【(Title)】"),
+            ("[Tag] X", "[Tag] X"),
+            ("X（注記）", "X（注記）"),
+            ("Game [broken)", "Game [broken)"),
+            ("Game (Part) Story", "Game (Part) Story"),
         ] {
-            assert_eq!(clean_search_query(folder), query);
+            assert_eq!(clean_search_query(folder), query, "{folder}");
         }
         assert_eq!(match_score("HADES II", "Hades-II!"), 1.0);
         assert_eq!(match_score("空の軌跡", "空の軌跡！"), 1.0);
         assert_eq!(match_score("!!!", ""), 0.0);
         assert!(match_score("Ever 17", "Ever 18") >= DEFAULT_MATCH_THRESHOLD);
         assert!(match_score("Hades II", "Ever17") < DEFAULT_MATCH_THRESHOLD);
+    }
+
+    #[test]
+    fn plans_queries_from_title_structure() {
+        for (folder, expected) in [
+            ("A + B", vec!["A + B", "A"]),
+            (
+                "主标题～副标题～ 任意未知后缀",
+                vec!["主标题～副标题～ 任意未知后缀", "主标题"],
+            ),
+            (
+                "Game ~A Story~ Extra + Add-on",
+                vec![
+                    "Game ~A Story~ Extra + Add-on",
+                    "Game ~A Story~ Extra",
+                    "Game",
+                ],
+            ),
+            ("Game ~A Story~", vec!["Game ~A Story~", "Game"]),
+            ("Game ~A Story", vec!["Game ~A Story"]),
+            ("A～A Story～", vec!["A～A Story～"]),
+            ("A12～A Story～", vec!["A12～A Story～"]),
+            (
+                "Game_Name ~A Story~",
+                vec!["Game Name ~A Story~", "Game Name", "Game_Name ~A Story~"],
+            ),
+            (
+                "Game ~Story~ + Extra",
+                vec!["Game ~Story~ + Extra", "Game ~Story~", "Game"],
+            ),
+            ("Game__Name [tag]", vec!["Game Name"]),
+            ("Maggot baits（マゴット ベイツ）", vec!["Maggot baits"]),
+            ("[Title]", vec!["[Title]"]),
+            ("v24653", vec!["v24653"]),
+            ("patch", vec!["patch"]),
+            ("安装介质", vec!["安装介质"]),
+        ] {
+            assert_eq!(build_search_queries(folder), expected, "{folder}");
+        }
+        for folder in [
+            "",
+            "011603",
+            "１２３",
+            "[140926] !!!",
+            "Ⅻ",
+            "7c71272b5171acf4c4d5342d1c73d8b9",
+            &"ab".repeat(20),
+            &"ab".repeat(32),
+        ] {
+            assert!(build_search_queries(folder).is_empty(), "{folder}");
+        }
     }
 
     fn image_mock(

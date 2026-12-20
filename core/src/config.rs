@@ -6,7 +6,7 @@ use std::io;
 use std::net::{AddrParseError, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
 #[derive(Parser, Default)]
@@ -21,6 +21,118 @@ pub struct CliArgs {
     pub listen: Option<String>,
     #[arg(long, env = "ARCADOCK_ADMIN_TOKEN", hide_env_values = true)]
     pub admin_token: Option<String>,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Inspect a library from its TOML configuration without opening the database.
+    Inspect {
+        #[command(subcommand)]
+        action: InspectAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum InspectAction {
+    /// Preview discovered games and their package components.
+    Scan(InspectArgs),
+    /// Preview scraper queries and optionally run provider searches.
+    Scrape {
+        #[command(flatten)]
+        args: InspectArgs,
+        #[arg(long)]
+        online: bool,
+    },
+}
+
+#[derive(Args)]
+pub struct InspectArgs {
+    #[arg(long)]
+    pub config: PathBuf,
+    #[arg(long)]
+    pub library: String,
+    /// Maximum number of entries to display or search online.
+    #[arg(long, default_value_t = 20)]
+    pub limit: usize,
+    #[arg(long)]
+    pub use_standard_layout: bool,
+}
+
+pub fn load_inspect_library(args: &InspectArgs) -> Result<(AppConfig, LibraryConfig), String> {
+    let config = load_from_cli(CliArgs {
+        config: Some(args.config.clone()),
+        ..CliArgs::default()
+    })
+    .map_err(|error| error.public_message())?;
+    let mut library = config
+        .seed_libraries()
+        .map_err(|error| error.public_message())?
+        .into_iter()
+        .find(|library| library.id == args.library)
+        .ok_or_else(|| format!("unknown library {:?} in TOML", args.library))?;
+    if args.use_standard_layout {
+        library.scan.use_standard_package_layout = true;
+    }
+    Ok((config, library))
+}
+
+#[cfg(test)]
+#[test]
+fn parses_read_only_inspect_arguments() {
+    let cli = CliArgs::try_parse_from([
+        "arcadock",
+        "inspect",
+        "scan",
+        "--config",
+        "test.toml",
+        "--library",
+        "gal",
+        "--limit",
+        "0",
+        "--use-standard-layout",
+    ])
+    .unwrap();
+    let Some(Command::Inspect {
+        action: InspectAction::Scan(args),
+    }) = cli.command
+    else {
+        panic!("expected inspect scan");
+    };
+    assert_eq!(args.config, Path::new("test.toml"));
+    assert_eq!(args.library, "gal");
+    assert_eq!(args.limit, 0);
+    assert!(args.use_standard_layout);
+
+    for online in [false, true] {
+        let mut argv = vec![
+            "arcadock",
+            "inspect",
+            "scrape",
+            "--config",
+            "test.toml",
+            "--library",
+            "gal",
+        ];
+        if online {
+            argv.push("--online");
+        }
+        let Some(Command::Inspect {
+            action:
+                InspectAction::Scrape {
+                    args,
+                    online: parsed,
+                },
+        }) = CliArgs::try_parse_from(argv).unwrap().command
+        else {
+            panic!("expected inspect scrape");
+        };
+        assert_eq!(parsed, online);
+        assert_eq!(args.limit, 20);
+        assert!(!args.use_standard_layout);
+    }
+    assert!(CliArgs::try_parse_from(["arcadock", "inspect", "scan", "--library", "gal"]).is_err());
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -839,6 +951,7 @@ paths = ["indie"]
             admin_token: Some(" \t".into()),
             data_dir: Some("  ".into()),
             listen: Some("  ".into()),
+            command: None,
         })
         .unwrap();
         assert_eq!(config.admin_token, None);
