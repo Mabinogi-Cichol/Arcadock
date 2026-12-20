@@ -1,0 +1,54 @@
+api_version = 1
+id = "vndb"
+name = "VNDB"
+version = "1.0.0"
+description = "使用 VNDB 获取视觉小说元数据、封面与截图。"
+author = "Arcadock"
+capabilities = ["metadata", "artwork"]
+external_id_key = "vndb"
+allowed_hosts = ["api.vndb.org", "t.vndb.org"]
+
+[[settings]]
+key = "title_lang"
+label = "展示标题语言"
+type = "select"
+default = "zh-Hans"
+options = [
+  { value = "zh-Hans", label = "简体中文" },
+  { value = "zh-Hant", label = "繁體中文" },
+  { value = "ja", label = "日本語" },
+  { value = "en", label = "English" },
+]
+
+[[settings]]
+key = "max_sexual_level"
+label = "图片性内容分级上限"
+type = "select"
+default = "2"
+options = [
+  { value = "0", label = "全年龄" },
+  { value = "1", label = "轻度" },
+  { value = "2", label = "全部" },
+]
+
+[[settings]]
+key = "max_violence_level"
+label = "图片暴力分级上限"
+type = "select"
+default = "1"
+options = [
+  { value = "0", label = "无" },
+  { value = "1", label = "轻度" },
+  { value = "2", label = "全部" },
+]
+
+[[settings]]
+key = "tag_spoiler_level"
+label = "标签剧透等级上限"
+type = "select"
+default = "0"
+options = [
+  { value = "0", label = "无剧透" },
+  { value = "1", label = "轻度剧透" },
+  { value = "2", label = "全部" },
+]

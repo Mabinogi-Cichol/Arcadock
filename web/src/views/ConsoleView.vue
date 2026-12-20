@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, type AdminLibrary, type AdminLibraryPath, type AdminUser } from '../api'
+import {
+  api, type AdminLibrary, type AdminLibraryPath, type AdminUser, type PluginInfo, type PluginNetworkSettings,
+  type PluginReport, type ScrapeItemStatus, type ScrapeJob, type ScrapeJobDetail,
+} from '../api'
 import { auth } from '../state/auth'
 import { catalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
 import { formatSize, formatTime } from '../utils/format'
 import LibraryCover from '../components/LibraryCover.vue'
+import LibraryScrapeDialog from '../components/LibraryScrapeDialog.vue'
 import LibraryEditorDialog from '../components/LibraryEditorDialog.vue'
 import LibraryImageDialog from '../components/LibraryImageDialog.vue'
 import UserEditorDialog from '../components/UserEditorDialog.vue'
@@ -15,15 +19,229 @@ import FluentIcon from '../components/FluentIcon.vue'
 const route = useRoute()
 const router = useRouter()
 
-const tab = computed<'overview' | 'libraries' | 'users'>(() => {
+const tab = computed<'overview' | 'libraries' | 'users' | 'plugins'>(() => {
   if (route.query.tab === 'libraries') return 'libraries'
   if (route.query.tab === 'users') return 'users'
+  if (route.query.tab === 'plugins') return 'plugins'
   return 'overview'
 })
 
 const libraries = ref<AdminLibrary[]>([])
 const users = ref<AdminUser[]>([])
 const usersLoaded = ref(false)
+const scrapingLibrary = ref<AdminLibrary | null>(null)
+const pluginReport = ref<PluginReport | null>(null)
+const pluginError = ref('')
+const pluginLoading = ref(false)
+const togglingPluginIds = ref<string[]>([])
+const networkDialogOpen = ref(false)
+const network = ref<PluginNetworkSettings | null>(null)
+const proxyInput = ref('')
+const clearProxy = ref(false)
+const timeout = ref<number | string>(15)
+const networkBusy = ref(false)
+const networkError = ref('')
+const pluginSources = { builtin: '内置', external: '外置' }
+const pluginCapabilities = { metadata: '元数据', artwork: '艺术图' }
+
+function setNetwork(settings: PluginNetworkSettings) {
+  network.value = settings
+  proxyInput.value = ''
+  clearProxy.value = false
+  timeout.value = settings.request_timeout_secs
+}
+
+function openNetworkDialog() {
+  if (network.value) {
+    setNetwork(network.value)
+  }
+  networkError.value = ''
+  networkDialogOpen.value = true
+}
+
+function closeNetworkDialog() {
+  if (networkBusy.value) return
+  networkDialogOpen.value = false
+  networkError.value = ''
+}
+
+async function loadPlugins(reload = false) {
+  if (pluginLoading.value || togglingPluginIds.value.length) return
+  pluginLoading.value = true
+  pluginError.value = ''
+  try {
+    if (reload) {
+      pluginReport.value = await api.reloadPlugins()
+      toast('插件已重新加载')
+    } else {
+      const data = await api.getPlugins()
+      pluginReport.value = data
+      setNetwork(data.network)
+    }
+  } catch {
+    pluginError.value = reload ? '重新加载插件失败，请重试。' : '无法读取插件配置，请重试。'
+  } finally {
+    pluginLoading.value = false
+  }
+}
+
+async function saveNetwork() {
+  if (!network.value || networkBusy.value) return
+  networkError.value = ''
+  const proxy = clearProxy.value ? '' : proxyInput.value.trim()
+  const seconds = Number(timeout.value)
+  if (!Number.isInteger(seconds) || seconds < 3 || seconds > 60) {
+    networkError.value = '请求超时必须为 3～60 秒之间的整数。'
+    return
+  }
+  if (!clearProxy.value && network.value.proxy_url && !proxy) {
+    networkError.value = '请输入完整代理地址，或勾选清空代理。'
+    return
+  }
+  if (proxy) {
+    const url = URL.canParse(proxy) ? new URL(proxy) : null
+    if (!url?.hostname || !/^(https?|socks5h?):$/.test(url.protocol)) {
+      networkError.value = '请输入有效的 HTTP、HTTPS 或 SOCKS5 代理地址。'
+      return
+    }
+  }
+  networkBusy.value = true
+  try {
+    const data = await api.updatePluginSettings({ proxy_url: proxy, request_timeout_secs: seconds })
+    setNetwork(data.network)
+    networkDialogOpen.value = false
+    toast('网络配置已保存')
+  } catch {
+    networkError.value = '无法保存网络配置，请检查代理地址和超时设置。'
+  } finally {
+    networkBusy.value = false
+  }
+}
+
+async function setPluginEnabled(plugin: PluginInfo, enabled: boolean) {
+  const id = plugin.manifest.id
+  if (togglingPluginIds.value.includes(id) || pluginLoading.value) return
+  togglingPluginIds.value = [...togglingPluginIds.value, id]
+  pluginError.value = ''
+  try {
+    const data = await api.updatePlugin(id, { enabled })
+    plugin.settings = data.settings
+    toast(enabled ? '插件已启用' : '插件已停用')
+  } catch {
+    pluginError.value = `无法更新插件「${plugin.manifest.name}」的启停状态，请重试。`
+  } finally {
+    togglingPluginIds.value = togglingPluginIds.value.filter(item => item !== id)
+  }
+}
+
+function togglePlugin(plugin: PluginInfo, event: Event) {
+  const control = event.target as HTMLInputElement
+  control.checked = plugin.settings.enabled
+  void setPluginEnabled(plugin, !plugin.settings.enabled)
+}
+
+const itemStatuses = { succeeded: '成功', skipped: '跳过', unmatched: '未匹配', failed: '失败' }
+const jobs = ref<ScrapeJob[]>([])
+const jobDetails = ref<Record<string, ScrapeJobDetail>>({})
+const cancelling = ref<string[]>([])
+const jobsLoading = ref(false)
+const jobsError = ref('')
+let jobTimer: number | undefined
+let disposed = false
+
+function isActiveJob(job: ScrapeJob) {
+  return job.status === 'queued' || job.status === 'running'
+}
+
+interface LibraryJobView {
+  job: ScrapeJob
+  detail?: ScrapeJobDetail
+  counts: Record<ScrapeItemStatus, number>
+  percent: number
+  active: boolean
+}
+
+const jobRows = computed(() => jobs.value.map(job => {
+  const detail = jobDetails.value[job.id]
+  const counts: Record<ScrapeItemStatus, number> = { succeeded: 0, skipped: 0, unmatched: 0, failed: 0 }
+  for (const item of detail?.items ?? []) counts[item.status]++
+  return { job, detail, counts }
+}).sort((a, b) => Number(isActiveJob(b.job)) - Number(isActiveJob(a.job))))
+
+const latestJobByLibrary = computed<Record<string, LibraryJobView>>(() => {
+  const map: Record<string, LibraryJobView> = {}
+  for (const row of jobRows.value) {
+    if (map[row.job.library_id]) continue
+    const percent = row.job.total > 0
+      ? Math.min(100, Math.round((row.job.processed / row.job.total) * 100))
+      : 0
+    map[row.job.library_id] = {
+      ...row,
+      percent,
+      active: isActiveJob(row.job),
+    }
+  }
+  return map
+})
+
+function scrapeStatusLabel(view: LibraryJobView): string {
+  if (view.job.status === 'queued') return '排队中'
+  if (view.job.status === 'running') {
+    return `刮削中 · ${view.job.processed} / ${view.job.total} (${view.percent}%)`
+  }
+  if (view.job.status === 'completed') {
+    return `最近刮削已完成 · ${view.job.processed} / ${view.job.total}`
+  }
+  if (view.job.status === 'cancelled') return `刮削已取消 · ${view.job.processed} / ${view.job.total}`
+  return `刮削失败 · ${view.job.processed} / ${view.job.total}`
+}
+
+async function loadJobs() {
+  if (disposed || tab.value !== 'libraries' || jobsLoading.value) return
+  window.clearTimeout(jobTimer)
+  jobsLoading.value = true
+  jobsError.value = ''
+  try {
+    const data = await api.listScrapeJobs()
+    const previous = jobs.value
+    const details = await Promise.allSettled(data.jobs.map(async job => {
+      const known = jobDetails.value[job.id]
+      if (known && known.status === job.status && known.processed === job.processed) return known
+      return (await api.getScrapeJob(job.id)).job
+    }))
+    if (disposed || tab.value !== 'libraries') return
+    const snapshots = details.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+    const byId = Object.fromEntries(snapshots.map(job => [job.id, job]))
+    jobs.value = data.jobs.map(job => byId[job.id] ?? job)
+    jobDetails.value = byId
+    cancelling.value = cancelling.value.filter(id => jobs.value.some(job => job.id === id && isActiveJob(job)))
+    if (details.some(result => result.status === 'rejected')) jobsError.value = '部分任务详情暂不可用。'
+    if (jobs.value.some(job => !isActiveJob(job) && previous.some(old => old.id === job.id && isActiveJob(old)))) {
+      void refreshCatalog().catch(() => toast('刮削任务已结束，游戏库摘要刷新失败。'))
+    }
+  } catch {
+    jobsError.value = '无法读取刮削任务，请重试。'
+  } finally {
+    jobsLoading.value = false
+    if (!disposed && tab.value === 'libraries' && jobs.value.some(isActiveJob)) {
+      jobTimer = window.setTimeout(loadJobs, 2000)
+    }
+  }
+}
+
+async function cancelJob(job: ScrapeJob) {
+  if (cancelling.value.includes(job.id)) return
+  cancelling.value.push(job.id)
+  try {
+    await api.cancelScrapeJob(job.id)
+    toast('已请求取消刮削任务')
+    void loadJobs()
+  } catch {
+    cancelling.value = cancelling.value.filter(id => id !== job.id)
+    toast('无法取消刮削任务，请重试。')
+  }
+}
+
 const error = ref('')
 const result = ref('')
 const busy = ref(false)
@@ -34,7 +252,6 @@ const deleting = ref<AdminLibrary | null>(null)
 const imageEditing = ref<AdminLibrary | null>(null)
 const openMenuId = ref<string | null>(null)
 const expandedPaths = ref<Set<string>>(new Set())
-const scanningIds = ref<Set<string>>(new Set())
 
 const userEditor = ref(false)
 const editingUser = ref<AdminUser | null>(null)
@@ -44,6 +261,7 @@ const deletingUser = ref<AdminUser | null>(null)
 const pageTitle = computed(() => {
   if (tab.value === 'libraries') return '游戏库管理'
   if (tab.value === 'users') return '用户管理'
+  if (tab.value === 'plugins') return '插件'
   return '系统概览'
 })
 
@@ -117,7 +335,6 @@ function healthStatus(lib: AdminLibrary): { label: string; kind: 'ok' | 'warn' }
 }
 
 function isScanning(id: string) {
-  if (scanningIds.value.has(id)) return true
   return Boolean(libraries.value.find(lib => lib.id === id)?.scanning)
 }
 
@@ -176,8 +393,15 @@ watch(
   current => {
     error.value = ''
     closeCardMenu()
-    if (current === 'libraries') loadLibraries()
-    if (current === 'users') loadUsers()
+    window.clearTimeout(jobTimer)
+    if (current === 'libraries') {
+      void loadLibraries()
+      void loadJobs()
+    }
+    if (current === 'users') void loadUsers()
+    if (current === 'plugins' && !pluginReport.value) {
+      void loadPlugins()
+    }
   },
   { immediate: true }
 )
@@ -204,6 +428,8 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  disposed = true
+  window.clearTimeout(jobTimer)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
   document.removeEventListener('keydown', onDocumentKeyDown)
 })
@@ -224,27 +450,18 @@ async function rescan() {
   }
 }
 
-async function rescanSingleLibrary(lib: AdminLibrary) {
+function openScanLibrary(lib: AdminLibrary) {
   closeCardMenu()
-  if (scanningIds.value.has(lib.id)) return
-  const next = new Set(scanningIds.value)
-  next.add(lib.id)
-  scanningIds.value = next
-  error.value = ''
+  scrapingLibrary.value = lib
+}
+
+async function onLibraryScanned() {
   try {
-    const data = await api.rescanLibrary(lib.id)
     await Promise.all([refreshCatalog(), loadLibraries()])
-    toast(
-      `「${lib.name}」扫描完成：耗时 ${data.duration_ms} ms · ${data.scan_errors.length} 条异常`
-    )
   } catch (e) {
     error.value = errorMessage(e)
-    toast(`「${lib.name}」扫描失败：${errorMessage(e)}`)
-  } finally {
-    const done = new Set(scanningIds.value)
-    done.delete(lib.id)
-    scanningIds.value = done
   }
+  void loadJobs()
 }
 
 function openCreateLibrary() {
@@ -375,6 +592,23 @@ async function removeUser() {
     <header class="page-heading console-heading">
       <h1>{{ pageTitle }}</h1>
       <div class="console-heading-actions">
+        <template v-if="tab === 'plugins'">
+          <button
+            type="button"
+            :disabled="!network || pluginLoading"
+            @click="openNetworkDialog"
+          >
+            <FluentIcon name="settings" /> 网络设置
+          </button>
+          <button
+            type="button"
+            :disabled="!pluginReport || pluginLoading || togglingPluginIds.length > 0"
+            @click="loadPlugins(true)"
+          >
+            <FluentIcon name="refresh" :class="{ spinning: pluginLoading }" />
+            {{ pluginLoading ? '正在加载…' : '重新加载插件' }}
+          </button>
+        </template>
         <button
           v-if="tab === 'libraries' && canWriteConfig"
           class="primary"
@@ -511,6 +745,11 @@ async function removeUser() {
         当前以 --repo-dir 单目录模式运行，游戏库配置为只读；仍可在此触发单库扫描与修改封面图。改用 arcadock.toml 启动后即可增删游戏库与目录。
       </div>
 
+      <p v-if="jobsError" class="notice error jobs-error-banner" role="alert">
+        <span>{{ jobsError }}</span>
+        <button type="button" :disabled="jobsLoading" @click="loadJobs">重试</button>
+      </p>
+
       <div class="library-card-grid">
         <article
           v-for="lib in libraries"
@@ -526,6 +765,17 @@ async function removeUser() {
               :preview-covers="lib.preview_covers"
               :loading="isScanning(lib.id)"
             />
+
+            <div
+              v-if="latestJobByLibrary[lib.id]?.active"
+              class="library-scrape-bar"
+              role="progressbar"
+              :aria-valuenow="latestJobByLibrary[lib.id].job.processed"
+              :aria-valuemax="latestJobByLibrary[lib.id].job.total || 1"
+              :aria-label="`${lib.name} 刮削进度`"
+            >
+              <span :style="{ width: `${latestJobByLibrary[lib.id].percent}%` }"></span>
+            </div>
 
             <span
               class="health-pill"
@@ -558,8 +808,8 @@ async function removeUser() {
                     type="button"
                     class="dropdown-item"
                     role="menuitem"
-                    :disabled="isScanning(lib.id)"
-                    @click="rescanSingleLibrary(lib)"
+                    :disabled="isScanning(lib.id) || latestJobByLibrary[lib.id]?.active"
+                    @click="openScanLibrary(lib)"
                   >
                     <span class="dropdown-item-label">
                       <FluentIcon name="refresh" :class="{ spinning: isScanning(lib.id) }" />
@@ -649,6 +899,75 @@ async function removeUser() {
               </span>
             </p>
 
+            <div class="actions">
+              <button
+                type="button"
+                :disabled="isScanning(lib.id) || latestJobByLibrary[lib.id]?.active"
+                @click="openScanLibrary(lib)"
+              >
+                <FluentIcon
+                  name="refresh"
+                  :class="{ spinning: isScanning(lib.id) || latestJobByLibrary[lib.id]?.active }"
+                />
+                <template v-if="isScanning(lib.id)">扫描中…</template>
+                <template v-else-if="latestJobByLibrary[lib.id]?.job.status === 'queued'">排队中…</template>
+                <template v-else-if="latestJobByLibrary[lib.id]?.active">
+                  刮削中（{{ latestJobByLibrary[lib.id].job.processed }}/{{ latestJobByLibrary[lib.id].job.total }}）
+                </template>
+                <template v-else>扫描游戏库</template>
+              </button>
+            </div>
+
+            <div
+              v-if="latestJobByLibrary[lib.id]"
+              class="library-scrape-status"
+              :class="{ 'is-active': latestJobByLibrary[lib.id].active }"
+            >
+              <template v-for="libJob in [latestJobByLibrary[lib.id]]" :key="libJob.job.id">
+                <div class="library-scrape-head">
+                  <div class="library-scrape-title">
+                    <strong class="small">{{ scrapeStatusLabel(libJob) }}</strong>
+                    <span class="muted small">{{ formatTime(libJob.job.created_at) }}</span>
+                  </div>
+                  <button
+                    v-if="libJob.active"
+                    type="button"
+                    class="library-scrape-cancel"
+                    :disabled="cancelling.includes(libJob.job.id)"
+                    @click="cancelJob(libJob.job)"
+                  >
+                    {{ cancelling.includes(libJob.job.id) ? '取消中…' : '取消' }}
+                  </button>
+                </div>
+
+                <progress
+                  v-if="libJob.active || libJob.job.total > 0"
+                  :value="libJob.job.processed"
+                  :max="libJob.job.total || 1"
+                  :aria-label="`${lib.name} 刮削任务进度`"
+                ></progress>
+
+                <div v-if="libJob.detail" class="library-scrape-meta small">
+                  <div class="library-scrape-counts muted">
+                    <span v-for="(label, status) in itemStatuses" :key="status">
+                      {{ label }} {{ libJob.counts[status] }}
+                    </span>
+                  </div>
+                  <details class="library-scrape-details">
+                    <summary>明细</summary>
+                    <ul v-if="libJob.detail.items.length" class="scrape-items">
+                      <li v-for="item in libJob.detail.items" :key="item.item_id">
+                        <RouterLink :to="`/games/${encodeURIComponent(item.item_id)}`">{{ item.item_id }}</RouterLink>
+                        · {{ itemStatuses[item.status] }}
+                        <div v-for="(warning, index) in item.warnings" :key="index" class="muted small">{{ warning }}</div>
+                      </li>
+                    </ul>
+                    <p v-else class="muted small">暂无已处理的游戏。</p>
+                  </details>
+                </div>
+              </template>
+            </div>
+
             <Transition name="fade-slide">
               <div v-if="expandedPaths.has(lib.id)" class="library-card-paths">
                 <div
@@ -690,6 +1009,73 @@ async function removeUser() {
           </div>
         </button>
       </div>
+    </template>
+
+    <template v-else-if="tab === 'plugins'">
+      <p v-if="pluginError" class="notice error plugin-notice" role="alert">
+        {{ pluginError }}
+        <button v-if="!pluginReport" type="button" @click="loadPlugins()">重试</button>
+      </p>
+      <p v-if="pluginLoading && !pluginReport" class="muted" role="status">正在加载插件…</p>
+
+      <section v-if="pluginReport" class="plugin-list-section" aria-label="插件列表">
+        <div v-if="pluginReport.errors.length" class="notice error plugin-notice" role="alert">
+          <strong><FluentIcon name="alert" /> {{ pluginReport.errors.length }} 个插件加载异常</strong>
+          <ul>
+            <li v-for="(issue, index) in pluginReport.errors" :key="index">
+              {{ issue.id }}（{{ pluginSources[issue.source] }}） · {{ issue.message }}
+            </li>
+          </ul>
+        </div>
+        <p v-if="!pluginReport.plugins.length" class="muted">暂无可用插件。</p>
+        <div v-else class="plugin-card-grid">
+          <article
+            v-for="plugin in pluginReport.plugins"
+            :key="plugin.manifest.id"
+            class="panel surface plugin-card"
+          >
+            <div class="plugin-card-head">
+              <div>
+                <h2 class="plugin-card-title">
+                  {{ plugin.manifest.name }}
+                  <span class="muted small">v{{ plugin.manifest.version }}</span>
+                </h2>
+                <div class="actions plugin-card-tags">
+                  <span class="chip">{{ pluginSources[plugin.source] }}</span>
+                  <span
+                    v-for="capability in plugin.manifest.capabilities"
+                    :key="capability"
+                    class="chip"
+                  >
+                    {{ pluginCapabilities[capability] }}
+                  </span>
+                </div>
+              </div>
+              <label class="scrape-check plugin-card-switch">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  :checked="plugin.settings.enabled"
+                  :disabled="togglingPluginIds.includes(plugin.manifest.id) || pluginLoading"
+                  @change="togglePlugin(plugin, $event)"
+                >
+                <span>{{ plugin.settings.enabled ? '已启用' : '已停用' }}</span>
+              </label>
+            </div>
+            <p v-if="plugin.manifest.description" class="muted small plugin-card-desc">
+              {{ plugin.manifest.description }}
+            </p>
+            <div class="actions plugin-card-footer">
+              <RouterLink
+                class="button"
+                :to="`/console/plugins/${encodeURIComponent(plugin.manifest.id)}`"
+              >
+                <FluentIcon name="settings" /> 设置
+              </RouterLink>
+            </div>
+          </article>
+        </div>
+      </section>
     </template>
 
     <template v-else>
@@ -751,6 +1137,72 @@ async function removeUser() {
 
     <p v-if="error" class="error console-error" role="alert">{{ error }}</p>
 
+    <LibraryScrapeDialog
+      v-if="scrapingLibrary"
+      :library="scrapingLibrary"
+      @close="scrapingLibrary = null"
+      @scanned="onLibraryScanned"
+    />
+
+    <div v-if="networkDialogOpen && network" class="modal-overlay" @click.self="closeNetworkDialog">
+      <section class="modal-surface" role="dialog" aria-modal="true" aria-label="通用网络设置">
+        <header class="dialog-heading">
+          <div>
+            <h2>通用网络设置</h2>
+            <p class="muted small">应用于所有需要发起外部请求的插件。</p>
+          </div>
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="关闭"
+            :disabled="networkBusy"
+            @click="closeNetworkDialog"
+          >
+            <FluentIcon name="close" />
+          </button>
+        </header>
+        <form class="scrape-settings" @submit.prevent="saveNetwork">
+          <label>
+            代理地址（可选）
+            <input
+              v-model="proxyInput"
+              type="password"
+              autocomplete="new-password"
+              spellcheck="false"
+              :disabled="networkBusy || clearProxy"
+              :placeholder="network.proxy_url ? '已配置，请输入完整地址' : 'HTTP、HTTPS 或 SOCKS5'"
+            >
+          </label>
+          <template v-if="network.proxy_url">
+            <p class="muted small">当前地址 {{ network.proxy_url }}。保存时请重新输入完整代理地址，或选择清空。</p>
+            <label class="scrape-check">
+              <input v-model="clearProxy" type="checkbox" :disabled="networkBusy">
+              <span>清空代理</span>
+            </label>
+          </template>
+          <label>
+            请求超时（秒）
+            <input
+              v-model.number="timeout"
+              type="number"
+              required
+              min="3"
+              max="60"
+              step="1"
+              :disabled="networkBusy"
+            >
+          </label>
+          <p v-if="networkError" class="error small" role="alert">{{ networkError }}</p>
+          <div class="actions end">
+            <button type="button" :disabled="networkBusy" @click="closeNetworkDialog">取消</button>
+            <button type="submit" class="primary" :disabled="networkBusy">
+              {{ networkBusy ? '正在保存…' : '保存网络配置' }}
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
+
     <LibraryEditorDialog
       v-if="editor"
       :library="editing"
@@ -806,3 +1258,149 @@ async function removeUser() {
     </div>
   </div>
 </template>
+
+<style scoped>
+.plugin-list-section,
+.scrape-panel,
+.scrape-settings,
+.scrape-job {
+  display: grid;
+  gap: 12px;
+}
+.plugin-notice {
+  margin-bottom: 16px;
+}
+.plugin-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 16px;
+}
+.plugin-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border-radius: 12px;
+  overflow-wrap: anywhere;
+}
+.plugin-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  gap: 12px;
+}
+.plugin-card-title {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+.plugin-card-tags {
+  margin-top: 8px;
+  gap: 6px;
+}
+.plugin-card-switch {
+  flex: none;
+  margin: 0;
+  cursor: pointer;
+}
+.plugin-card-desc {
+  margin: 0;
+  line-height: 1.5;
+}
+.plugin-card-footer {
+  margin-top: auto;
+  justify-content: flex-end;
+}
+.jobs-error-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.library-scrape-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+  pointer-events: none;
+}
+.library-scrape-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 220ms var(--ease-out-fast);
+}
+.library-scrape-status {
+  margin-top: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--stroke-subtle);
+  background: var(--card-fill);
+  display: grid;
+  gap: 6px;
+}
+.library-scrape-status.is-active {
+  border-color: var(--accent);
+}
+.library-scrape-head {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.library-scrape-title {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.library-scrape-cancel {
+  padding: 4px 10px;
+  font-size: 12px;
+  flex: none;
+}
+.library-scrape-status progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--accent);
+}
+.library-scrape-meta {
+  display: grid;
+  gap: 4px;
+}
+.library-scrape-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.library-scrape-details summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.library-scrape-details .scrape-items {
+  margin: 6px 0 0;
+  max-height: 180px;
+  overflow: auto;
+  padding-inline-start: 18px;
+}
+.scrape-items li + li {
+  margin-top: 4px;
+}
+.scrape-settings {
+  max-width: 660px;
+}
+.scrape-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.scrape-check input {
+  width: auto;
+  margin: 0;
+}
+</style>

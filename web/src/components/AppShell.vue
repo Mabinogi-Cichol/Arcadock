@@ -14,9 +14,10 @@ const menuOpen = ref(false)
 const menuRef = ref<HTMLElement | null>(null)
 const showChangePassword = ref(false)
 
-const isConsole = computed(() => route.path === '/console')
+const isConsole = computed(() => route.path === '/console' || route.path.startsWith('/console/'))
 const isDetailPage = computed(() => route.path.startsWith('/games/'))
 const consoleTab = computed(() => {
+  if (route.path.startsWith('/console/plugins') || route.query.tab === 'plugins') return 'plugins'
   const tab = route.query.tab
   if (tab === 'libraries') return 'libraries'
   if (tab === 'users') return 'users'
@@ -137,6 +138,12 @@ onUnmounted(() => {
             :class="{ selected: consoleTab === 'libraries' }"
           >
             <span><FluentIcon name="folder" /> 游戏库管理</span>
+          </RouterLink>
+          <RouterLink
+            :to="{ path: '/console', query: { tab: 'plugins' } }"
+            :class="{ selected: consoleTab === 'plugins' }"
+          >
+            <span><FluentIcon name="puzzle" /> 插件</span>
           </RouterLink>
           <RouterLink
             :to="{ path: '/console', query: { tab: 'users' } }"

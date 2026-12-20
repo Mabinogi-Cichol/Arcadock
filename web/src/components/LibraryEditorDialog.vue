@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { api, type AdminLibrary, type AdminLibraryPath, type ScanConfig, type ScanMode, type ScanPreviewResult } from '../api'
+import { api, defaultScraperConfig, scrapeModeLabels, type PluginInfo, type AdminLibrary, type AdminLibraryPath, type ScanConfig, type ScanMode, type ScanPreviewResult } from '../api'
 import { errorMessage } from '../state/catalog'
 import DirPickerDialog from './DirPickerDialog.vue'
 import FluentIcon from './FluentIcon.vue'
@@ -19,6 +19,44 @@ const busy = ref(false)
 const error = ref('')
 const initialScan: ScanConfig = props.library?.scan ?? { mode: 'auto' }
 const showScanRules = ref(false)
+const initialScraper = props.library?.scraper ?? { ...defaultScraperConfig, providers: ['steam', 'vndb'] }
+const scraper = ref({ ...initialScraper, providers: [...initialScraper.providers] })
+const showScraper = ref(false)
+const availablePlugins = ref<PluginInfo[] | null>(null)
+const loadingPlugins = ref(false)
+const pluginLoadFailed = ref(false)
+const pluginOptions = computed(() => {
+  const available = availablePlugins.value ?? []
+  const ids = new Set([...scraper.value.providers, ...available.map(plugin => plugin.manifest.id)])
+  return [...ids].map(id => ({ id, plugin: available.find(plugin => plugin.manifest.id === id) }))
+})
+
+async function toggleScraper() {
+  showScraper.value = !showScraper.value
+  if (!showScraper.value || loadingPlugins.value || availablePlugins.value) return
+  loadingPlugins.value = true
+  pluginLoadFailed.value = false
+  try {
+    availablePlugins.value = (await api.getPlugins()).plugins
+  } catch {
+    pluginLoadFailed.value = true
+  } finally {
+    loadingPlugins.value = false
+  }
+}
+
+function toggleProvider(id: string) {
+  const providers = scraper.value.providers
+  const index = providers.indexOf(id)
+  if (index < 0) providers.push(id)
+  else if (providers.length > 1) providers.splice(index, 1)
+}
+
+function moveProvider(index: number, target: number) {
+  const providers = scraper.value.providers
+  const [id] = providers.splice(index, 1)
+  providers.splice(target, 0, id)
+}
 const mode = ref(initialScan.mode)
 const depth = ref<number | string>(initialScan.depth ?? 1)
 const maxDepth = ref<number | string>(initialScan.max_depth ?? 5)
@@ -127,6 +165,11 @@ async function save() {
     showScanRules.value = true
     return
   }
+  if (!scraper.value.providers.length || !scraper.value.language.trim()) {
+    error.value = '请至少选择一个插件并填写元数据语言。'
+    showScraper.value = true
+    return
+  }
   busy.value = true
   error.value = ''
   try {
@@ -134,6 +177,7 @@ async function save() {
       name: name.value.trim(),
       paths: paths.value.map(p => p.trim()),
       scan: props.library && scan.value === initialScan ? props.library.scan : scan.value,
+      scraper: { ...scraper.value, language: scraper.value.language.trim() },
     }
     if (props.library) {
       await api.updateLibrary(props.library.id, payload)
@@ -297,6 +341,64 @@ async function save() {
           </template>
         </section>
 
+        <section class="editor-section">
+          <div class="scan-rule-row">
+            <h3 class="editor-section-title">
+              元数据刮削 <span class="muted small">· {{ scraper.enabled ? '已启用' : '已停用' }}</span>
+            </h3>
+            <button type="button" class="text-button" :aria-expanded="showScraper" @click="toggleScraper">
+              {{ showScraper ? '收起' : '自定义' }}
+            </button>
+          </div>
+          <template v-if="showScraper">
+            <label class="scraper-check">
+              <input v-model="scraper.enabled" type="checkbox" role="switch" :disabled="busy"> 启用整库刮削
+            </label>
+            <p v-if="loadingPlugins" class="muted small" role="status">正在加载插件…</p>
+            <p v-if="pluginLoadFailed" class="notice small" role="status">插件列表暂不可用，当前显示已选插件。</p>
+            <h4>插件优先级</h4>
+            <ol class="scraper-providers">
+              <li v-for="(id, index) in scraper.providers" :key="id">
+                <label class="scraper-check">
+                  <input type="checkbox" checked :disabled="busy || scraper.providers.length === 1" @change="toggleProvider(id)">
+                  {{ pluginOptions.find(option => option.id === id)?.plugin?.manifest.name ?? id }}
+                </label>
+                <div class="actions">
+                  <button type="button" class="icon-button" :aria-label="`上移 ${id}`" :disabled="busy || index === 0" @click="moveProvider(index, index - 1)">
+                    <FluentIcon name="chevron-up" />
+                  </button>
+                  <button type="button" class="icon-button" :aria-label="`下移 ${id}`" :disabled="busy || index === scraper.providers.length - 1" @click="moveProvider(index, index + 1)">
+                    <FluentIcon name="chevron-down" />
+                  </button>
+                </div>
+              </li>
+            </ol>
+            <template v-for="{ id, plugin } in pluginOptions" :key="id">
+              <label v-if="!scraper.providers.includes(id)" class="scraper-check">
+                <input type="checkbox" :disabled="busy" @change="toggleProvider(id)">
+                {{ plugin?.manifest.name ?? id }}
+                <span v-if="plugin && !plugin.settings.enabled" class="muted small">（全局已停用）</span>
+              </label>
+            </template>
+            <label>
+              默认策略
+              <select v-model="scraper.default_mode" :disabled="busy">
+                <option v-for="(label, value) in scrapeModeLabels" :key="value" :value="value">{{ label }}</option>
+              </select>
+            </label>
+            <label>
+              首选元数据语言
+              <input v-model="scraper.language" list="scraper-languages" :disabled="busy">
+              <datalist id="scraper-languages">
+                <option value="schinese">简体中文</option>
+                <option value="tchinese">繁体中文</option>
+                <option value="english">英语</option>
+                <option value="japanese">日语</option>
+              </datalist>
+            </label>
+          </template>
+        </section>
+
         <p v-if="busy" class="notice editor-busy-notice" role="status">
           <FluentIcon name="refresh" class="spinning" />
           <span>正在保存配置…</span>
@@ -334,6 +436,12 @@ async function save() {
 </template>
 
 <style scoped>
+.scraper-providers { padding: 0; margin: 0; list-style: none; }
+.scraper-providers li { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.scraper-providers .actions { margin-top: 0; flex-wrap: nowrap; }
+.scraper-check { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+.scraper-check input { width: auto; margin: 0; }
+
 .scan-rule-row,
 .scan-preview-item {
   display: flex;

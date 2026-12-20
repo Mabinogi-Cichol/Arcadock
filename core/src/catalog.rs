@@ -408,17 +408,17 @@ pub struct ScanError {
 
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct RawMetaFile {
-    schema_version: u32,
-    title: Option<String>,
-    sort_title: Option<String>,
-    version: Option<String>,
-    summary: Option<String>,
+    pub(crate) schema_version: u32,
+    pub(crate) title: Option<String>,
+    pub(crate) sort_title: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) summary: Option<String>,
     #[serde(default)]
     pub launch: LaunchConfig,
     #[serde(default)]
-    steam: SteamConfig,
+    pub(crate) steam: SteamConfig,
     #[serde(default)]
-    external_ids: BTreeMap<String, String>,
+    pub(crate) external_ids: BTreeMap<String, String>,
 }
 
 pub fn normalize_path(path: &Path) -> String {
@@ -1388,6 +1388,7 @@ mod tests {
                 mode: ScanMode::Flat,
                 ..ScanConfig::default()
             },
+            scraper: crate::config::ScraperConfig::default(),
         }
     }
 

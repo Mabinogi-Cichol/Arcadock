@@ -1,0 +1,36 @@
+api_version = 1
+id = "steam"
+name = "Steam"
+version = "1.0.0"
+description = "开箱免 Key 获取 Steam Store 元数据与官方封面，可选填写 SteamGridDB API Key 增强社区高清艺术图。"
+author = "Arcadock"
+capabilities = ["metadata", "artwork"]
+external_id_key = "steam"
+allowed_hosts = [
+  "store.steampowered.com",
+  "cdn.akamai.steamstatic.com",
+  "shared.akamai.steamstatic.com",
+  "shared.fastly.steamstatic.com",
+  "cdn.cloudflare.steamstatic.com",
+  "www.steamgriddb.com",
+  "cdn2.steamgriddb.com",
+]
+
+[[settings]]
+key = "region"
+label = "商店区域"
+type = "select"
+default = "cn"
+options = [
+  { value = "cn", label = "中国区 (cn)" },
+  { value = "hk", label = "港区 (hk)" },
+  { value = "us", label = "美区 (us)" },
+  { value = "jp", label = "日区 (jp)" },
+]
+
+[[settings]]
+key = "steamgriddb_api_key"
+label = "SteamGridDB API Key"
+type = "secret"
+default = ""
+description = "可选。留空即免 Key 使用 Steam 官方元数据与封面；如需社区高清艺术图，可在 steamgriddb.com 个人设置免费生成个人 API Key 填入（第三方工具按官方 API 规范需各自申请）。"

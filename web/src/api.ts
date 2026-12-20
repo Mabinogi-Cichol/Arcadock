@@ -81,6 +81,114 @@ export interface ScanError {
   reason: string
 }
 
+export type ScrapeMode = 'fill_missing' | 'replace_all'
+export const scrapeModeLabels: Record<ScrapeMode, string> = {
+  fill_missing: '仅补全缺失',
+  replace_all: '全量覆盖',
+}
+
+export interface ScraperConfig {
+  enabled: boolean
+  providers: string[]
+  default_mode: ScrapeMode
+  language: string
+}
+
+export const defaultScraperConfig: ScraperConfig = {
+  enabled: true,
+  providers: ['steam', 'vndb'],
+  default_mode: 'fill_missing',
+  language: 'schinese',
+}
+
+export interface PluginNetworkSettings {
+  proxy_url: string
+  request_timeout_secs: number
+}
+
+export type PluginSource = 'builtin' | 'external'
+export type PluginCapability = 'metadata' | 'artwork'
+export type PluginSettingValue = string | boolean
+export type PluginPublicValue = PluginSettingValue | { has_value: boolean }
+export interface PluginSettingSchema {
+  key: string
+  label: string
+  type: 'string' | 'boolean' | 'select' | 'secret'
+  default: PluginSettingValue | null
+  description: string | null
+  options: { value: string; label: string }[]
+}
+export interface PluginManifest {
+  api_version: number
+  id: string
+  name: string
+  version: string
+  description: string | null
+  author: string | null
+  capabilities: PluginCapability[]
+  external_id_key: string
+  allowed_hosts: string[]
+  settings: PluginSettingSchema[]
+}
+export interface PluginSettings {
+  enabled: boolean
+  values: Partial<Record<string, PluginPublicValue>>
+}
+export interface PluginInfo {
+  manifest: PluginManifest
+  source: PluginSource
+  settings: PluginSettings
+}
+export interface PluginReport {
+  plugins: PluginInfo[]
+  errors: { id: string; source: PluginSource; message: string }[]
+}
+export interface PluginTestResult {
+  ok: boolean
+  message: string
+  duration_ms: number
+}
+export interface ScrapeCandidate {
+  id: string
+  title: string
+  plugin_id: string
+  plugin_name: string
+  subtitle: string | null
+  thumb_url: string | null
+  year: string | null
+  confidence: number | null
+}
+export interface ScrapeApplyResult {
+  game: Detail
+  updated_fields: string[]
+  updated_assets: Slot[]
+  warnings: string[]
+}
+export interface ScrapeAutoResult {
+  status: 'succeeded' | 'unmatched' | 'failed'
+  plugin_id?: string
+  matched_id?: string
+  game?: Detail
+  warnings: string[]
+}
+export type ScrapeItemStatus = 'succeeded' | 'skipped' | 'unmatched' | 'failed'
+export interface ScrapeJobItem {
+  item_id: string
+  status: ScrapeItemStatus
+  warnings: string[]
+}
+export interface ScrapeJob {
+  id: string
+  library_id: string
+  status: 'queued' | 'running' | 'completed' | 'cancelled' | 'failed'
+  created_at: string
+  total: number
+  processed: number
+}
+export interface ScrapeJobDetail extends ScrapeJob {
+  items: ScrapeJobItem[]
+}
+
 export type ScanMode = 'auto' | 'flat' | 'fixed_depth'
 
 export interface ScanConfig {
@@ -141,6 +249,7 @@ export interface AdminLibrary {
   scanning?: boolean
   paths: AdminLibraryPath[]
   scan?: ScanConfig
+  scraper: ScraperConfig
 }
 
 export interface AdminLibraries {
@@ -158,6 +267,13 @@ export interface LibraryMutationResponse extends AdminLibraries {
   scan_errors: ScanError[]
 }
 
+export type LibraryScanMode = 'incremental' | 'fill_missing' | 'replace_all'
+export const libraryScanModeLabels: Record<LibraryScanMode, string> = {
+  incremental: '增量扫描（扫描新增并补全未刮削游戏）',
+  fill_missing: '补全缺失元数据（扫描目录并补全全库缺失项）',
+  replace_all: '全量刷新元数据（扫描目录并覆盖全库元数据与封面）',
+}
+
 export interface LibraryRescanResponse {
   library: Library
   library_count: number
@@ -166,6 +282,8 @@ export interface LibraryRescanResponse {
   duration_ms: number
   etag: string
   scan_errors: ScanError[]
+  scrape_job?: ScrapeJob | null
+  scrape_conflict?: boolean
 }
 
 export interface DirEntry {
@@ -184,6 +302,7 @@ export interface LibraryPayload {
   name: string
   paths: string[]
   scan?: ScanConfig
+  scraper?: ScraperConfig
 }
 
 export interface Launch {
@@ -311,7 +430,38 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 const jsonHeaders = { 'Content-Type': 'application/json' }
 const gamePath = (id: string) => `/admin/games/${encodeURIComponent(id)}`
 
+function sendJson<T>(path: string, method: 'POST' | 'PUT', payload: object) {
+  return request<T>(path, { method, headers: jsonHeaders, body: JSON.stringify(payload) })
+}
+
+const pluginPath = (id: string) => `/admin/plugins/${encodeURIComponent(id)}`
+const scrapeJobsPath = '/admin/scrape/jobs'
+const scrapeJobPath = (id: string) => `${scrapeJobsPath}/${encodeURIComponent(id)}`
+
 export const api = {
+  getPlugins: () => request<PluginReport & { network: PluginNetworkSettings }>('/admin/plugins'),
+  updatePluginSettings: (payload: PluginNetworkSettings) =>
+    sendJson<{ network: PluginNetworkSettings }>('/admin/plugins/settings', 'PUT', payload),
+  updatePlugin: (id: string, payload: { enabled?: boolean; values?: Record<string, PluginSettingValue> }) =>
+    sendJson<{ settings: PluginSettings }>(pluginPath(id), 'PUT', payload),
+  testPlugin: (id: string) => request<PluginTestResult>(`${pluginPath(id)}/test`, { method: 'POST' }),
+  reloadPlugins: () => request<PluginReport>('/admin/plugins/reload', { method: 'POST' }),
+  scrapeSearch: (id: string, payload: { plugin_id?: string; query?: string }) =>
+    sendJson<{
+      query: string
+      candidates: ScrapeCandidate[]
+      errors: { plugin_id: string; plugin_name: string; message: string }[]
+    }>(`${gamePath(id)}/scrape/search`, 'POST', payload),
+  scrapeApply: (id: string, payload: { plugin_id: string; external_id: string; mode?: ScrapeMode; want_artwork?: boolean }) =>
+    sendJson<ScrapeApplyResult>(`${gamePath(id)}/scrape/apply`, 'POST', payload),
+  scrapeAuto: (id: string, payload: { plugin_id?: string; mode?: ScrapeMode }) =>
+    sendJson<ScrapeAutoResult>(`${gamePath(id)}/scrape/auto`, 'POST', payload),
+  startLibraryScrape: (id: string, payload: { mode?: ScrapeMode; plugin_ids?: string[] }) =>
+    sendJson<{ job: ScrapeJobDetail }>(`/admin/libraries/${encodeURIComponent(id)}/scrape`, 'POST', payload),
+  listScrapeJobs: () => request<{ jobs: ScrapeJob[] }>(scrapeJobsPath),
+  getScrapeJob: (id: string) => request<{ job: ScrapeJobDetail }>(scrapeJobPath(id)),
+  cancelScrapeJob: (id: string) => request<{ job: ScrapeJobDetail }>(`${scrapeJobPath(id)}/cancel`, { method: 'POST' }),
+
   // 认证与个人接口
   authStatus: () => request<AuthStatusResponse>('/auth/status'),
   setup: (payload: SetupPayload) =>
@@ -373,10 +523,12 @@ export const api = {
     request<LibraryMutationResponse>(`/admin/libraries/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
-  rescanLibrary: (id: string) =>
-    request<LibraryRescanResponse>(`/admin/libraries/${encodeURIComponent(id)}/rescan`, {
-      method: 'POST',
-    }),
+  rescanLibrary: (id: string, payload?: { mode?: LibraryScanMode }) =>
+    payload
+      ? sendJson<LibraryRescanResponse>(`/admin/libraries/${encodeURIComponent(id)}/rescan`, 'POST', payload)
+      : request<LibraryRescanResponse>(`/admin/libraries/${encodeURIComponent(id)}/rescan`, {
+          method: 'POST',
+        }),
   uploadLibraryCover: (id: string, file: File) =>
     request<{ cover_url: string }>(`/admin/libraries/${encodeURIComponent(id)}/cover`, {
       method: 'PUT',

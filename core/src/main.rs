@@ -4,6 +4,7 @@ mod catalog;
 mod config;
 mod distribution;
 mod embed;
+mod plugin;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -65,6 +66,7 @@ async fn main() -> ExitCode {
     }
     let catalog = catalog::empty_from_config(&config.libraries, &config.data_dir);
     let state = AppState::new(config.clone(), catalog, auth);
+    state.scraper.initialize().await;
     let listener = match tokio::net::TcpListener::bind(config.listen).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -123,6 +125,12 @@ async fn main() -> ExitCode {
                         );
                     }
                     drop(catalog);
+                    scan_state.scrape_jobs.start_auto_scrape_if_needed(
+                        &scan_state.scraper,
+                        &id,
+                        &lib.scraper,
+                        true,
+                    );
                     tracing::info!(
                         library_id = %id,
                         game_count,

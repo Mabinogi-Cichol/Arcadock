@@ -66,6 +66,8 @@ defineProps<{ name: string }>()
       <path d="m6.5 10 2.5 2.5 4.5-5" />
     </template>
     <path v-else-if="name === 'chevron-right'" d="m8 4 6 6-6 6" />
+    <path v-else-if="name === 'chevron-up'" d="m5 12.5 5-5 5 5" />
+    <path v-else-if="name === 'wand'" d="m3 15 9-9 2 2-9 9Zm7-7 2 2m3-8v4m-2-2h4m0 7v4m-2-2h4" />
     <path v-else-if="name === 'chevron-down'" d="m5 7.5 5 5 5-5" />
     <template v-else-if="name === 'sun'">
       <circle cx="10" cy="10" r="3.5" />
@@ -135,5 +137,9 @@ defineProps<{ name: string }>()
       <path d="M9.5 10.5 17 3" />
       <path d="M16 11.5V16a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h4.5" />
     </template>
+    <path
+      v-else-if="name === 'puzzle'"
+      d="M7 4a2 2 0 1 1 4 0h3a1 1 0 0 1 1 1v3a2 2 0 1 1 0 4v3a1 1 0 0 1-1 1h-3a2 2 0 1 0-4 0H5a1 1 0 0 1-1-1v-3a2 2 0 1 1 0-4V5a1 1 0 0 1 1-1Z"
+    />
   </svg>
 </template>

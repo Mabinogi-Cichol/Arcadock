@@ -5,6 +5,7 @@ import HomeView from './views/HomeView.vue'
 import LibraryView from './views/LibraryView.vue'
 import GameDetailView from './views/GameDetailView.vue'
 import ConsoleView from './views/ConsoleView.vue'
+import PluginDetailView from './views/PluginDetailView.vue'
 import SetupView from './views/SetupView.vue'
 import LoginView from './views/LoginView.vue'
 import NotFoundView from './views/NotFoundView.vue'
@@ -26,6 +27,7 @@ const router = createRouter({
     { path: '/libraries/:id', component: LibraryView },
     { path: '/games/:id', component: GameDetailView },
     { path: '/console', component: ConsoleView },
+    { path: '/console/plugins/:id', component: PluginDetailView },
     { path: '/ops', redirect: '/console' },
     { path: '/:pathMatch(.*)*', component: NotFoundView },
   ],
@@ -72,7 +74,7 @@ router.beforeEach(async to => {
   }
 
   // 普通用户拦截控制台访问
-  if (to.path === '/console' && !isAdmin.value) {
+  if ((to.path === '/console' || to.path.startsWith('/console/')) && !isAdmin.value) {
     toast('无权限访问控制台')
     return { path: '/', replace: true }
   }

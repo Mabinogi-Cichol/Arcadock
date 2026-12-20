@@ -1,0 +1,391 @@
+use std::collections::BTreeMap;
+use std::io;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::header::{HeaderMap, HOST, LOCATION, PROXY_AUTHORIZATION};
+use reqwest::{Client, Method, Response, StatusCode};
+use serde::Deserialize;
+use url::Url;
+
+use super::settings::NetworkSettings;
+
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct HttpOptions {
+    pub headers: BTreeMap<String, String>,
+    pub query: BTreeMap<String, serde_json::Value>,
+    pub body: Option<String>,
+    pub timeout_secs: Option<u64>,
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub struct PluginHttpClient {
+    client: Client,
+    allowed_hosts: Vec<String>,
+    timeout: Duration,
+    direct: bool,
+    transient_status: Arc<AtomicU16>,
+    #[cfg(test)]
+    pub(super) mock: Option<MockTransport>,
+}
+
+#[cfg(test)]
+pub(crate) type MockTransport = fn(&str, &str, HttpOptions) -> Result<HttpResponse, &'static str>;
+
+impl PluginHttpClient {
+    pub fn new(
+        allowed_hosts: Vec<String>,
+        network: &NetworkSettings,
+    ) -> Result<Self, &'static str> {
+        network.validate()?;
+        let timeout = Duration::from_secs(network.request_timeout_secs);
+        let direct = network.proxy_url.is_empty();
+        let mut builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(timeout);
+        builder = if direct {
+            builder.dns_resolver(Arc::new(PublicResolver))
+        } else {
+            builder.proxy(reqwest::Proxy::all(&network.proxy_url).map_err(|_| "invalid proxy_url")?)
+        };
+        Ok(Self {
+            client: builder
+                .build()
+                .map_err(|_| "cannot build plugin HTTP client")?,
+            allowed_hosts,
+            timeout,
+            direct,
+            transient_status: Arc::default(),
+            #[cfg(test)]
+            mock: None,
+        })
+    }
+
+    pub async fn send_request(
+        &self,
+        method: &str,
+        url: &str,
+        options: HttpOptions,
+    ) -> Result<HttpResponse, &'static str> {
+        #[cfg(test)]
+        if let Some(mock) = self.mock {
+            let response = mock(method, url, options)?;
+            self.record_status(response.status);
+            return Ok(response);
+        }
+        let method = Method::from_bytes(method.as_bytes()).map_err(|_| "invalid HTTP method")?;
+        let response = self.request(method, url, options).await?;
+        let status = response.status().as_u16();
+        self.record_status(status);
+        Ok(HttpResponse {
+            status,
+            headers: response.headers().clone(),
+            body: read_body(response, MAX_BODY_BYTES).await?,
+        })
+    }
+
+    pub async fn download_image(&self, url: &str) -> Result<(Vec<u8>, &'static str), &'static str> {
+        #[cfg(test)]
+        if self.mock.is_some() {
+            let response = self
+                .send_request("GET", url, HttpOptions::default())
+                .await?;
+            if !(200..300).contains(&response.status) || response.body.len() > MAX_IMAGE_BYTES {
+                return Err("invalid image response");
+            }
+            let extension = image_extension(&response.body).ok_or("unsupported image format")?;
+            return Ok((response.body, extension));
+        }
+        let response = self
+            .request(Method::GET, url, HttpOptions::default())
+            .await?;
+        self.record_status(response.status().as_u16());
+        if !response.status().is_success() {
+            return Err("image request returned an unsuccessful HTTP status");
+        }
+        let body = read_body(response, MAX_IMAGE_BYTES).await?;
+        let extension = image_extension(&body).ok_or("unsupported image format")?;
+        Ok((body, extension))
+    }
+
+    fn record_status(&self, status: u16) {
+        if status == 429 || (500..600).contains(&status) {
+            self.transient_status.store(status, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn take_transient_status(&self) -> Option<u16> {
+        let status = self.transient_status.swap(0, Ordering::Relaxed);
+        (status != 0).then_some(status)
+    }
+
+    async fn request(
+        &self,
+        mut method: Method,
+        url: &str,
+        options: HttpOptions,
+    ) -> Result<Response, &'static str> {
+        let mut url = Url::parse(url).map_err(|_| "invalid request URL")?;
+        let mut headers = HeaderMap::new();
+        for (name, value) in options.headers {
+            let name = reqwest::header::HeaderName::try_from(name.as_str())
+                .map_err(|_| "invalid request header name")?;
+            if name == HOST || name == PROXY_AUTHORIZATION {
+                return Err("request header is controlled by the HTTP client");
+            }
+            headers.insert(
+                name,
+                reqwest::header::HeaderValue::try_from(value)
+                    .map_err(|_| "invalid request header value")?,
+            );
+        }
+        for (key, value) in options.query {
+            let value = match value {
+                serde_json::Value::String(value) => value,
+                serde_json::Value::Number(_) | serde_json::Value::Bool(_) => value.to_string(),
+                _ => return Err("HTTP query values must be strings, numbers or booleans"),
+            };
+            url.query_pairs_mut().append_pair(&key, &value);
+        }
+        let timeout = match options.timeout_secs {
+            Some(seconds @ 1..=60) => Duration::from_secs(seconds),
+            Some(_) => return Err("HTTP timeout_secs must be between 1 and 60"),
+            None => self.timeout,
+        };
+        let mut body = options.body;
+        for hop in 0..=MAX_REDIRECTS {
+            self.check_url(&url)?;
+            let mut request = self
+                .client
+                .request(method.clone(), url.clone())
+                .headers(headers.clone())
+                .timeout(timeout);
+            if let Some(body) = &body {
+                request = request.body(body.clone());
+            }
+            let response = request
+                .send()
+                .await
+                .map_err(|_| "plugin HTTP request failed")?;
+            let status = response.status();
+            if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                return Ok(response);
+            }
+            let Some(location) = response.headers().get(LOCATION) else {
+                return Ok(response);
+            };
+            if hop == MAX_REDIRECTS {
+                break;
+            }
+            let location = location
+                .to_str()
+                .map_err(|_| "invalid HTTP redirect location")?;
+            let next = url
+                .join(location)
+                .map_err(|_| "invalid HTTP redirect URL")?;
+            if (status == StatusCode::SEE_OTHER && method != Method::HEAD)
+                || (matches!(status.as_u16(), 301 | 302) && method == Method::POST)
+            {
+                method = Method::GET;
+                body = None;
+                for name in [
+                    "content-length",
+                    "content-type",
+                    "transfer-encoding",
+                    "content-encoding",
+                ] {
+                    headers.remove(name);
+                }
+            }
+            if url.origin() != next.origin() {
+                if body.is_some() {
+                    return Err("cannot forward a request body across origins");
+                }
+                headers.clear();
+            }
+            url = next;
+        }
+        Err("too many HTTP redirects")
+    }
+
+    fn check_url(&self, url: &Url) -> Result<(), &'static str> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err("plugin HTTP requests require http or https");
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("request URL must not contain credentials");
+        }
+        let host = url.host_str().ok_or("request URL is missing its host")?;
+        if !self
+            .allowed_hosts
+            .iter()
+            .any(|pattern| host_matches(host, pattern))
+        {
+            return Err("request host is not in allowed_hosts");
+        }
+        if self.direct {
+            let ip = match url.host() {
+                Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+                Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
+                _ => None,
+            };
+            if ip.is_some_and(blocked_ip) {
+                return Err("request target is a blocked IP address");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn host_matches(host: &str, pattern: &str) -> bool {
+    let Some(domain) = pattern.strip_prefix("*.") else {
+        return host.eq_ignore_ascii_case(pattern);
+    };
+    let Some(offset) = host.len().checked_sub(domain.len()) else {
+        return false;
+    };
+    offset > 1
+        && host.as_bytes()[offset - 1] == b'.'
+        && host
+            .get(offset..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(domain))
+}
+
+struct PublicResolver;
+
+impl Resolve for PublicResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            // Validate the addresses used by the connector, avoiding a second DNS lookup.
+            let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            if addresses.is_empty() || addresses.iter().any(|addr| blocked_ip(addr.ip())) {
+                return Err(io::Error::other(
+                    "request target resolved to a blocked or empty address set",
+                )
+                .into());
+            }
+            Ok(Box::new(addresses.into_iter()) as Addrs)
+        })
+    }
+}
+
+fn blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.octets()[0] == 0
+                || ip.is_multicast()
+                || ip.is_broadcast()
+        }
+        IpAddr::V6(ip) => {
+            if let Some(ip) = ip.to_ipv4_mapped() {
+                return blocked_ip(ip.into());
+            }
+            ip.is_loopback()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+        }
+    }
+}
+
+async fn read_body(mut response: Response, max: usize) -> Result<Vec<u8>, &'static str> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max as u64)
+    {
+        return Err("HTTP response body exceeds its size limit");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "cannot read HTTP response body")?
+    {
+        if chunk.len() > max - body.len() {
+            return Err("HTTP response body exceeds its size limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn image_extension(body: &[u8]) -> Option<&'static str> {
+    if body.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if body.starts_with(b"\xff\xd8\xff") {
+        Some("jpg")
+    } else if body.starts_with(b"RIFF") && body.get(8..12) == Some(b"WEBP") {
+        Some("webp")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_exact_domains_and_wildcard_subdomains() {
+        assert!(host_matches("API.example.COM", "api.example.com"));
+        assert!(host_matches("one.two.EXAMPLE.com", "*.example.COM"));
+        for host in ["example.com", "badexample.com", "example.com.evil.net"] {
+            assert!(!host_matches(host, "*.example.com"));
+        }
+        assert!(!host_matches("sub.api.example.com", "api.example.com"));
+    }
+
+    #[test]
+    fn blocks_nonpublic_addresses() {
+        for ip in [
+            "127.2.3.4",
+            "10.0.0.1",
+            "172.31.0.1",
+            "192.168.0.1",
+            "169.254.2.3",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fc00::1",
+            "fd00::1",
+            "febf::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(blocked_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "172.32.0.1", "2606:4700::1111", "::ffff:8.8.8.8"] {
+            assert!(!blocked_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn recognizes_image_signatures() {
+        assert_eq!(image_extension(b"\x89PNG\r\n\x1a\n"), Some("png"));
+        assert_eq!(image_extension(b"\xff\xd8\xff"), Some("jpg"));
+        assert_eq!(image_extension(b"RIFF\0\0\0\0WEBP"), Some("webp"));
+        assert_eq!(image_extension(b"RIFF\0\0\0\0WAVE"), None);
+        assert_eq!(image_extension(b"RIFF"), None);
+    }
+}
