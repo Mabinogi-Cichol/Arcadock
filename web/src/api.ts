@@ -77,6 +77,7 @@ export interface Library {
 export interface ScanError {
   library_id: string
   item_id?: string
+  item_title?: string
   path: string
   reason: string
 }
@@ -174,6 +175,7 @@ export interface ScrapeAutoResult {
 export type ScrapeItemStatus = 'succeeded' | 'skipped' | 'unmatched' | 'failed'
 export interface ScrapeJobItem {
   item_id: string
+  item_title?: string
   status: ScrapeItemStatus
   warnings: string[]
 }

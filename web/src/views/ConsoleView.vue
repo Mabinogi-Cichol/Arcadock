@@ -723,8 +723,8 @@ async function removeUser() {
             class="error-row"
           >
             <span class="badge">{{ item.item_id ? '元数据异常' : '目录源异常' }}</span>
-            {{ item.library_id }}
-            <span v-if="item.item_id">· {{ item.item_id }}</span>
+            {{ catalog.libraries.find(lib => lib.id === item.library_id)?.name || '已移除的游戏库' }}
+            <span>· {{ item.item_title || item.path.split(/[\\/]+/).filter(Boolean).pop() || item.path }}</span>
             <RouterLink
               v-if="item.item_id"
               class="text-button"
@@ -957,7 +957,7 @@ async function removeUser() {
                     <summary>明细</summary>
                     <ul v-if="libJob.detail.items.length" class="scrape-items">
                       <li v-for="item in libJob.detail.items" :key="item.item_id">
-                        <RouterLink :to="`/games/${encodeURIComponent(item.item_id)}`">{{ item.item_id }}</RouterLink>
+                        <RouterLink :to="`/games/${encodeURIComponent(item.item_id)}`">{{ item.item_title || '已移除的游戏' }}</RouterLink>
                         · {{ itemStatuses[item.status] }}
                         <div v-for="(warning, index) in item.warnings" :key="index" class="muted small">{{ warning }}</div>
                       </li>
