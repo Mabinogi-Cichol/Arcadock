@@ -24,7 +24,7 @@ options = [
 key = "max_sexual_level"
 label = "图片性内容分级上限"
 type = "select"
-default = "0"
+default = "2"
 options = [
   { value = "0", label = "全年龄" },
   { value = "1", label = "轻度" },

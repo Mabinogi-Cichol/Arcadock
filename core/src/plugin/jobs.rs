@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
@@ -87,6 +87,46 @@ impl Default for ScrapeJobManager {
 }
 
 impl ScrapeJobManager {
+    pub fn start_auto_scrape_if_needed(
+        self: &Arc<Self>,
+        scraper: &Arc<ScraperManager>,
+        library_id: &str,
+        config: &ScraperConfig,
+        missing_only: bool,
+    ) -> Option<ScrapeJobSnapshot> {
+        if !config.enabled {
+            return None;
+        }
+        // Scans in tests without a mock must never reach a real provider.
+        #[cfg(test)]
+        if scraper.mock.lock().unwrap().is_none() {
+            return None;
+        }
+
+        // Keep the catalog stable until the job is registered or rejected as active.
+        let catalog = scraper
+            .catalog
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let item_ids: Vec<_> = catalog
+            .games
+            .iter()
+            .filter(|game| game.library_id == library_id && (!missing_only || !game.has_metadata))
+            .map(|game| game.id.clone())
+            .collect();
+        if item_ids.is_empty() {
+            return None;
+        }
+        self.start_library_job(
+            scraper.clone(),
+            library_id.into(),
+            item_ids,
+            config.clone(),
+            Some(ScrapeMode::FillMissing),
+        )
+        .ok()
+    }
+
     pub fn start_library_job(
         self: &Arc<Self>,
         scraper: Arc<ScraperManager>,

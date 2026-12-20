@@ -212,6 +212,12 @@ impl AppState {
                         );
                     }
                     drop(catalog);
+                    state.scrape_jobs.start_auto_scrape_if_needed(
+                        &state.scraper,
+                        &id,
+                        &library.scraper,
+                        true,
+                    );
                     tracing::info!(
                         library_id = %id,
                         game_count,
@@ -1325,6 +1331,14 @@ async fn rescan(State(state): State<AppState>) -> Result<Response, ApiError> {
         let catalog = catalog::scan(&libraries, &state.config.data_dir);
         let summary = scan_summary(&catalog);
         replace_catalog(&state, catalog);
+        for library in &libraries {
+            state.scrape_jobs.start_auto_scrape_if_needed(
+                &state.scraper,
+                &library.id,
+                &library.scraper,
+                true,
+            );
+        }
         Ok(json_response(summary))
     })
     .await
@@ -3671,6 +3685,93 @@ mod tests {
             body: body.to_string().into_bytes(),
             headers: HeaderMap::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn scans_auto_scrape_only_games_without_metadata_in_fill_missing_mode() {
+        let fixture = AdminFixture::new();
+        let mut config = fs::read_to_string(&fixture.config_path).unwrap();
+        config.push_str("[libraries.scraper]\ndefault_mode = 'replace_all'\n");
+        fs::write(&fixture.config_path, config).unwrap();
+        fs::create_dir_all(fixture.meta_dir()).unwrap();
+        fs::write(
+            fixture.meta_dir().join("meta.json"),
+            r#"{"schema_version":1,"title":"Already filled"}"#,
+        )
+        .unwrap();
+        scraper_override(
+            &fixture,
+            r#"
+            return {
+                search = function(_, query) return {{id="123", title=query}} end,
+                fetch = function(_, req)
+                    return {external_id=req.id, metadata={title="Steam title"}}
+                end
+            }
+            "#,
+        );
+        let state = fixture.state(true, false);
+        *state.scraper.mock.lock().unwrap() = Some(|_, url, options| {
+            assert_eq!(url, "https://api.vndb.org/kana/vn");
+            let request: Value = serde_json::from_str(&options.body.unwrap()).unwrap();
+            let title = if request["filters"][0] == "search" {
+                request["filters"][2].as_str().unwrap()
+            } else {
+                "VNDB title"
+            };
+            Ok(scraper_mock_response(
+                200,
+                json!({"results":[{"id":"v17","title":title,"description":"VNDB summary"}]}),
+            ))
+        });
+        state.scraper.initialize().await;
+        let router = crate::build_app(state.clone());
+        let rescan = || {
+            admin_request(
+                router.clone(),
+                "POST",
+                "/api/v1/admin/rescan",
+                Some(TOKEN),
+                "",
+            )
+        };
+        assert_eq!(rescan().await.status(), StatusCode::OK);
+        assert!(state.scrape_jobs.list_jobs().is_empty());
+
+        for (index, folder) in ["Background scan", "Full rescan"].into_iter().enumerate() {
+            let root = mkdir(fixture.root.parent().unwrap(), folder);
+            let item_id = compute_item_id("local", &root);
+            if index == 0 {
+                state.spawn_library_scan(state.config.libraries[0].clone());
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while state.is_library_scanning("local") {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            } else {
+                assert_eq!(rescan().await.status(), StatusCode::OK);
+            }
+            let jobs = state.scrape_jobs.list_jobs();
+            assert_eq!(jobs.len(), index + 1);
+            assert_eq!(jobs[0].total, 1);
+            let detail = format!("{SCRAPE_JOBS}/{}", jobs[0].id);
+            let job = wait_for_scrape_job(&router, &detail, "completed").await;
+            assert_eq!(job["items"][0]["item_id"], item_id);
+            assert_eq!(job["items"][0]["status"], "succeeded");
+            let catalog = state.read_catalog();
+            let game = catalog.get_game(&item_id).unwrap();
+            assert!(game.has_metadata);
+            assert_eq!(game.title, "Steam title");
+            assert_eq!(game.summary.as_deref(), Some("VNDB summary"));
+            assert_eq!(
+                catalog.get_game(&fixture.id).unwrap().title,
+                "Already filled"
+            );
+        }
+        assert_eq!(rescan().await.status(), StatusCode::OK);
+        assert_eq!(state.scrape_jobs.list_jobs().len(), 2);
     }
 
     #[tokio::test]

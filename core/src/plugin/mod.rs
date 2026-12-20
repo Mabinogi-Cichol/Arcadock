@@ -587,7 +587,16 @@ impl ScraperManager {
                             transient_status: runtime.http.take_transient_status(),
                         })?
                         .into_iter()
-                        .map(|candidate| (match_score(&query, &candidate.title), candidate.id))
+                        .map(|candidate| {
+                            let score = match candidate.confidence {
+                                Some(c) if c >= 0.99 => c.min(1.0),
+                                _ => std::iter::once(candidate.title.as_str())
+                                    .chain(candidate.aliases.iter().map(String::as_str))
+                                    .map(|name| match_score(&query, name))
+                                    .fold(0.0, f64::max),
+                            };
+                            (score, candidate.id)
+                        })
                         .filter(|(score, _)| *score >= DEFAULT_MATCH_THRESHOLD)
                         .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
                         .map(|(_, id)| id),
@@ -752,7 +761,8 @@ mod tests {
         let repo = dir.path().join("repo");
         let root = repo.join("Hades (v2.0)");
         let unmatched = repo.join("Unrelated");
-        for path in [&root, &unmatched] {
+        let japanese = repo.join("俺嫁！？");
+        for path in [&root, &unmatched, &japanese] {
             fs::create_dir_all(path).unwrap();
             fs::write(path.join("game.exe"), b"game").unwrap();
         }
@@ -768,10 +778,19 @@ mod tests {
             return {
                 search = function(ctx, query)
                     assert(ctx.external_ids.steam == nil)
+                    if query == "俺嫁！？" then
+                        return {
+                            {id = "124", title = "Other Game", confidence = 0.99},
+                            {id = "125", title = "My Bride", aliases = {"俺嫁！？"}},
+                        }
+                    end
                     assert(query == "Hades" or query == "Unrelated")
                     return {{id = "123", title = "Hades"}}
                 end,
                 fetch = function(ctx, req)
+                    if req.id == "125" then
+                        return { external_id = req.id, metadata = { title = "My Bride" } }
+                    end
                     assert(req.id == "123")
                     return { external_id = req.id, metadata = { title = "Hades", summary = "Description" } }
                 end
@@ -794,6 +813,14 @@ mod tests {
         let manager = ScraperManager::load(data, catalog.clone()).await.unwrap();
         let item_id = crate::catalog::compute_item_id("pc", &root);
         let unmatched = crate::catalog::compute_item_id("pc", &unmatched);
+        let japanese = crate::catalog::compute_item_id("pc", &japanese);
+        let result = manager
+            .auto_scrape_game(&japanese, &config, Some("steam"), None)
+            .await
+            .unwrap();
+        assert_eq!(result.status, AutoScrapeStatus::Succeeded);
+        assert_eq!(result.applied[0].1, "125");
+        assert_eq!(manager.game(&japanese).unwrap().title, "My Bride");
         assert_eq!(
             manager
                 .auto_scrape_game(&unmatched, &config, None, None)
@@ -1100,9 +1127,15 @@ mod tests {
             )
             .unwrap();
         runtime.http.mock = Some(vndb_mock);
+        assert_eq!(ctx.settings["max_sexual_level"], json!("2"));
+        ctx.settings.insert("max_sexual_level".into(), json!("0"));
         let found = runtime.call_search(&ctx, "Ever17").await.unwrap();
         assert_eq!(found[0].id, "v17");
         assert_eq!(found[0].title, "時空輪迴");
+        assert_eq!(
+            found[0].aliases,
+            ["Ever17", "エバーセブンティーン", "非官方", "時空輪迴"]
+        );
         assert_eq!(
             found[0].subtitle.as_deref(),
             Some("2002 · エバーセブンティーン")

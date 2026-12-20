@@ -125,6 +125,12 @@ async fn main() -> ExitCode {
                         );
                     }
                     drop(catalog);
+                    scan_state.scrape_jobs.start_auto_scrape_if_needed(
+                        &scan_state.scraper,
+                        &id,
+                        &lib.scraper,
+                        true,
+                    );
                     tracing::info!(
                         library_id = %id,
                         game_count,

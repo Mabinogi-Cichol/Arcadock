@@ -57,8 +57,18 @@ function M.search(ctx, term)
     local subtitle = {}
     if year then subtitle[#subtitle + 1] = year end
     if original ~= title then subtitle[#subtitle + 1] = original end
+    local aliases, seen = {}, {}
+    local function add_alias(value)
+      if nonempty(value) and not seen[value] then
+        seen[value] = true
+        aliases[#aliases + 1] = value
+      end
+    end
+    add_alias(row.title)
+    add_alias(row.alttitle)
+    for _, entry in ipairs(row.titles or {}) do add_alias(entry.title) end
     results[#results + 1] = {
-      id = row.id, title = title, year = year,
+      id = row.id, title = title, aliases = aliases, year = year,
       subtitle = #subtitle > 0 and table.concat(subtitle, " · ") or nil,
       thumb_url = allowed_image(ctx, row.image) and row.image.url or nil,
       confidence = id and 1 or nil,

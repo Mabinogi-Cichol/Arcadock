@@ -28,6 +28,8 @@ pub struct PluginContext {
 pub struct SearchCandidate {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     pub subtitle: Option<String>,
     pub thumb_url: Option<String>,
     pub year: Option<String>,
