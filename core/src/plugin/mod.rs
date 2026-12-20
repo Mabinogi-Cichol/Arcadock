@@ -5,25 +5,27 @@ pub mod runtime;
 pub mod settings;
 pub mod writer;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
 
-use crate::catalog::{AssetSlot, Catalog, GameRecord};
-use crate::config::{ScrapeMode, ScraperConfig};
+use crate::catalog::{preview_library_scan, AssetSlot, Catalog, GameRecord};
+use crate::config::{LibraryConfig, ScrapeMode, ScraperConfig};
+use crate::db::{Db, DbError};
 
 use manifest::{PluginManifest, PluginSettingType};
 use runtime::{FetchRequest, PluginContext, PluginRuntime, PluginTestResult, SearchCandidate};
 use settings::{NetworkSettings, PluginSettings, PluginSettingsEntry};
 use writer::{
-    clean_search_query, match_score, merge_and_write_meta, ApplyResult, DEFAULT_MATCH_THRESHOLD,
+    build_search_queries, match_score, merge_and_write_meta, title_letters, ApplyResult,
+    DEFAULT_MATCH_THRESHOLD,
 };
 
 #[derive(rust_embed::RustEmbed)]
@@ -80,6 +82,26 @@ pub struct AggregatedSearchResult {
 }
 
 impl LoadedPlugin {
+    fn invocation(
+        &self,
+        settings: &PluginSettings,
+        language: &str,
+        external_ids: BTreeMap<String, String>,
+        require_enabled: bool,
+    ) -> Result<(PluginRuntime, PluginContext), String> {
+        let entry = settings.effective_plugin(&self.manifest);
+        if require_enabled && !entry.enabled {
+            return Err(format!("plugin {:?} is disabled", self.manifest.id));
+        }
+        let runtime = PluginRuntime::new(&self.manifest, self.script.clone(), settings.network())?;
+        let ctx = PluginContext {
+            language: language.into(),
+            settings: entry.values,
+            external_ids,
+        };
+        Ok((runtime, ctx))
+    }
+
     fn tag_candidates(
         &self,
         candidates: Vec<SearchCandidate>,
@@ -108,7 +130,6 @@ pub struct AutoScrapeResult {
     pub status: AutoScrapeStatus,
     pub applied: Vec<(String, String, ApplyResult)>,
     pub warnings: Vec<String>,
-    pub transient_status: Option<u16>,
 }
 
 #[derive(Debug)]
@@ -120,14 +141,12 @@ pub enum SettingsError {
 
 #[derive(Debug)]
 pub struct ScrapeError {
-    pub transient_status: Option<u16>,
+    pub message: String,
 }
 
 impl From<String> for ScrapeError {
-    fn from(_: String) -> Self {
-        Self {
-            transient_status: None,
-        }
+    fn from(message: String) -> Self {
+        Self { message }
     }
 }
 
@@ -158,11 +177,27 @@ where
     tokio::task::spawn_blocking(move || handle.block_on(operation())).await
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct LibraryWriteLocks(Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>);
+
+impl LibraryWriteLocks {
+    pub(crate) fn for_library(&self, id: &str) -> Arc<Mutex<()>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
+    }
+}
+
 pub struct ScraperManager {
     data_dir: PathBuf,
     catalog: Arc<RwLock<Catalog>>,
-    registry: RwLock<Arc<PluginRegistry>>,
-    mutation: AsyncMutex<()>,
+    db: Db,
+    library_write_locks: LibraryWriteLocks,
+    registry: Arc<RwLock<Arc<PluginRegistry>>>,
+    mutation: Arc<AsyncMutex<()>>,
     initialized: OnceCell<()>,
     #[cfg(test)]
     pub(crate) mock: Mutex<Option<http::MockTransport>>,
@@ -170,12 +205,23 @@ pub struct ScraperManager {
 }
 
 impl ScraperManager {
-    pub fn new(data_dir: PathBuf, catalog: Arc<RwLock<Catalog>>) -> Self {
+    pub(crate) fn new(
+        data_dir: PathBuf,
+        catalog: Arc<RwLock<Catalog>>,
+        db: Db,
+        library_write_locks: LibraryWriteLocks,
+        settings: PluginSettings,
+    ) -> Self {
         Self {
             data_dir,
             catalog,
-            registry: RwLock::default(),
-            mutation: AsyncMutex::default(),
+            db,
+            library_write_locks,
+            registry: Arc::new(RwLock::new(Arc::new(PluginRegistry {
+                settings,
+                ..PluginRegistry::default()
+            }))),
+            mutation: Arc::default(),
             initialized: OnceCell::new(),
             item_locks: Mutex::default(),
             #[cfg(test)]
@@ -185,9 +231,44 @@ impl ScraperManager {
 
     #[cfg(test)]
     pub async fn load(data_dir: PathBuf, catalog: Arc<RwLock<Catalog>>) -> io::Result<Self> {
-        let manager = Self::new(data_dir, catalog);
+        let db = Db::open(&data_dir.join("arcadock.db")).map_err(io::Error::other)?;
+        let settings = PluginSettings::load(&db)?;
+        let manager = Self::new(
+            data_dir,
+            catalog,
+            db,
+            LibraryWriteLocks::default(),
+            settings,
+        );
         manager.reload().await?;
         Ok(manager)
+    }
+
+    #[cfg(test)]
+    fn seed_test_library(&self, library: &crate::config::LibraryConfig) {
+        let catalog = self.catalog.read().unwrap();
+        let snapshot = catalog
+            .libraries
+            .iter()
+            .find(|row| row.id == library.id)
+            .unwrap();
+        let now = crate::catalog::format_utc(std::time::SystemTime::now());
+        let stats = crate::db::LibraryScanStats {
+            game_count: snapshot.game_count as u64,
+            error_count: snapshot.error_count as u64,
+            total_size_bytes: snapshot.total_size_bytes,
+            last_scanned_at: Some(now.clone()),
+            last_duration_ms: 0,
+        };
+        let games: Vec<_> = catalog
+            .games
+            .iter()
+            .map(|game| game.to_stored(&now))
+            .collect();
+        self.db.insert_library(library, &now).unwrap();
+        self.db
+            .replace_library_scan(&library.id, &stats, &games, &catalog.scan_errors, &now)
+            .unwrap();
     }
 
     pub async fn initialize(self: &Arc<Self>) {
@@ -213,23 +294,36 @@ impl ScraperManager {
 
     pub async fn reload(&self) -> io::Result<()> {
         let _guard = self.mutation.lock().await;
+        let registry =
+            Self::load_registry(&self.data_dir, self.registry().settings.clone(), None).await?;
+        *self.registry.write().expect("plugin registry poisoned") = Arc::new(registry);
+        Ok(())
+    }
+
+    async fn load_registry(
+        data_dir: &Path,
+        settings: PluginSettings,
+        providers: Option<&[String]>,
+    ) -> io::Result<PluginRegistry> {
         let mut plugins = BTreeMap::new();
         let mut errors = Vec::new();
-        let (external, settings) = match external_root(&self.data_dir) {
-            Ok(root) => (root, PluginSettings::load(&self.data_dir)?),
+        let requested = |id: &str| providers.is_none_or(|ids| ids.iter().any(|item| item == id));
+        let external = match external_root(data_dir) {
+            Ok(root) => root,
             Err(error) => {
                 errors.push(PluginLoadError {
                     id: "plugins".into(),
                     source: PluginSource::External,
                     message: error.to_string(),
                 });
-                (None, PluginSettings::default())
+                None
             }
         };
         let builtin_ids: BTreeSet<_> = EmbeddedPlugins::iter()
             .filter_map(|name| {
                 let (id, filename) = name.split_once('/')?;
-                matches!(filename, "plugin.toml" | "main.lua").then(|| id.to_owned())
+                (matches!(filename, "plugin.toml" | "main.lua") && requested(id))
+                    .then(|| id.to_owned())
             })
             .collect();
         for id in builtin_ids {
@@ -266,6 +360,9 @@ impl ScraperManager {
                     }
                 };
                 let id = entry.file_name().to_string_lossy().into_owned();
+                if !requested(&id) {
+                    continue;
+                }
                 let dir = entry.path();
                 let files = match entry.file_type() {
                     Ok(kind) if kind.is_dir() && !kind.is_symlink() => read_external(&root, &dir),
@@ -284,12 +381,11 @@ impl ScraperManager {
                 .await;
             }
         }
-        *self.registry.write().expect("plugin registry poisoned") = Arc::new(PluginRegistry {
+        Ok(PluginRegistry {
             plugins,
             settings,
             errors,
-        });
-        Ok(())
+        })
     }
 
     async fn register(
@@ -380,14 +476,15 @@ impl ScraperManager {
         &self,
         network: NetworkSettings,
     ) -> Result<NetworkSettings, SettingsError> {
-        let _guard = self.mutation.lock().await;
+        let guard = self.mutation.clone().lock_owned().await;
         let mut registry = (*self.registry()).clone();
         registry
             .settings
             .update_network(network)
             .map_err(|_| SettingsError::Invalid)?;
         let public = registry.settings.network().redacted();
-        self.save_settings(registry)?;
+        self.save_settings(guard, registry, PluginSettings::save_network)
+            .await?;
         Ok(public)
     }
 
@@ -397,7 +494,7 @@ impl ScraperManager {
         enabled: Option<bool>,
         values: BTreeMap<String, Value>,
     ) -> Result<PluginSettingsEntry, SettingsError> {
-        let _guard = self.mutation.lock().await;
+        let guard = self.mutation.clone().lock_owned().await;
         let mut registry = (*self.registry()).clone();
         let plugin = registry
             .plugins
@@ -408,18 +505,30 @@ impl ScraperManager {
             .update_plugin(&plugin.manifest, enabled, values)
             .map_err(|_| SettingsError::Invalid)?;
         let redacted = registry.settings.redacted_plugin(&plugin.manifest);
-        self.save_settings(registry)?;
+        let id = id.to_owned();
+        self.save_settings(guard, registry, move |settings, db| {
+            settings.save_plugin(db, &id)
+        })
+        .await?;
         Ok(redacted)
     }
 
-    fn save_settings(&self, registry: PluginRegistry) -> Result<(), SettingsError> {
-        external_root(&self.data_dir).map_err(|_| SettingsError::Save)?;
-        registry
-            .settings
-            .save(&self.data_dir)
-            .map_err(|_| SettingsError::Save)?;
-        *self.registry.write().expect("plugin registry poisoned") = Arc::new(registry);
-        Ok(())
+    async fn save_settings(
+        &self,
+        guard: OwnedMutexGuard<()>,
+        registry: PluginRegistry,
+        save: impl FnOnce(&PluginSettings, &Db) -> Result<(), DbError> + Send + 'static,
+    ) -> Result<(), SettingsError> {
+        let db = self.db.clone();
+        let snapshot = self.registry.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            save(&registry.settings, &db).map_err(|_| SettingsError::Save)?;
+            *snapshot.write().expect("plugin registry poisoned") = Arc::new(registry);
+            Ok(())
+        })
+        .await
+        .map_err(|_| SettingsError::Save)?
     }
 
     fn game(&self, id: &str) -> Result<GameRecord, String> {
@@ -439,25 +548,13 @@ impl ScraperManager {
         external_ids: BTreeMap<String, String>,
         require_enabled: bool,
     ) -> Result<(PluginRuntime, PluginContext), String> {
-        let settings = registry.settings.effective_plugin(&plugin.manifest);
-        if require_enabled && !settings.enabled {
-            return Err(format!("plugin {:?} is disabled", plugin.manifest.id));
-        }
-        let runtime = PluginRuntime::new(
-            &plugin.manifest,
-            plugin.script.clone(),
-            registry.settings.network(),
-        )?;
+        let (runtime, ctx) =
+            plugin.invocation(&registry.settings, language, external_ids, require_enabled)?;
         #[cfg(test)]
         let runtime = {
             let mut runtime = runtime;
             runtime.http.mock = *self.mock.lock().unwrap();
             runtime
-        };
-        let ctx = PluginContext {
-            language: language.into(),
-            settings: settings.values,
-            external_ids,
         };
         Ok((runtime, ctx))
     }
@@ -504,15 +601,28 @@ impl ScraperManager {
         let query = query
             .map(str::trim)
             .filter(|query| !query.is_empty())
-            .map_or_else(|| clean_search_query(&game.folder_name), str::to_owned);
+            .map_or_else(
+                || {
+                    build_search_queries(&game.folder_name)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default()
+                },
+                str::to_owned,
+            );
         let registry = self.registry();
         let plugin = registry.plugin(id)?;
         let (runtime, ctx) =
             self.invocation(&registry, plugin, language, game.external_ids, true)?;
-        let candidates = runtime
-            .call_search(&ctx, &query)
-            .await
-            .map_err(|error| error.to_string())?;
+        let candidates = if query.is_empty()
+            && !ctx
+                .external_ids
+                .contains_key(&plugin.manifest.external_id_key)
+        {
+            Vec::new()
+        } else {
+            runtime.call_search(&ctx, &query).await?
+        };
         Ok(AggregatedSearchResult {
             query,
             candidates: plugin.tag_candidates(candidates).collect(),
@@ -534,7 +644,15 @@ impl ScraperManager {
         } else {
             game.external_ids
         };
-        let query = query.map_or_else(|| clean_search_query(&game.folder_name), str::to_owned);
+        let query = query.map_or_else(
+            || {
+                build_search_queries(&game.folder_name)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            },
+            str::to_owned,
+        );
         let registry = self.registry();
         let enabled = |plugin: &&Arc<LoadedPlugin>| {
             registry.settings.effective_plugin(&plugin.manifest).enabled
@@ -562,12 +680,15 @@ impl ScraperManager {
                             true,
                         );
                         let query = query.clone();
+                        let external_id_key = plugin.manifest.external_id_key.clone();
                         let task = tokio::task::spawn_local(async move {
                             let (runtime, ctx) = invocation?;
-                            runtime
-                                .call_search(&ctx, &query)
-                                .await
-                                .map_err(|error| error.to_string())
+                            if query.is_empty() && !ctx.external_ids.contains_key(&external_id_key)
+                            {
+                                Ok(Vec::new())
+                            } else {
+                                runtime.call_search(&ctx, &query).await
+                            }
                         });
                         (plugin, task)
                     })
@@ -615,8 +736,7 @@ impl ScraperManager {
             self.invocation(&registry, plugin, language, game.external_ids, true)?;
         self.apply(item_id, plugin, &runtime, &ctx, request, mode)
             .await
-            .map(|(applied, _)| applied)
-            .map_err(|_| "plugin could not apply metadata".into())
+            .map_err(|error| error.message)
     }
 
     async fn apply(
@@ -627,20 +747,13 @@ impl ScraperManager {
         ctx: &PluginContext,
         request: &FetchRequest,
         mode: ScrapeMode,
-    ) -> Result<(ApplyResult, Option<u16>), ScrapeError> {
-        let mut payload = runtime
-            .call_fetch(ctx, request)
-            .await
-            .map_err(|_| ScrapeError {
-                transient_status: runtime.http.take_transient_status(),
-            })?;
-        runtime.http.take_transient_status();
+    ) -> Result<ApplyResult, ScrapeError> {
+        let mut payload = runtime.call_fetch(ctx, request).await?;
         payload
             .assets
             .retain(|slot, _| request.want_artwork && request.slots.contains(slot));
-        let applied = merge_and_write_meta(
-            &self.data_dir,
-            &self.catalog,
+        merge_and_write_meta(
+            self,
             item_id,
             &plugin.manifest.external_id_key,
             payload,
@@ -648,14 +761,7 @@ impl ScraperManager {
             &runtime.http,
         )
         .await
-        .map_err(|_| ScrapeError {
-            transient_status: None,
-        })?;
-        let status = runtime
-            .http
-            .take_transient_status()
-            .filter(|_| !applied.warnings.is_empty());
-        Ok((applied, status))
+        .map_err(|_| format!("{}: could not apply metadata", plugin.manifest.id).into())
     }
 
     pub async fn auto_scrape_game(
@@ -667,7 +773,7 @@ impl ScraperManager {
     ) -> Result<AutoScrapeResult, ScrapeError> {
         let _guard = self.lock_item(item_id).await;
         let mut game = self.game(item_id)?;
-        let query = clean_search_query(&game.folder_name);
+        let queries = build_search_queries(&game.folder_name);
         let mode = mode.unwrap_or(config.default_mode);
         let providers: Vec<_> = plugin_id.map_or_else(
             || config.providers.iter().map(String::as_str).collect(),
@@ -678,7 +784,11 @@ impl ScraperManager {
             registry.plugin(id)?;
         }
         let mut result = AutoScrapeResult::default();
+        let mut failed = false;
         for id in providers {
+            if queries.is_empty() && game.external_ids.is_empty() {
+                break;
+            }
             let applied = async {
                 let plugin = registry.plugin(id)?;
                 let (runtime, ctx) = self.invocation(
@@ -688,37 +798,33 @@ impl ScraperManager {
                     game.external_ids.clone(),
                     true,
                 )?;
-                let matched = match ctx.external_ids.get(&plugin.manifest.external_id_key) {
-                    Some(id) if !id.trim().is_empty() => Some(id.clone()),
-                    _ => runtime
-                        .call_search(&ctx, &query)
-                        .await
-                        .map_err(|_| ScrapeError {
-                            transient_status: runtime.http.take_transient_status(),
-                        })?
-                        .into_iter()
-                        .map(|candidate| {
-                            let score = match candidate.confidence {
-                                Some(c) if c >= 0.99 => c.min(1.0),
-                                _ => std::iter::once(candidate.title.as_str())
-                                    .chain(candidate.aliases.iter().map(String::as_str))
-                                    .map(|name| match_score(&query, name))
-                                    .fold(0.0, f64::max),
-                            };
-                            (score, candidate.id)
-                        })
-                        .filter(|(score, _)| *score >= DEFAULT_MATCH_THRESHOLD)
-                        .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
-                        .map(|(_, id)| id),
-                };
-                let status = runtime.http.take_transient_status();
-                let Some(matched) = matched else {
-                    return match status {
-                        Some(_) => Err(ScrapeError {
-                            transient_status: status,
-                        }),
-                        None => Ok(None),
+                let matched = if let Some(id) = ctx
+                    .external_ids
+                    .get(&plugin.manifest.external_id_key)
+                    .filter(|id| !id.trim().is_empty())
+                {
+                    id.clone()
+                } else {
+                    let mut candidates = Vec::new();
+                    let matched =
+                        search_best(id, &runtime, &ctx, &queries, &mut candidates).await?;
+                    let Some(matched) = matched else {
+                        if let Some(candidate) =
+                            candidates.iter().max_by(|a, b| a.score.total_cmp(&b.score))
+                        {
+                            result.warnings.push(format!(
+                                "{} search: {} ({:.2}, {})",
+                                id,
+                                candidate.title,
+                                candidate.score,
+                                candidate
+                                    .rejection
+                                    .expect("unmatched candidates have a rejection"),
+                            ));
+                        }
+                        return Ok(None);
                     };
+                    candidates[matched].external_id.clone()
                 };
                 let request = FetchRequest {
                     id: matched,
@@ -728,15 +834,14 @@ impl ScraperManager {
                         .map(|slot| slot.as_str().into())
                         .collect(),
                 };
-                let (applied, status) = self
+                let applied = self
                     .apply(item_id, plugin, &runtime, &ctx, &request, mode)
                     .await?;
-                Ok::<_, ScrapeError>(Some((request.id, applied, status)))
+                Ok::<_, ScrapeError>(Some((request.id, applied)))
             }
             .await;
             match applied {
-                Ok(Some((matched, applied, status))) => {
-                    result.transient_status = result.transient_status.or(status);
+                Ok(Some((matched, applied))) => {
                     result.status = AutoScrapeStatus::Succeeded;
                     game = applied.game.clone();
                     result.applied.push((id.into(), matched, applied));
@@ -745,18 +850,487 @@ impl ScraperManager {
                     }
                 }
                 Ok(None) => {}
-                Err(error) if plugin_id.is_some() => return Err(error),
                 Err(error) => {
-                    result.transient_status = result.transient_status.or(error.transient_status);
-                    result.warnings.push(format!("{id}: scrape failed"));
+                    failed = true;
+                    result.warnings.push(error.message);
                 }
             }
         }
-        if result.applied.is_empty() && !result.warnings.is_empty() {
+        if result.applied.is_empty() && failed {
             result.status = AutoScrapeStatus::Failed;
         }
+
         Ok(result)
     }
+}
+
+#[derive(Serialize)]
+struct ScoredCandidate {
+    provider: String,
+    query: String,
+    external_id: String,
+    title: String,
+    score: f64,
+    accepted: bool,
+    rejection: Option<&'static str>,
+}
+
+fn normalize_prefix_title(title: &str) -> String {
+    const HALFWIDTH_KANA: [char; 63] = [
+        '。', '「', '」', '、', '・', 'ヲ', 'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ャ', 'ュ', 'ョ', 'ッ',
+        'ー', 'ア', 'イ', 'ウ', 'エ', 'オ', 'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', 'セ',
+        'ソ', 'タ', 'チ', 'ツ', 'テ', 'ト', 'ナ', 'ニ', 'ヌ', 'ネ', 'ノ', 'ハ', 'ヒ', 'フ', 'ヘ',
+        'ホ', 'マ', 'ミ', 'ム', 'メ', 'モ', 'ヤ', 'ユ', 'ヨ', 'ラ', 'リ', 'ル', 'レ', 'ロ', 'ワ',
+        'ン', '\u{3099}', '\u{309a}',
+    ];
+    let mut normalized = String::with_capacity(title.len());
+    for (index, word) in title.split_whitespace().enumerate() {
+        if index > 0 {
+            normalized.push(' ');
+        }
+        for ch in word.chars() {
+            let ch = match ch {
+                '！'..='～' => char::from_u32(ch as u32 - 0xfee0).unwrap(),
+                '｡'..='ﾟ' => HALFWIDTH_KANA[(ch as u32 - '｡' as u32) as usize],
+                _ => ch,
+            };
+            // Compose kana voicing so that halfwidth and precomposed kana compare equally.
+            let (plain, voiced) = match ch {
+                '\u{3099}' => (
+                    "ウカキクケコサシスセソタチツテトハヒフヘホワヰヱヲ",
+                    "ヴガギグゲゴザジズゼゾダヂヅデドバビブベボヷヸヹヺ",
+                ),
+                '\u{309a}' => ("ハヒフヘホ", "パピプペポ"),
+                _ => {
+                    normalized.extend(ch.to_lowercase());
+                    continue;
+                }
+            };
+            if let Some(composed) = normalized
+                .chars()
+                .next_back()
+                .and_then(|last| {
+                    plain
+                        .chars()
+                        .zip(voiced.chars())
+                        .find(|&(base, _)| base == last)
+                })
+                .map(|(_, composed)| composed)
+            {
+                normalized.pop();
+                normalized.push(composed);
+            } else {
+                normalized.extend(ch.to_lowercase());
+            }
+        }
+    }
+    normalized
+}
+
+fn prefix_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || ch.is_ascii_punctuation()
+        || matches!(
+            ch,
+            '【' | '】' | '「' | '」' | '・' | '。' | '、' | '–' | '—' | '…'
+        )
+}
+
+fn starts_with_sequel_number(tail: &str) -> bool {
+    let tail = tail.trim_start();
+    if tail.starts_with(char::is_numeric) {
+        return true;
+    }
+    let numeral = tail.split(prefix_boundary).next().unwrap_or_default();
+    if numeral.is_empty() {
+        return false;
+    }
+
+    // Roman numerals have one group for each decimal place, in descending order.
+    let mut rest = numeral.trim_start_matches('m');
+    for (one, five, four, nine) in [
+        ('c', 'd', "cd", "cm"),
+        ('x', 'l', "xl", "xc"),
+        ('i', 'v', "iv", "ix"),
+    ] {
+        if let Some(suffix) = rest.strip_prefix(nine).or_else(|| rest.strip_prefix(four)) {
+            rest = suffix;
+        } else {
+            rest = rest.strip_prefix(five).unwrap_or(rest);
+            for _ in 0..3 {
+                if let Some(suffix) = rest.strip_prefix(one) {
+                    rest = suffix;
+                }
+            }
+        }
+    }
+    rest.is_empty()
+}
+
+fn prefix_coverage_score(primary_query: &str, candidate_name: &str) -> Option<f64> {
+    let primary = normalize_prefix_title(primary_query);
+    let candidate = normalize_prefix_title(candidate_name);
+    let mut primary_chars = primary.char_indices().filter(|(_, ch)| !ch.is_whitespace());
+    let mut matched_chars = 0;
+    let mut prefix_end = 0;
+    for ch in candidate.chars().filter(|ch| !ch.is_whitespace()) {
+        let (offset, primary_char) = primary_chars.next()?;
+        if ch != primary_char {
+            return None;
+        }
+        matched_chars += 1;
+        prefix_end = offset + primary_char.len_utf8();
+    }
+
+    // Keep the separator after the last matched character for the boundary check.
+    let tail = &primary[prefix_end..];
+    if !tail.starts_with(prefix_boundary) || starts_with_sequel_number(tail) {
+        return None;
+    }
+
+    let letters = title_letters(&candidate);
+    let eligible = if candidate.is_ascii() {
+        candidate.bytes().filter(u8::is_ascii_alphanumeric).count() >= 5
+    } else {
+        letters >= 3
+    };
+    let min_coverage = if letters >= 6
+        && candidate
+            .chars()
+            .any(|ch| !ch.is_ascii() && ch.is_alphabetic() && !ch.is_numeric())
+    {
+        0.38
+    } else {
+        0.45
+    };
+    let ratio = matched_chars as f64 / (matched_chars + primary_chars.count()) as f64;
+    (eligible && ratio >= min_coverage).then_some(0.84 + 0.14 * ratio)
+}
+
+fn match_rejection(query: &str, score: f64) -> Option<&'static str> {
+    let length = query.chars().filter(|ch| ch.is_alphanumeric()).count();
+    if length <= 6 || (query.is_ascii() && length <= 8) {
+        (score < 0.92).then_some("short_query")
+    } else {
+        (score < DEFAULT_MATCH_THRESHOLD).then_some("low_confidence")
+    }
+}
+
+fn explicit_id_matches(provider: &str, query: &str, id: &str) -> bool {
+    match provider {
+        "vndb" => {
+            query.eq_ignore_ascii_case(id)
+                && id
+                    .strip_prefix('v')
+                    .is_some_and(|digits| digits.bytes().all(|ch| ch.is_ascii_digit()))
+        }
+        "steam" => query
+            .split_once([':', '='])
+            .is_some_and(|(prefix, digits)| {
+                prefix.trim_end().eq_ignore_ascii_case("appid")
+                    && digits.trim() == id
+                    && id.bytes().all(|ch| ch.is_ascii_digit())
+            }),
+        _ => false,
+    }
+}
+
+async fn search_best(
+    provider: &str,
+    runtime: &PluginRuntime,
+    ctx: &PluginContext,
+    queries: &[String],
+    scored: &mut Vec<ScoredCandidate>,
+) -> Result<Option<usize>, String> {
+    let Some(primary_query) = queries.first() else {
+        return Ok(None);
+    };
+    for query in queries {
+        let start = scored.len();
+        for candidate in runtime.call_search(ctx, query).await? {
+            let similarity = std::iter::once(candidate.title.as_str())
+                .chain(candidate.aliases.iter().map(String::as_str))
+                .map(|name| {
+                    match_score(query, name)
+                        .max(prefix_coverage_score(primary_query, name).unwrap_or(0.0))
+                })
+                .fold(0.0, f64::max);
+            let explicit = explicit_id_matches(provider, query, &candidate.id);
+            let mut rejection = match_rejection(query, similarity);
+            let trusted_confidence = candidate
+                .confidence
+                .filter(|confidence| *confidence >= 0.99);
+            let score = if explicit {
+                rejection = None;
+                1.0
+            } else if let Some(confidence) =
+                trusted_confidence.filter(|_| rejection != Some("short_query"))
+            {
+                rejection = None;
+                similarity.max(confidence.min(1.0))
+            } else {
+                similarity
+            };
+            if candidate.id.trim().is_empty() || candidate.title.trim().is_empty() {
+                rejection = Some("invalid_candidate");
+            }
+            scored.push(ScoredCandidate {
+                provider: provider.into(),
+                query: query.clone(),
+                external_id: candidate.id,
+                title: candidate.title,
+                score,
+                accepted: false,
+                rejection,
+            });
+        }
+        if let Some((offset, best)) = scored[start..]
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, candidate)| candidate.rejection.is_none())
+            .max_by(|(_, a), (_, b)| {
+                a.score
+                    .total_cmp(&b.score)
+                    .then_with(|| b.external_id.cmp(&a.external_id))
+            })
+        {
+            best.accepted = true;
+            for candidate in &mut scored[start..] {
+                if !candidate.accepted && candidate.rejection.is_none() {
+                    candidate.rejection = Some("lower_rank");
+                }
+            }
+            return Ok(Some(start + offset));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+#[test]
+fn prefix_coverage_aligns_different_internal_spacing() {
+    let primary = "裏教師～背徳の淫悦授業～ インモラルエディション";
+    let score = prefix_coverage_score(primary, "裏教師 ～背徳の淫悦授業～").unwrap();
+    assert_eq!(
+        Some(score),
+        prefix_coverage_score(primary, "裏教師～背徳の淫悦授業～")
+    );
+    assert_eq!(
+        prefix_coverage_score(
+            "裏教師～背徳の淫悦授業～追加内容",
+            "裏教師 ～背徳の淫悦授業～"
+        ),
+        None
+    );
+
+    let score = prefix_coverage_score(
+        "牝教師 ～淫辱の教室～ 追加収録と 未公開資料の同梱版",
+        "牝教師～淫辱の教室～",
+    )
+    .unwrap();
+    assert!((0.84 + 0.14 * 0.38..0.84 + 0.14 * 0.45).contains(&score));
+    assert_eq!(
+        prefix_coverage_score("ABCDEF 未公開資料の同梱版", "ABCDEF"),
+        None
+    );
+    assert_eq!(
+        prefix_coverage_score("幻想物語 未公開資料の同梱版", "幻想物語"),
+        None
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn prefix_coverage_requires_a_complete_title_and_rejects_sequel_numbers() {
+    for (primary, title) in [
+        ("Ｌｏｎｇ　 Ｔｉｔｌｅ： إصدار خاص", "long title"),
+        ("ｶﾞｰﾃﾞﾝ　未知", "ガーデン"),
+        ("幻想世界完整作品名 任意未知发行后缀", "幻想世界完整作品名"),
+        (
+            "Long Official Title: Невідомий додаток",
+            "Long Official Title",
+        ),
+        ("Long Title: Civil", "Long Title"),
+    ] {
+        let score = prefix_coverage_score(primary, title).unwrap();
+        assert!((0.90..0.98).contains(&score), "{primary}: {score}");
+    }
+    for (primary, title) in [
+        ("裏教師2", "裏教師"),
+        ("裏教師 2", "裏教師"),
+        ("裏教師 II", "裏教師"),
+        ("裏 教師 2", "裏教師"),
+        ("裏教師 II", "裏 教師"),
+        ("裏教師 III～副題～", "裏教師"),
+        ("裏教師　ＩＶ", "裏教師"),
+        ("裏教師 V: 補足", "裏教師"),
+        ("裏教師 VI", "裏教師"),
+        ("裏教師 ２", "裏教師"),
+        ("裏教師追加内容", "裏教師"),
+        ("ABCD Unknown", "ABCD"),
+        ("作品 未知", "作品"),
+        ("Title a very long unrelated suffix", "Title"),
+        ("UKIE", "Yukie"),
+    ] {
+        assert_eq!(prefix_coverage_score(primary, title), None, "{primary}");
+    }
+
+    let primary = "牝教師2 ～淫従の螺旋～ 任意後綴";
+    assert_eq!(prefix_coverage_score(primary, "牝教師"), None);
+    assert!(
+        prefix_coverage_score(primary, "牝教師2 ～淫従の螺旋～").unwrap()
+            > prefix_coverage_score(primary, "牝教師2 ～淫従の螺旋").unwrap_or_default()
+    );
+    let primary = "Long Official Title: Subtitle Unknown";
+    assert!(
+        prefix_coverage_score(primary, "Long Official Title: Subtitle").unwrap()
+            > prefix_coverage_score(primary, "Long Official Title").unwrap()
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rejects_short_fuzzy_matches_and_scores_fallback_with_primary_query() {
+    assert_eq!(match_rejection("UKIE", 0.80), Some("short_query"));
+    let manifest =
+        PluginManifest::parse(include_str!("../../../plugins/vndb/plugin.toml"), None).unwrap();
+    let runtime = PluginRuntime::new(
+        &manifest,
+        r#"return {search = function(_, query)
+            if query == "UKIE" then
+                return {{id = "v1", title = "Yukie", confidence = 1}}
+            end
+            if query == "妻蜜ねぶり" then
+                return {{id = "v2", title = "Localized title", aliases = {"妻蜜ねぶり～蒸れた柔肌に恋して…～"}}}
+            end
+            return {}
+        end}"#
+            .into(),
+        &NetworkSettings::default(),
+    )
+    .unwrap();
+    let mut candidates = Vec::new();
+    let ctx = PluginContext::default();
+    assert_eq!(
+        search_best("vndb", &runtime, &ctx, &["UKIE".into()], &mut candidates)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(candidates[0].score, 0.8);
+    assert_eq!(candidates[0].rejection, Some("short_query"));
+    let queries = build_search_queries("妻蜜ねぶり～蒸れた柔肌に恋して…～ 任意后缀");
+    let matched = search_best("vndb", &runtime, &ctx, &queries, &mut candidates)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(candidates[matched].query, "妻蜜ねぶり");
+    let score = candidates[matched].score;
+    assert!((0.92..0.98).contains(&score));
+    assert!(candidates[matched].accepted);
+}
+
+pub async fn inspect_scrape(
+    data_dir: &Path,
+    library: &LibraryConfig,
+    limit: usize,
+    online: bool,
+) -> io::Result<Value> {
+    let start = std::time::Instant::now();
+    let preview = preview_library_scan(&library.paths, &library.scan, limit);
+    let mut providers = Vec::new();
+    let mut load_errors = Vec::new();
+    if online && !preview.items.is_empty() {
+        // Plugin settings are persisted in SQLite. Inspection uses manifest defaults.
+        let registry = ScraperManager::load_registry(
+            data_dir,
+            PluginSettings::default(),
+            Some(&library.scraper.providers),
+        )
+        .await?;
+        for id in &library.scraper.providers {
+            let invocation = registry.plugin(id).and_then(|plugin| {
+                plugin.invocation(
+                    &registry.settings,
+                    &library.scraper.language,
+                    BTreeMap::new(),
+                    true,
+                )
+            });
+            providers.push((id, invocation));
+        }
+        load_errors = registry.errors;
+    }
+    let mut counts = BTreeMap::from([
+        ("planned", 0),
+        ("skipped_invalid", 0),
+        ("matched", 0),
+        ("unmatched", 0),
+        ("rejected", 0),
+        ("error", 0),
+    ]);
+    let mut items = Vec::new();
+    for item in preview.items {
+        let queries = build_search_queries(&item.folder_name);
+        let mut candidates = Vec::new();
+        let mut matched = None;
+        let mut errors = Vec::new();
+        let (status, reason) = if queries.is_empty() {
+            ("skipped_invalid", Some("invalid_query"))
+        } else if !online {
+            ("planned", None)
+        } else {
+            for (id, invocation) in &providers {
+                match invocation {
+                    Ok((runtime, ctx)) => {
+                        match search_best(id, runtime, ctx, &queries, &mut candidates).await {
+                            Ok(found) => matched = matched.or(found),
+                            Err(error) => errors.push(error),
+                        }
+                    }
+                    Err(error) => errors.push(format!("{id} search setup: {error}")),
+                }
+            }
+            if matched.is_some() {
+                ("matched", None)
+            } else if !errors.is_empty() {
+                ("error", Some("provider_error"))
+            } else if let Some(candidate) =
+                candidates.iter().max_by(|a, b| a.score.total_cmp(&b.score))
+            {
+                ("rejected", candidate.rejection)
+            } else if providers.is_empty() {
+                ("unmatched", Some("no_providers"))
+            } else {
+                ("unmatched", Some("no_candidates"))
+            }
+        };
+        *counts.get_mut(status).expect("known inspect status") += 1;
+        items.push(serde_json::json!({
+            "folder_name": item.folder_name,
+            "category_path": item.category_path,
+            "queries": queries,
+            "status": status,
+            "reason": reason,
+            "match": matched.map(|index| &candidates[index]),
+            "candidates": candidates,
+            "errors": errors,
+        }));
+    }
+    Ok(serde_json::json!({
+        "library": library.id,
+        "online": online,
+        "use_standard_package_layout": library.scan.use_standard_package_layout,
+        "providers": library.scraper.providers,
+        "total": preview.total_games,
+        "processed": items.len(),
+        "truncated": preview.truncated,
+        "duration_ms": start.elapsed().as_millis(),
+        "counts": counts,
+        "items": items,
+        "scan_errors": preview.errors,
+        "plugin_load_errors": load_errors,
+    }))
 }
 
 fn external_root(data_dir: &Path) -> io::Result<Option<PathBuf>> {
@@ -907,20 +1481,22 @@ mod tests {
             }
         "#).unwrap();
         let config = ScraperConfig::default();
+        let library = LibraryConfig {
+            id: "pc".into(),
+            name: "PC".into(),
+            paths: vec![repo],
+            scan: ScanConfig {
+                mode: ScanMode::Flat,
+                ..Default::default()
+            },
+            scraper: config.clone(),
+        };
         let catalog = Arc::new(RwLock::new(crate::catalog::scan(
-            &[LibraryConfig {
-                id: "pc".into(),
-                name: "PC".into(),
-                paths: vec![repo],
-                scan: ScanConfig {
-                    mode: ScanMode::Flat,
-                    ..Default::default()
-                },
-                scraper: config.clone(),
-            }],
+            std::slice::from_ref(&library),
             &data,
         )));
         let manager = ScraperManager::load(data, catalog.clone()).await.unwrap();
+        manager.seed_test_library(&library);
         let item_id = crate::catalog::compute_item_id("pc", &root);
         let unmatched = crate::catalog::compute_item_id("pc", &unmatched);
         let japanese = crate::catalog::compute_item_id("pc", &japanese);
@@ -1025,7 +1601,10 @@ mod tests {
         if url.ends_with("/storesearch/") {
             assert_eq!(options.query["l"], "schinese");
             assert_eq!(options.query["cc"], "hk");
-            assert!(options.query["term"] == "Hades" || options.query["term"] == "Steam");
+            assert!(matches!(
+                options.query["term"].as_str(),
+                Some("Hades" | "Steam" | "011603")
+            ));
             let mut items = vec![json!({"id": 1, "type": "sub", "name": "Bundle"})];
             for id in 20..32 {
                 items.push(json!({"id": id, "type": "app", "name": "Hades"}));
@@ -1118,7 +1697,9 @@ mod tests {
         let keyword = runtime.call_search(&ctx, "Hades").await.unwrap();
         assert_eq!(keyword.len(), 10);
         assert_eq!(keyword[0].id, "20");
-        let direct = runtime.call_search(&ctx, "20").await.unwrap();
+        let numeric = runtime.call_search(&ctx, "011603").await.unwrap();
+        assert_eq!(numeric[0].confidence, None);
+        let direct = runtime.call_search(&ctx, "appid:20").await.unwrap();
         let poster = Some(
             "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/20/library_600x900.jpg",
         );
@@ -1190,7 +1771,10 @@ mod tests {
         assert_eq!(url, "https://api.vndb.org/kana/vn");
         let request: Value = serde_json::from_str(&options.body.unwrap()).unwrap();
         if request["filters"][0] == "search" {
-            assert_eq!(request["filters"], json!(["search", "=", "Ever17"]));
+            assert!(matches!(
+                request["filters"][2].as_str(),
+                Some("Ever17" | "011603")
+            ));
             assert_eq!(request["sort"], "searchrank");
             assert_eq!(request["results"], 10);
         } else {
@@ -1254,6 +1838,8 @@ mod tests {
             Some("2002 · エバーセブンティーン")
         );
         assert!(found[0].thumb_url.is_none());
+        let numeric = runtime.call_search(&ctx, "011603").await.unwrap();
+        assert_eq!(numeric[0].confidence, None);
         ctx.settings.insert("title_lang".into(), json!("en"));
         assert_eq!(
             runtime.call_search(&ctx, "v17").await.unwrap()[0].title,
@@ -1291,4 +1877,57 @@ mod tests {
         );
         assert!(runtime.call_test(&ctx).await.unwrap().ok);
     }
+}
+#[tokio::test]
+async fn scrape_inspection_uses_search_only_without_a_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let data = temp.path().join("data");
+    let external = data.join("plugins/steam");
+    for path in [
+        repo.join("011603"),
+        repo.join("A Good Game"),
+        external.clone(),
+    ] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(
+        external.join("plugin.toml"),
+        include_str!("../../../plugins/steam/plugin.toml"),
+    )
+    .unwrap();
+    fs::write(
+        external.join("main.lua"),
+        r#"return {
+                search = function(_, query)
+                    assert(query == "A Good Game")
+                    return {{id = "42", title = query}}
+                end,
+                fetch = function() error("unexpected fetch") end,
+            }"#,
+    )
+    .unwrap();
+    let library = LibraryConfig {
+        id: "pc".into(),
+        name: "PC".into(),
+        paths: vec![repo.clone()],
+        scan: crate::config::ScanConfig {
+            mode: crate::config::ScanMode::Flat,
+            ..Default::default()
+        },
+        scraper: ScraperConfig {
+            providers: vec!["steam".into()],
+            ..Default::default()
+        },
+    };
+    let dry = inspect_scrape(&data, &library, 2, false).await.unwrap();
+    assert_eq!(dry["counts"]["planned"], 1);
+    assert_eq!(dry["counts"]["skipped_invalid"], 1);
+    assert_eq!(dry["items"][1]["candidates"], serde_json::json!([]));
+    let online = inspect_scrape(&data, &library, 2, true).await.unwrap();
+    assert_eq!(online["counts"]["matched"], 1);
+    assert_eq!(online["items"][1]["match"]["external_id"], "42");
+    assert_eq!(online["items"][1]["match"]["score"], 1.0);
+    assert_eq!(fs::read_dir(&data).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(repo.join("A Good Game")).unwrap().count(), 0);
 }

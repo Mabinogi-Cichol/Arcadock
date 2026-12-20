@@ -2,10 +2,12 @@ mod api;
 mod auth;
 mod catalog;
 mod config;
+mod db;
 mod distribution;
 mod embed;
 mod plugin;
 
+use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -17,7 +19,8 @@ use tracing::Level;
 use tracing_subscriber::EnvFilter;
 
 use crate::api::AppState;
-use crate::config::{CliArgs, ConfigSource};
+use crate::config::{AppConfig, CliArgs, Command, ConfigSource, InspectAction};
+use crate::db::{Db, DbError};
 
 pub fn build_app(state: AppState) -> Router {
     api::api_router(state)
@@ -32,8 +35,70 @@ pub fn build_app(state: AppState) -> Router {
         )
 }
 
+fn load_index(
+    config: &AppConfig,
+) -> Result<(Db, catalog::Catalog, Vec<String>), Box<dyn std::error::Error + Send + Sync>> {
+    let db = Db::open(&config.data_dir.join("arcadock.db"))?;
+    let now = catalog::format_utc(std::time::SystemTime::now());
+    if !db.libraries_seeded()? {
+        db.seed_libraries(&config.seed_libraries()?, &now)?;
+    }
+    if let ConfigSource::SingleRepo(path) = &config.source {
+        match db.get_library("default")? {
+            Some(mut library) if library.config.paths.as_slice() != [path.as_path()] => {
+                library.config.paths = vec![path.clone()];
+                db.update_library_config(&library.config, true, &now)?;
+            }
+            None => db.insert_library(&config::single_library(path), &now)?,
+            Some(_) => {}
+        }
+    }
+    let libraries = db.list_libraries()?;
+    let pending = libraries
+        .iter()
+        .filter(|library| library.scan.last_scanned_at.is_none())
+        .map(|library| library.config.id.clone())
+        .collect();
+    let catalog = catalog::from_storage(
+        &libraries,
+        db.list_games(None)?,
+        db.list_scan_errors(None)?,
+        &config.data_dir,
+    );
+    Ok((db, catalog, pending))
+}
+
+async fn inspect(action: InspectAction) -> Result<(), String> {
+    let args = match &action {
+        InspectAction::Scan(args) | InspectAction::Scrape { args, .. } => args,
+    };
+    let (config, library) = config::load_inspect_library(args)?;
+    let output = match action {
+        InspectAction::Scan(args) => catalog::inspect_scan(&library, args.limit),
+        InspectAction::Scrape { args, online } => {
+            plugin::inspect_scrape(&config.data_dir, &library, args.limit, online)
+                .await
+                .map_err(|error| error.to_string())?
+        }
+    };
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer_pretty(&mut stdout, &output).map_err(|error| error.to_string())?;
+    writeln!(stdout).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
+    let mut cli = CliArgs::parse();
+    if let Some(Command::Inspect { action }) = cli.command.take() {
+        return match inspect(action).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -41,20 +106,39 @@ async fn main() -> ExitCode {
         )
         .init();
 
-    let config = match config::load_from_cli(CliArgs::parse()) {
+    let config = match config::load_from_cli(cli) {
         Ok(config) => Arc::new(config),
         Err(error) => {
             eprintln!("{}", error.public_message());
             return ExitCode::FAILURE;
         }
     };
-    let auth = match auth::AuthStore::load(&config.data_dir) {
-        Ok(store) => Arc::new(store),
+    let index_config = config.clone();
+    let (state, pending_scans) = match tokio::task::spawn_blocking(move || {
+        let (db, catalog, pending_scans) = load_index(&index_config)?;
+        AppState::new(index_config, catalog, db).map(|state| (state, pending_scans))
+    })
+    .await
+    {
+        Ok(Ok(index)) => index,
+        Ok(Err(error)) => {
+            eprintln!("failed to load application state: {error}");
+            if matches!(error.downcast_ref::<DbError>(), Some(DbError::Open { .. })) {
+                eprintln!("Back up or remove arcadock.db, then restart Arcadock to rebuild the index by scanning the libraries.");
+            }
+            return ExitCode::FAILURE;
+        }
         Err(error) => {
-            eprintln!("failed to load auth store: {error}");
+            eprintln!("application state initialization task failed: {error}");
             return ExitCode::FAILURE;
         }
     };
+    let library_count = state
+        .catalog
+        .read()
+        .expect("catalog lock poisoned")
+        .libraries
+        .len();
     if config
         .admin_token
         .as_deref()
@@ -64,8 +148,6 @@ async fn main() -> ExitCode {
             "admin_token is deprecated; migrate to local admin accounts (bearer token remains temporarily active for headless automation)"
         );
     }
-    let catalog = catalog::empty_from_config(&config.libraries, &config.data_dir);
-    let state = AppState::new(config.clone(), catalog, auth);
     state.scraper.initialize().await;
     let listener = match tokio::net::TcpListener::bind(config.listen).await {
         Ok(listener) => listener,
@@ -81,71 +163,12 @@ async fn main() -> ExitCode {
             ConfigSource::File(_) => "file",
             ConfigSource::SingleRepo(_) => "single_repo",
         },
-        library_count = config.libraries.len(),
+        library_count,
+        pending_scan_count = pending_scans.len(),
         admin_rescan_enabled = config.admin_token.is_some(),
-        "Arcadock started (background initial scan queued)"
+        "Arcadock started"
     );
-
-    // Run initial library scans in the background so HTTP startup is never blocked by slow NAS paths.
-    let initial_libs = config.libraries.clone();
-    for lib in &initial_libs {
-        state.start_scanning_library(&lib.id);
-    }
-    let scan_state = state.clone();
-    tokio::spawn(async move {
-        for lib in initial_libs {
-            let id = lib.id.clone();
-            tracing::info!(library_id = %id, name = %lib.name, "scanning library");
-            let started = std::time::Instant::now();
-            let scanned_at = catalog::format_utc(std::time::SystemTime::now());
-            let data_dir = scan_state.config.data_dir.clone();
-            let scan_lib = lib.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                catalog::scan_single_library(&scan_lib, &data_dir)
-            })
-            .await;
-            match result {
-                Ok((snapshot, new_games, new_errors)) => {
-                    let duration_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    let game_count = snapshot.game_count;
-                    let error_count = snapshot.error_count;
-                    let mut catalog = scan_state
-                        .catalog
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if catalog.libraries.iter().any(|existing| existing.id == id) {
-                        catalog.replace_library(
-                            &id,
-                            snapshot,
-                            new_games,
-                            new_errors,
-                            scanned_at,
-                            duration_ms,
-                        );
-                    }
-                    drop(catalog);
-                    scan_state.scrape_jobs.start_auto_scrape_if_needed(
-                        &scan_state.scraper,
-                        &id,
-                        &lib.scraper,
-                        true,
-                    );
-                    tracing::info!(
-                        library_id = %id,
-                        game_count,
-                        error_count,
-                        duration_ms,
-                        "library scan finished"
-                    );
-                }
-                Err(error) => {
-                    tracing::error!(library_id = %id, %error, "library scan task failed");
-                }
-            }
-            scan_state.finish_scanning_library(&id);
-        }
-    });
+    state.spawn_library_scans(pending_scans);
 
     let app = build_app(state);
     if let Err(error) = axum::serve(listener, app)

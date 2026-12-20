@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::{LibraryConfig, ScanConfig, ScanMode};
+use crate::db::{StoredGame, StoredGameComponent, StoredGameMetadata, StoredLibrary};
 
 #[derive(Debug, Clone)]
 pub struct Catalog {
@@ -20,6 +21,7 @@ pub struct Catalog {
     pub etag: String,
     pub scan_errors: Vec<ScanError>,
     pub source_paths: Vec<PathBuf>,
+    scan_times: BTreeMap<String, (String, u64)>,
 }
 
 impl Catalog {
@@ -116,47 +118,13 @@ impl Catalog {
             .retain(|error| error.library_id != library_id);
         self.scan_errors.extend(new_errors);
         self.scan_errors.sort_unstable();
-        self.scanned_at = scanned_at;
-        self.duration_ms = duration_ms;
+        self.scan_times
+            .insert(library_id.to_owned(), (scanned_at, duration_ms));
+        self.refresh_scan_time();
         self.recompute_etag();
     }
 
-    pub fn upsert_library(
-        &mut self,
-        snapshot: LibrarySnapshot,
-        new_games: Vec<GameRecord>,
-        new_errors: Vec<ScanError>,
-        source_paths: Vec<PathBuf>,
-        scanned_at: String,
-        duration_ms: u64,
-    ) {
-        let library_id = snapshot.id.clone();
-        self.source_paths = source_paths;
-        self.replace_library(
-            &library_id,
-            snapshot,
-            new_games,
-            new_errors,
-            scanned_at,
-            duration_ms,
-        );
-    }
-
-    pub fn rename_library(&mut self, library_id: &str, name: String) -> bool {
-        let Some(lib) = self.libraries.iter_mut().find(|lib| lib.id == library_id) else {
-            return false;
-        };
-        lib.name = name;
-        self.recompute_etag();
-        true
-    }
-
-    pub fn remove_library(
-        &mut self,
-        library_id: &str,
-        source_paths: Vec<PathBuf>,
-        scanned_at: String,
-    ) -> bool {
+    pub fn remove_library(&mut self, library_id: &str, source_paths: Vec<PathBuf>) -> bool {
         let Some(index) = self.libraries.iter().position(|lib| lib.id == library_id) else {
             return false;
         };
@@ -171,37 +139,67 @@ impl Catalog {
         self.scan_errors
             .retain(|error| error.library_id != library_id);
         self.source_paths = source_paths;
-        self.scanned_at = scanned_at;
-        self.duration_ms = 0;
+        self.scan_times.remove(library_id);
+        self.refresh_scan_time();
         self.recompute_etag();
         true
     }
 
-    pub fn ensure_library_stub(
+    pub fn configure_library(
         &mut self,
-        library: &LibraryConfig,
-        data_dir: &Path,
+        snapshot: LibrarySnapshot,
         source_paths: Vec<PathBuf>,
+        needs_scan: bool,
     ) {
-        if let Some(existing) = self.libraries.iter_mut().find(|lib| lib.id == library.id) {
-            existing.name = library.name.clone();
-            existing.path_count = library.paths.len();
+        if needs_scan {
+            self.scan_times.remove(&snapshot.id);
+            self.refresh_scan_time();
+        }
+        if let Some(existing) = self.libraries.iter_mut().find(|lib| lib.id == snapshot.id) {
+            existing.name = snapshot.name;
+            existing.path_count = snapshot.path_count;
         } else {
-            let (cover_path, cover_digest) = read_library_cover(data_dir, &library.id);
-            self.libraries.push(LibrarySnapshot {
-                id: library.id.clone(),
-                name: library.name.clone(),
-                game_count: 0,
-                path_count: library.paths.len(),
-                error_count: 0,
-                total_size_bytes: 0,
-                cover_path,
-                cover_digest,
-                preview_covers: Vec::new(),
-            });
+            self.libraries.push(snapshot);
         }
         self.source_paths = source_paths;
         self.recompute_etag();
+    }
+
+    fn refresh_scan_time(&mut self) {
+        if let Some((scanned_at, duration_ms)) = self.scan_times.values().max() {
+            self.scanned_at.clone_from(scanned_at);
+            self.duration_ms = *duration_ms;
+        } else {
+            self.scanned_at = format_utc(UNIX_EPOCH);
+            self.duration_ms = 0;
+        }
+    }
+
+    pub fn titled_scan_errors<'a>(&'a self, errors: &'a [ScanError]) -> impl Serialize + 'a {
+        #[derive(Serialize)]
+        struct TitledScanError<'a> {
+            #[serde(flatten)]
+            error: &'a ScanError,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            item_title: Option<&'a str>,
+        }
+
+        errors
+            .iter()
+            .map(|error| TitledScanError {
+                error,
+                item_title: error
+                    .item_id
+                    .as_deref()
+                    .and_then(|id| self.get_game(id))
+                    .map(|game| game.title.as_str())
+                    .or_else(|| {
+                        Path::new(&error.path)
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                    }),
+            })
+            .collect::<Vec<_>>()
     }
 
     pub fn reload_library_cover(
@@ -271,6 +269,21 @@ pub struct LibrarySnapshot {
 }
 
 impl LibrarySnapshot {
+    pub fn new(library: &LibraryConfig, data_dir: &Path) -> Self {
+        let (cover_path, cover_digest) = read_library_cover(data_dir, &library.id);
+        Self {
+            id: library.id.clone(),
+            name: library.name.clone(),
+            game_count: 0,
+            path_count: library.paths.len(),
+            error_count: 0,
+            total_size_bytes: 0,
+            cover_path,
+            cover_digest,
+            preview_covers: Vec::new(),
+        }
+    }
+
     pub fn cover_url(&self) -> Option<String> {
         self.cover_path.as_ref().map(|_| {
             format!(
@@ -358,6 +371,8 @@ pub struct GameComponent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScanPreviewItem {
+    #[serde(skip)]
+    pub root_path: PathBuf,
     pub relative_path: String,
     pub folder_name: String,
     pub category_path: Vec<String>,
@@ -565,9 +580,88 @@ pub fn preview_library_scan(
     }
 }
 
+pub(crate) fn hash_name(name: &str) -> bool {
+    matches!(name.len(), 32 | 40 | 64) && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub fn inspect_scan(library: &LibraryConfig, limit: usize) -> serde_json::Value {
+    let start = Instant::now();
+    let preview = preview_library_scan(&library.paths, &library.scan, usize::MAX);
+    let mut errors = preview.errors;
+    let mut component_counts = BTreeMap::new();
+    let mut suspects = BTreeMap::from([("package_name", 0), ("numeric", 0), ("hash", 0)]);
+    let mut items = Vec::new();
+    let component_layout =
+        library.scan.use_standard_package_layout || !library.scan.component_subdirs.is_empty();
+    for (index, item) in preview.items.into_iter().enumerate() {
+        let name = item.folder_name.to_lowercase();
+        if standard_component_kind(&name).is_some() {
+            *suspects.get_mut("package_name").unwrap() += 1;
+        }
+        if !name.is_empty() && name.chars().all(char::is_numeric) {
+            *suspects.get_mut("numeric").unwrap() += 1;
+        }
+        if hash_name(&name) {
+            *suspects.get_mut("hash").unwrap() += 1;
+        }
+        let mut count_component = |kind: Option<&str>| {
+            *component_counts
+                .entry(kind.unwrap_or("custom").to_owned())
+                .or_insert(0) += 1;
+        };
+        if index < limit {
+            let id = compute_item_id(&library.id, &item.root_path);
+            let (_, file_count, components) =
+                measure_directory(&item.root_path, library, &id, &mut errors);
+            for component in &components {
+                count_component(component.kind.as_deref());
+            }
+            items.push(serde_json::json!({
+                "folder_name": item.folder_name,
+                "category_path": item.category_path,
+                "root_path": item.root_path,
+                "matched_by": item.matched_by,
+                "components": components,
+                "file_count": file_count,
+            }));
+        } else if component_layout {
+            let id = compute_item_id(&library.id, &item.root_path);
+            for entry in read_entries(&item.root_path, &library.id, Some(&id), &mut errors) {
+                let kind = entry
+                    .and_then(|entry| Ok(entry.file_type()?.is_dir().then(|| entry.file_name())));
+                match kind {
+                    Ok(Some(name)) => {
+                        if let Some(kind) =
+                            component_kind(&library.scan, &name.to_string_lossy().to_lowercase())
+                        {
+                            count_component(kind);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        errors.push(scan_error(&library.id, Some(&id), &item.root_path, error))
+                    }
+                }
+            }
+        }
+    }
+    errors.sort_unstable();
+    serde_json::json!({
+        "library": library.id,
+        "use_standard_package_layout": library.scan.use_standard_package_layout,
+        "total": preview.total_games,
+        "ignored_count": preview.ignored_count,
+        "duration_ms": start.elapsed().as_millis(),
+        "component_counts": component_counts,
+        "suspect_counts": suspects,
+        "truncated": preview.total_games > items.len(),
+        "items": items,
+        "scan_errors": errors,
+    })
+}
+
 struct DiscoveredGame {
     id: String,
-    root_path: PathBuf,
     item: ScanPreviewItem,
 }
 
@@ -740,8 +834,8 @@ impl Discovery<'_> {
                 if self.seen_ids.insert(id.clone()) {
                     emit(DiscoveredGame {
                         id,
-                        root_path: path,
                         item: ScanPreviewItem {
+                            root_path: path,
                             relative_path,
                             folder_name,
                             category_path: category.clone(),
@@ -977,7 +1071,7 @@ fn classify_directory(
     }
 }
 
-fn component_kind(scan: &ScanConfig, name: &str) -> Option<Option<&'static str>> {
+fn standard_component_kind(name: &str) -> Option<&'static str> {
     const STANDARD: &[&str] = &[
         "base",
         "dlc",
@@ -992,8 +1086,12 @@ fn component_kind(scan: &ScanConfig, name: &str) -> Option<Option<&'static str>>
         "soundtrack",
         "ost",
     ];
+    STANDARD.iter().copied().find(|slot| *slot == name)
+}
+
+fn component_kind(scan: &ScanConfig, name: &str) -> Option<Option<&'static str>> {
     if scan.use_standard_package_layout {
-        if let Some(slot) = STANDARD.iter().copied().find(|slot| *slot == name) {
+        if let Some(slot) = standard_component_kind(name) {
             return Some(Some(slot));
         }
     }
@@ -1032,57 +1130,164 @@ pub fn scan_single_library(
     scan_errors.extend(discovery.errors);
     sort_games(&mut games);
     scan_errors.sort_unstable();
-    let preview_covers = compute_preview_covers(&games, library_id);
-    let (cover_path, cover_digest) = read_library_cover(data_dir, library_id);
-    let snapshot = LibrarySnapshot {
-        id: library_id.clone(),
-        name: library.name.clone(),
-        game_count: games.len(),
-        path_count: library.paths.len(),
-        error_count: scan_errors.len(),
-        total_size_bytes,
-        cover_path,
-        cover_digest,
-        preview_covers,
-    };
+    let mut snapshot = LibrarySnapshot::new(library, data_dir);
+    snapshot.game_count = games.len();
+    snapshot.error_count = scan_errors.len();
+    snapshot.total_size_bytes = total_size_bytes;
+    snapshot.preview_covers = compute_preview_covers(&games, library_id);
     (snapshot, games, scan_errors)
 }
 
-pub fn empty_from_config(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
-    let snapshots = libraries
-        .iter()
-        .map(|library| {
-            let (cover_path, cover_digest) = read_library_cover(data_dir, &library.id);
-            LibrarySnapshot {
-                id: library.id.clone(),
-                name: library.name.clone(),
-                game_count: 0,
-                path_count: library.paths.len(),
-                error_count: 0,
-                total_size_bytes: 0,
-                cover_path,
-                cover_digest,
-                preview_covers: Vec::new(),
-            }
+pub fn from_storage(
+    libraries: &[StoredLibrary],
+    games: Vec<StoredGame>,
+    mut scan_errors: Vec<ScanError>,
+    data_dir: &Path,
+) -> Catalog {
+    let mut games: Vec<_> = games
+        .into_iter()
+        .map(|stored| {
+            let mut game = GameRecord {
+                id: stored.id,
+                library_id: stored.library_id,
+                folder_name: stored.folder_name,
+                category_path: stored.category_path,
+                components: stored
+                    .components
+                    .into_iter()
+                    .map(|component| GameComponent {
+                        name: component.name,
+                        kind: component.kind,
+                        root_path: component.root_path,
+                        size_bytes: component.size_bytes,
+                        file_count: component.file_count,
+                    })
+                    .collect(),
+                root_path: stored.root_path,
+                source_kind: stored.source_kind,
+                size_bytes: stored.size_bytes,
+                file_count: stored.file_count,
+                has_metadata: stored.metadata.has_metadata,
+                title: stored.metadata.title,
+                sort_title: stored.metadata.sort_title,
+                version: stored.metadata.version,
+                summary: stored.metadata.summary,
+                launch: stored.metadata.launch,
+                steam: stored.metadata.steam,
+                external_ids: stored.metadata.external_ids,
+                assets: BTreeMap::new(),
+                asset_digest: [0; 32],
+            };
+            read_game_assets(&mut game, data_dir);
+            game
         })
         .collect();
+    sort_games(&mut games);
+    scan_errors.sort_unstable();
     let mut catalog = Catalog {
-        libraries: snapshots,
-        games: Vec::new(),
-        games_by_id: HashMap::new(),
-        scanned_at: format_utc(SystemTime::now()),
+        libraries: libraries
+            .iter()
+            .map(|library| {
+                let mut snapshot = LibrarySnapshot::new(&library.config, data_dir);
+                snapshot.game_count = library.scan.game_count as usize;
+                snapshot.error_count = library.scan.error_count as usize;
+                snapshot.total_size_bytes = library.scan.total_size_bytes;
+                snapshot.preview_covers = compute_preview_covers(&games, &snapshot.id);
+                snapshot
+            })
+            .collect(),
+        games_by_id: games
+            .iter()
+            .enumerate()
+            .map(|(index, game)| (game.id.clone(), index))
+            .collect(),
+        games,
+        scanned_at: String::new(),
         duration_ms: 0,
         etag: String::new(),
-        scan_errors: Vec::new(),
+        scan_errors,
         source_paths: libraries
             .iter()
-            .flat_map(|library| library.paths.iter().cloned())
+            .flat_map(|library| library.config.paths.iter().cloned())
+            .collect(),
+        scan_times: libraries
+            .iter()
+            .filter_map(|library| {
+                let scanned_at = library.scan.last_scanned_at.clone()?;
+                Some((
+                    library.config.id.clone(),
+                    (scanned_at, library.scan.last_duration_ms),
+                ))
+            })
             .collect(),
     };
+    catalog.refresh_scan_time();
     catalog.recompute_etag();
     catalog
 }
 
+impl GameRecord {
+    pub fn stored_metadata(&self) -> StoredGameMetadata {
+        StoredGameMetadata {
+            has_metadata: self.has_metadata,
+            title: self.title.clone(),
+            sort_title: self.sort_title.clone(),
+            version: self.version.clone(),
+            summary: self.summary.clone(),
+            launch: self.launch.clone(),
+            steam: self.steam.clone(),
+            external_ids: self.external_ids.clone(),
+        }
+    }
+
+    pub fn to_stored(&self, updated_at: &str) -> StoredGame {
+        StoredGame {
+            id: self.id.clone(),
+            library_id: self.library_id.clone(),
+            folder_name: self.folder_name.clone(),
+            category_path: self.category_path.clone(),
+            components: self
+                .components
+                .iter()
+                .map(|component| StoredGameComponent {
+                    name: component.name.clone(),
+                    kind: component.kind.clone(),
+                    root_path: component.root_path.clone(),
+                    size_bytes: component.size_bytes,
+                    file_count: component.file_count,
+                })
+                .collect(),
+            root_path: self.root_path.clone(),
+            source_kind: self.source_kind,
+            size_bytes: self.size_bytes,
+            file_count: self.file_count,
+            metadata: self.stored_metadata(),
+            updated_at: updated_at.to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn empty_from_config(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
+    let libraries: Vec<_> = libraries
+        .iter()
+        .cloned()
+        .map(|config| StoredLibrary {
+            config,
+            scan: crate::db::LibraryScanStats {
+                game_count: 0,
+                error_count: 0,
+                total_size_bytes: 0,
+                last_scanned_at: None,
+                last_duration_ms: 0,
+            },
+            updated_at: String::new(),
+        })
+        .collect();
+    from_storage(&libraries, Vec::new(), Vec::new(), data_dir)
+}
+
+#[cfg(test)]
 pub fn scan(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
     let started = Instant::now();
     let scanned_at = format_utc(SystemTime::now());
@@ -1107,6 +1312,7 @@ pub fn scan(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
         games,
         games_by_id,
         scanned_at,
+        scan_times: BTreeMap::new(),
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         etag: String::new(),
         scan_errors,
@@ -1125,11 +1331,8 @@ fn scan_game(
     data_dir: &Path,
     scan_errors: &mut Vec<ScanError>,
 ) -> GameRecord {
-    let DiscoveredGame {
-        id,
-        root_path,
-        item,
-    } = found;
+    let DiscoveredGame { id, item } = found;
+    let root_path = item.root_path;
     let (size_bytes, file_count, components) =
         measure_directory(&root_path, library, &id, scan_errors);
     let mut game = GameRecord {
@@ -1188,9 +1391,21 @@ pub fn read_game_meta(game: &mut GameRecord, data_dir: &Path, scan_errors: &mut 
         .map(str::to_owned)
         .collect();
 
+    game.has_metadata = has_metadata;
+    game.title = title;
+    game.sort_title = sort_title;
+    game.version = metadata.version;
+    game.summary = metadata.summary;
+    game.launch = metadata.launch;
+    game.steam = metadata.steam;
+    game.external_ids = metadata.external_ids;
+    read_game_assets(game, data_dir);
+}
+
+fn read_game_assets(game: &mut GameRecord, data_dir: &Path) {
     let mut assets = BTreeMap::new();
     let mut asset_digest = Sha256::new();
-    let asset_dir = meta_dir.join("assets");
+    let asset_dir = data_dir.join("meta").join(&game.id).join("assets");
     for slot in AssetSlot::ALL {
         for ext in AssetSlot::EXTENSIONS {
             let path = asset_dir.join(format!("{}.{ext}", slot.as_str()));
@@ -1207,14 +1422,6 @@ pub fn read_game_meta(game: &mut GameRecord, data_dir: &Path, scan_errors: &mut 
             }
         }
     }
-    game.has_metadata = has_metadata;
-    game.title = title;
-    game.sort_title = sort_title;
-    game.version = metadata.version;
-    game.summary = metadata.summary;
-    game.launch = metadata.launch;
-    game.steam = metadata.steam;
-    game.external_ids = metadata.external_ids;
     game.assets = assets;
     game.asset_digest = asset_digest.finalize().into();
 }
@@ -1379,6 +1586,42 @@ pub fn format_utc(time: SystemTime) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn scan_inspection_counts_components_and_suspects_past_the_display_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_fixture(root, "Vendor/011603/base/game.exe", b"game");
+        write_fixture(root, "Vendor/Patch Game/archive/files.zip", b"archive");
+        write_fixture(root, "Vendor/Extras/manual/guide.pdf", b"guide");
+        let library = library("gal", &[root]);
+        let config = LibraryConfig {
+            scan: ScanConfig {
+                mode: ScanMode::Auto,
+                use_standard_package_layout: true,
+                force_category_paths: vec!["Vendor".into()],
+                ..Default::default()
+            },
+            ..library
+        };
+        let report = inspect_scan(&config, 1);
+        assert_eq!(report["total"], 3);
+        assert_eq!(report["truncated"], true);
+        assert_eq!(
+            report["component_counts"],
+            serde_json::json!({"base": 1, "archive": 1, "manual": 1})
+        );
+        assert_eq!(report["suspect_counts"]["numeric"], 1);
+        assert_eq!(report["suspect_counts"]["package_name"], 1);
+        assert_eq!(report["items"][0]["folder_name"], "011603");
+        assert_eq!(
+            report["items"][0]["category_path"],
+            serde_json::json!(["Vendor"])
+        );
+        assert_eq!(report["items"][0]["file_count"], 1);
+        assert_eq!(report["items"][0]["components"][0]["kind"], "base");
+        assert_eq!(report["scan_errors"], serde_json::json!([]));
+    }
+
     fn library(id: &str, paths: &[&Path]) -> LibraryConfig {
         LibraryConfig {
             id: id.into(),
@@ -1430,6 +1673,7 @@ mod tests {
             assert_eq!(
                 result.items,
                 [ScanPreviewItem {
+                    root_path: root.join("Game"),
                     relative_path: "Game".into(),
                     folder_name: "Game".into(),
                     category_path: vec![],
@@ -1451,6 +1695,7 @@ mod tests {
         assert_eq!(
             result.items,
             [ScanPreviewItem {
+                root_path: root.join("Genre/Game2"),
                 relative_path: "Genre/Game2".into(),
                 folder_name: "Game2".into(),
                 category_path: vec!["Genre".into()],

@@ -3,10 +3,10 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{HeaderMap, HOST, LOCATION, PROXY_AUTHORIZATION};
+use reqwest::header::{HeaderMap, HOST, LOCATION, PROXY_AUTHORIZATION, RETRY_AFTER};
 use reqwest::{Client, Method, Response, StatusCode};
 use serde::Deserialize;
 use url::Url;
@@ -16,8 +16,10 @@ use super::settings::NetworkSettings;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
+const REQUEST_TIMEOUT: &str = "plugin HTTP request timed out";
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct HttpOptions {
     pub headers: BTreeMap<String, String>,
@@ -38,7 +40,7 @@ pub struct PluginHttpClient {
     allowed_hosts: Vec<String>,
     timeout: Duration,
     direct: bool,
-    transient_status: Arc<AtomicU16>,
+    last_status: Arc<AtomicU16>,
     #[cfg(test)]
     pub(super) mock: Option<MockTransport>,
 }
@@ -70,7 +72,7 @@ impl PluginHttpClient {
             allowed_hosts,
             timeout,
             direct,
-            transient_status: Arc::default(),
+            last_status: Arc::default(),
             #[cfg(test)]
             mock: None,
         })
@@ -82,6 +84,42 @@ impl PluginHttpClient {
         url: &str,
         options: HttpOptions,
     ) -> Result<HttpResponse, &'static str> {
+        self.send_with_retry(method, url, options, MAX_BODY_BYTES)
+            .await
+    }
+
+    async fn send_with_retry(
+        &self,
+        method: &str,
+        url: &str,
+        options: HttpOptions,
+        max_bytes: usize,
+    ) -> Result<HttpResponse, &'static str> {
+        for attempt in 0..2 {
+            let result = self
+                .send_once(method, url, options.clone(), max_bytes, true)
+                .await;
+            let delay = match &result {
+                Ok(response) if retryable(response.status) => {
+                    retry_after(&response.headers, SystemTime::now())
+                }
+                Err(reason) if *reason == REQUEST_TIMEOUT => None,
+                _ => return result,
+            };
+            tokio::time::sleep(delay.unwrap_or(Duration::from_millis(200 << attempt))).await;
+        }
+        self.send_once(method, url, options, max_bytes, false).await
+    }
+
+    async fn send_once(
+        &self,
+        method: &str,
+        url: &str,
+        options: HttpOptions,
+        max_bytes: usize,
+        may_retry: bool,
+    ) -> Result<HttpResponse, &'static str> {
+        self.record_status(0);
         #[cfg(test)]
         if let Some(mock) = self.mock {
             let response = mock(method, url, options)?;
@@ -95,43 +133,32 @@ impl PluginHttpClient {
         Ok(HttpResponse {
             status,
             headers: response.headers().clone(),
-            body: read_body(response, MAX_BODY_BYTES).await?,
+            body: if may_retry && retryable(status) {
+                Vec::new()
+            } else {
+                read_body(response, max_bytes).await?
+            },
         })
     }
 
     pub async fn download_image(&self, url: &str) -> Result<(Vec<u8>, &'static str), &'static str> {
-        #[cfg(test)]
-        if self.mock.is_some() {
-            let response = self
-                .send_request("GET", url, HttpOptions::default())
-                .await?;
-            if !(200..300).contains(&response.status) || response.body.len() > MAX_IMAGE_BYTES {
-                return Err("invalid image response");
-            }
-            let extension = image_extension(&response.body).ok_or("unsupported image format")?;
-            return Ok((response.body, extension));
-        }
         let response = self
-            .request(Method::GET, url, HttpOptions::default())
+            .send_with_retry("GET", url, HttpOptions::default(), MAX_IMAGE_BYTES)
             .await?;
-        self.record_status(response.status().as_u16());
-        if !response.status().is_success() {
-            return Err("image request returned an unsuccessful HTTP status");
+        if !(200..300).contains(&response.status) || response.body.len() > MAX_IMAGE_BYTES {
+            return Err("invalid image response");
         }
-        let body = read_body(response, MAX_IMAGE_BYTES).await?;
-        let extension = image_extension(&body).ok_or("unsupported image format")?;
-        Ok((body, extension))
+        let extension = image_extension(&response.body).ok_or("unsupported image format")?;
+        Ok((response.body, extension))
     }
 
     fn record_status(&self, status: u16) {
-        if status == 429 || (500..600).contains(&status) {
-            self.transient_status.store(status, Ordering::Relaxed);
-        }
+        self.last_status.store(status, Ordering::Relaxed);
     }
 
-    pub(super) fn take_transient_status(&self) -> Option<u16> {
-        let status = self.transient_status.swap(0, Ordering::Relaxed);
-        (status != 0).then_some(status)
+    pub(super) fn take_error_status(&self) -> Option<u16> {
+        let status = self.last_status.swap(0, Ordering::Relaxed);
+        (status >= 400).then_some(status)
     }
 
     async fn request(
@@ -178,10 +205,15 @@ impl PluginHttpClient {
             if let Some(body) = &body {
                 request = request.body(body.clone());
             }
-            let response = request
-                .send()
-                .await
-                .map_err(|_| "plugin HTTP request failed")?;
+            let response = request.send().await.map_err(|error| {
+                if error.is_timeout() {
+                    REQUEST_TIMEOUT
+                } else if error.is_connect() {
+                    "plugin HTTP connection failed"
+                } else {
+                    "plugin HTTP request failed"
+                }
+            })?;
             let status = response.status();
             if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
                 return Ok(response);
@@ -252,6 +284,38 @@ impl PluginHttpClient {
     }
 }
 
+fn retryable(status: u16) -> bool {
+    status == 429 || (500..600).contains(&status)
+}
+
+fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds).min(MAX_RETRY_DELAY));
+    }
+    // Compare the IMF-fixdate with UTC at the possible delays, since the wait is capped.
+    let (_, date) = value.split_once(", ")?;
+    let mut parts = date.split_whitespace();
+    let day = parts.next()?;
+    let month = parts.next()?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|name| *name == month)?
+        + 1;
+    let year = parts.next()?;
+    let time = parts.next()?;
+    if parts.next() != Some("GMT") || parts.next().is_some() {
+        return None;
+    }
+    let deadline = format!("{year}-{month:02}-{day}T{time}Z");
+    (0..MAX_RETRY_DELAY.as_secs())
+        .map(Duration::from_secs)
+        .find(|delay| crate::catalog::format_utc(now + *delay) >= deadline)
+        .or(Some(MAX_RETRY_DELAY))
+}
+
 fn host_matches(host: &str, pattern: &str) -> bool {
     let Some(domain) = pattern.strip_prefix("*.") else {
         return host.eq_ignore_ascii_case(pattern);
@@ -315,11 +379,13 @@ async fn read_body(mut response: Response, max: usize) -> Result<Vec<u8>, &'stat
         return Err("HTTP response body exceeds its size limit");
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "cannot read HTTP response body")?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        if error.is_timeout() {
+            REQUEST_TIMEOUT
+        } else {
+            "cannot read HTTP response body"
+        }
+    })? {
         if chunk.len() > max - body.len() {
             return Err("HTTP response body exceeds its size limit");
         }
@@ -343,6 +409,54 @@ fn image_extension(body: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retries_timeout_and_retry_after_then_returns_success() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let mut client = PluginHttpClient::new(Vec::new(), &NetworkSettings::default()).unwrap();
+        client.mock = Some(|_, _, _| {
+            let mut headers = HeaderMap::new();
+            let status = match CALLS.fetch_add(1, Ordering::Relaxed) {
+                0 => return Err(REQUEST_TIMEOUT),
+                1 => {
+                    headers.insert(RETRY_AFTER, "0".parse().unwrap());
+                    429
+                }
+                2 => 200,
+                _ => panic!("retry budget exhausted"),
+            };
+            Ok(HttpResponse {
+                status,
+                headers,
+                body: Vec::new(),
+            })
+        });
+        let response = client
+            .send_request("GET", "https://example.com", HttpOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 3);
+        assert_eq!(client.take_error_status(), None);
+    }
+
+    #[test]
+    fn caps_retry_after_seconds_and_http_dates() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(59);
+        let mut headers = HeaderMap::new();
+        for (header, delay) in [
+            ("3600", Some(2)),
+            ("1", Some(1)),
+            ("Thu, 01 Jan 1970 00:00:00 GMT", Some(0)),
+            ("Thu, 01 Jan 1970 00:01:00 GMT", Some(1)),
+            ("Fri, 02 Jan 1970 00:00:00 GMT", Some(2)),
+            ("absent", None),
+        ] {
+            headers.insert(RETRY_AFTER, header.parse().unwrap());
+            assert_eq!(retry_after(&headers, now), delay.map(Duration::from_secs));
+        }
+    }
 
     #[test]
     fn matches_exact_domains_and_wildcard_subdomains() {

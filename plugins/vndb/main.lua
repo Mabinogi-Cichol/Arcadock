@@ -46,7 +46,7 @@ local function allowed_image(ctx, image)
 end
 
 function M.search(ctx, term)
-  local id = normalized_id(term) or normalized_id(ctx.external_ids.vndb)
+  local id = term:lower():match("^v%d+$") or normalized_id(ctx.external_ids.vndb)
   local filter = id and { "id", "=", id } or { "search", "=", term }
   local results = {}
   for _, row in ipairs(query(filter, search_fields, id and 1 or 10)) do

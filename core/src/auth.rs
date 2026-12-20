@@ -1,10 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt::{self, Write as _};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -13,11 +9,10 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
-const SCHEMA_VERSION: u32 = 1;
-const USERS_FILE: &str = "users.json";
-const SESSIONS_FILE: &str = "sessions.json";
+use crate::db::Db;
+
 const MAX_SESSIONS_PER_USER: usize = 16;
 const TOUCH_THROTTLE_SECS: i128 = 3600;
 const MAX_USER_AGENT_CHARS: usize = 256;
@@ -31,7 +26,6 @@ const ARGON2_M_COST: u32 = 19_456;
 const ARGON2_T_COST: u32 = 2;
 const ARGON2_P_COST: u32 = 1;
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static DUMMY_HASH: OnceLock<String> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,7 +84,7 @@ impl LibraryAccess {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRecord {
     pub id: String,
     pub username: String,
@@ -176,7 +170,7 @@ impl AdminUserDto {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub id: String,
     pub token_hash: String,
@@ -297,20 +291,6 @@ impl fmt::Display for AuthError {
 
 impl Error for AuthError {}
 
-#[derive(Serialize, Deserialize)]
-struct UsersFile {
-    schema_version: u32,
-    #[serde(default)]
-    users: Vec<UserRecord>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SessionsFile {
-    schema_version: u32,
-    #[serde(default)]
-    sessions: Vec<SessionRecord>,
-}
-
 struct AuthData {
     users: Vec<UserRecord>,
     sessions: Vec<SessionRecord>,
@@ -399,28 +379,23 @@ impl LoginRateLimiter {
 }
 
 pub struct AuthStore {
-    auth_dir: PathBuf,
+    db: Db,
     state: Arc<RwLock<AuthData>>,
     write_lock: Arc<Mutex<()>>,
     rate_limiter: LoginRateLimiter,
 }
 
 impl AuthStore {
-    pub fn load(data_dir: &Path) -> Result<Self, AuthError> {
-        let auth_dir = data_dir.join("auth");
-        let users_path = auth_dir.join(USERS_FILE);
-        let sessions_path = auth_dir.join(SESSIONS_FILE);
-
-        let users = load_users_file(&users_path)?;
-        let mut sessions = load_sessions_file(&sessions_path);
-        sessions.retain(|session| {
-            users
-                .iter()
-                .any(|user| user.id == session.user_id && !user.disabled)
-        });
+    pub fn load(db: Db) -> Result<Self, AuthError> {
+        let users = db
+            .list_users()
+            .map_err(|error| AuthError::Storage(error.to_string()))?;
+        let sessions = db
+            .list_sessions()
+            .map_err(|error| AuthError::Storage(error.to_string()))?;
 
         Ok(Self {
-            auth_dir,
+            db,
             state: Arc::new(RwLock::new(AuthData { users, sessions })),
             write_lock: Arc::new(Mutex::new(())),
             rate_limiter: LoginRateLimiter::new(),
@@ -444,7 +419,7 @@ impl AuthStore {
         validate_password(password)?;
         let password_hash = hash_password_blocking(password.to_owned()).await?;
 
-        let _guard = self.write_lock.lock().await;
+        let write_guard = self.write_lock.clone().lock_owned().await;
         let now = format_utc(SystemTime::now());
         let (mut users, mut sessions) = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
@@ -475,16 +450,8 @@ impl AuthStore {
         users.push(user);
         sessions.push(session);
 
-        self.write_users(&users)?;
-        if let Err(error) = self.write_sessions(&sessions) {
-            tracing::warn!(%error, "could not persist initial session after creating admin");
-            sessions.clear();
-        }
-        {
-            let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-            guard.users = users;
-            guard.sessions = sessions;
-        }
+        self.persist(write_guard, Some(users), Some(sessions))
+            .await?;
         Ok(issued)
     }
 
@@ -529,7 +496,7 @@ impl AuthStore {
 
         self.rate_limiter.clear(&key);
 
-        let _guard = self.write_lock.lock().await;
+        let write_guard = self.write_lock.clone().lock_owned().await;
         let now = format_utc(SystemTime::now());
         let (latest_user, mut sessions) = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
@@ -555,11 +522,7 @@ impl AuthStore {
         sessions.push(session);
         enforce_session_limit(&mut sessions, &latest_user.id, MAX_SESSIONS_PER_USER);
 
-        self.write_sessions(&sessions)?;
-        {
-            let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-            guard.sessions = sessions;
-        }
+        self.persist(write_guard, None, Some(sessions)).await?;
         Ok(issued)
     }
 
@@ -605,7 +568,7 @@ impl AuthStore {
             });
         }
 
-        let _guard = self.write_lock.lock().await;
+        let write_guard = self.write_lock.clone().lock_owned().await;
         let mut sessions = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
             let session = guard.sessions.iter().find(|s| s.token_hash == token_hash)?;
@@ -626,15 +589,13 @@ impl AuthStore {
         };
 
         let now_str = format_utc(now);
-        if let Some(session) = sessions.iter_mut().find(|s| s.token_hash == token_hash) {
-            session.last_used_at = now_str;
-        }
-        let refresh_cookie = match self.write_sessions(&sessions) {
-            Ok(()) => {
-                let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-                guard.sessions = sessions;
-                true
-            }
+        sessions
+            .iter_mut()
+            .find(|s| s.token_hash == token_hash)
+            .expect("session exists under the write mutex")
+            .last_used_at = now_str;
+        let refresh_cookie = match self.persist(write_guard, None, Some(sessions)).await {
+            Ok(()) => true,
             Err(error) => {
                 tracing::warn!(%error, "could not update session last_used_at");
                 false
@@ -654,7 +615,7 @@ impl AuthStore {
             return Ok(());
         }
         let token_hash = sha256_hex(raw_token.as_bytes());
-        let _guard = self.write_lock.lock().await;
+        let write_guard = self.write_lock.clone().lock_owned().await;
         let mut sessions = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
             if !guard.sessions.iter().any(|s| s.token_hash == token_hash) {
@@ -663,10 +624,7 @@ impl AuthStore {
             guard.sessions.clone()
         };
         sessions.retain(|s| s.token_hash != token_hash);
-        self.write_sessions(&sessions)?;
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        guard.sessions = sessions;
-        Ok(())
+        self.persist(write_guard, None, Some(sessions)).await
     }
 
     pub async fn change_password(
@@ -691,7 +649,7 @@ impl AuthStore {
         }
         let new_hash = hash_password_blocking(new_password.to_owned()).await?;
 
-        let _guard = self.write_lock.lock().await;
+        let write_guard = self.write_lock.clone().lock_owned().await;
         let (mut users, mut sessions) = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
             if !guard.users.iter().any(|u| u.id == user_id) {
@@ -704,19 +662,8 @@ impl AuthStore {
             user.password_hash = new_hash;
             user.updated_at = now;
         }
-        self.write_users(&users)?;
-
-        let old_len = sessions.len();
         sessions.retain(|s| s.user_id != user_id || s.id == current_session_id);
-        if sessions.len() != old_len {
-            if let Err(error) = self.write_sessions(&sessions) {
-                tracing::warn!(%error, "could not persist session revocation after password change");
-            }
-        }
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        guard.users = users;
-        guard.sessions = sessions;
-        Ok(())
+        self.persist(write_guard, Some(users), Some(sessions)).await
     }
 
     pub fn list_user_sessions(&self, user_id: &str, current_session_id: &str) -> Vec<SessionDto> {
@@ -743,7 +690,7 @@ impl AuthStore {
         user_id: &str,
         session_id: &str,
     ) -> Result<(), AuthError> {
-        let _guard = self.write_lock.lock().await;
+        let write_guard = self.write_lock.clone().lock_owned().await;
         let mut sessions = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
             if !guard
@@ -756,10 +703,7 @@ impl AuthStore {
             guard.sessions.clone()
         };
         sessions.retain(|s| !(s.user_id == user_id && s.id == session_id));
-        self.write_sessions(&sessions)?;
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        guard.sessions = sessions;
-        Ok(())
+        self.persist(write_guard, None, Some(sessions)).await
     }
 
     pub fn list_users(&self) -> Vec<AdminUserDto> {
@@ -787,7 +731,7 @@ impl AuthStore {
             UserRole::User => input.library_access.normalized(),
         };
 
-        let _guard = self.write_lock.lock().await;
+        let write_guard = self.write_lock.clone().lock_owned().await;
         let mut users = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
             if guard
@@ -815,9 +759,7 @@ impl AuthStore {
         let dto = AdminUserDto::from_record(&user, 0);
         users.push(user);
 
-        self.write_users(&users)?;
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        guard.users = users;
+        self.persist(write_guard, Some(users), None).await?;
         Ok(dto)
     }
 
@@ -827,7 +769,7 @@ impl AuthStore {
         target_user_id: &str,
         input: UpdateUserInput,
     ) -> Result<AdminUserDto, AuthError> {
-        let _guard = self.write_lock.lock().await;
+        let write_guard = self.write_lock.clone().lock_owned().await;
         let (mut users, mut sessions) = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
             (guard.users.clone(), guard.sessions.clone())
@@ -863,16 +805,8 @@ impl AuthStore {
         users[index].library_access = library_access;
         users[index].updated_at = now;
 
-        self.write_users(&users)?;
-
         if revoke_sessions {
-            let old_len = sessions.len();
             sessions.retain(|s| s.user_id != target_user_id);
-            if sessions.len() != old_len {
-                if let Err(error) = self.write_sessions(&sessions) {
-                    tracing::warn!(%error, "could not persist session revocation after user update");
-                }
-            }
         }
 
         let active_session_count = sessions
@@ -880,9 +814,8 @@ impl AuthStore {
             .filter(|s| s.user_id == target_user_id)
             .count();
         let dto = AdminUserDto::from_record(&users[index], active_session_count);
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        guard.users = users;
-        guard.sessions = sessions;
+        self.persist(write_guard, Some(users), Some(sessions))
+            .await?;
         Ok(dto)
     }
 
@@ -896,7 +829,7 @@ impl AuthStore {
         validate_password(new_password)?;
         let new_hash = hash_password_blocking(new_password.to_owned()).await?;
 
-        let _guard = self.write_lock.lock().await;
+        let write_guard = self.write_lock.clone().lock_owned().await;
         let (mut users, mut sessions) = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
             if !guard.users.iter().any(|u| u.id == target_user_id) {
@@ -909,24 +842,13 @@ impl AuthStore {
             user.password_hash = new_hash;
             user.updated_at = now;
         }
-        self.write_users(&users)?;
-
         let keep_session_id = if actor_user_id == Some(target_user_id) {
             current_session_id
         } else {
             None
         };
-        let old_len = sessions.len();
         sessions.retain(|s| s.user_id != target_user_id || keep_session_id == Some(s.id.as_str()));
-        if sessions.len() != old_len {
-            if let Err(error) = self.write_sessions(&sessions) {
-                tracing::warn!(%error, "could not persist session revocation after password reset");
-            }
-        }
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        guard.users = users;
-        guard.sessions = sessions;
-        Ok(())
+        self.persist(write_guard, Some(users), Some(sessions)).await
     }
 
     pub async fn delete_user(
@@ -934,7 +856,7 @@ impl AuthStore {
         actor_user_id: Option<&str>,
         target_user_id: &str,
     ) -> Result<(), AuthError> {
-        let _guard = self.write_lock.lock().await;
+        let write_guard = self.write_lock.clone().lock_owned().await;
         let (mut users, mut sessions) = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
             (guard.users.clone(), guard.sessions.clone())
@@ -955,160 +877,44 @@ impl AuthStore {
         }
 
         users.remove(index);
-        self.write_users(&users)?;
-
-        let old_len = sessions.len();
         sessions.retain(|s| s.user_id != target_user_id);
-        if sessions.len() != old_len {
-            if let Err(error) = self.write_sessions(&sessions) {
-                tracing::warn!(%error, "could not persist session revocation after user deletion");
+        self.persist(write_guard, Some(users), Some(sessions)).await
+    }
+
+    async fn persist(
+        &self,
+        write_guard: OwnedMutexGuard<()>,
+        users: Option<Vec<UserRecord>>,
+        sessions: Option<Vec<SessionRecord>>,
+    ) -> Result<(), AuthError> {
+        let db = self.db.clone();
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = write_guard;
+            {
+                let current = state.read().unwrap_or_else(PoisonError::into_inner);
+                db.save_auth(
+                    users
+                        .as_deref()
+                        .map(|next| (current.users.as_slice(), next)),
+                    sessions
+                        .as_deref()
+                        .map(|next| (current.sessions.as_slice(), next)),
+                )
+                .map_err(|error| AuthError::Storage(error.to_string()))?;
             }
-        }
-        let mut guard = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        guard.users = users;
-        guard.sessions = sessions;
-        Ok(())
-    }
-
-    fn write_users(&self, users: &[UserRecord]) -> Result<(), AuthError> {
-        let file = UsersFile {
-            schema_version: SCHEMA_VERSION,
-            users: users.to_vec(),
-        };
-        let content = serde_json::to_vec_pretty(&file)
-            .map_err(|error| AuthError::Storage(format!("cannot serialize users.json: {error}")))?;
-        atomic_write_private(&self.auth_dir.join(USERS_FILE), &content)
-            .map_err(|error| AuthError::Storage(format!("cannot write users.json: {error}")))
-    }
-
-    fn write_sessions(&self, sessions: &[SessionRecord]) -> Result<(), AuthError> {
-        let file = SessionsFile {
-            schema_version: SCHEMA_VERSION,
-            sessions: sessions.to_vec(),
-        };
-        let content = serde_json::to_vec_pretty(&file).map_err(|error| {
-            AuthError::Storage(format!("cannot serialize sessions.json: {error}"))
-        })?;
-        atomic_write_private(&self.auth_dir.join(SESSIONS_FILE), &content)
-            .map_err(|error| AuthError::Storage(format!("cannot write sessions.json: {error}")))
-    }
-}
-
-fn load_users_file(path: &Path) -> Result<Vec<UserRecord>, AuthError> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(AuthError::Storage(format!(
-                "cannot read {}: {error}",
-                path.display()
-            )));
-        }
-    };
-    let parsed: UsersFile = serde_json::from_slice(&bytes).map_err(|error| {
-        AuthError::Storage(format!("corrupted users file {}: {error}", path.display()))
-    })?;
-    if parsed.schema_version != SCHEMA_VERSION {
-        return Err(AuthError::Storage(format!(
-            "unsupported users schema_version {} in {}",
-            parsed.schema_version,
-            path.display()
-        )));
-    }
-    Ok(parsed.users)
-}
-
-fn load_sessions_file(path: &Path) -> Vec<SessionRecord> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Vec::new(),
-        Err(error) => {
-            tracing::warn!(
-                path = %path.display(),
-                %error,
-                "cannot read sessions.json; starting with empty session store"
-            );
-            return Vec::new();
-        }
-    };
-    match serde_json::from_slice::<SessionsFile>(&bytes) {
-        Ok(parsed) if parsed.schema_version == SCHEMA_VERSION => parsed.sessions,
-        Ok(parsed) => {
-            tracing::warn!(
-                path = %path.display(),
-                schema_version = parsed.schema_version,
-                "unsupported sessions.json schema_version; starting with empty session store"
-            );
-            Vec::new()
-        }
-        Err(error) => {
-            tracing::warn!(
-                path = %path.display(),
-                %error,
-                "corrupted sessions.json; starting with empty session store"
-            );
-            Vec::new()
-        }
-    }
-}
-
-fn atomic_write_private(path: &Path, content: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("target path has no parent directory"))?;
-    fs::create_dir_all(parent)?;
-    set_private_dir_mode(parent)?;
-
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("auth");
-    let pid = std::process::id();
-    let mut attempt = 0u32;
-    let (tmp_path, mut file) = loop {
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{file_name}.{pid}.{counter}.tmp"));
-        match create_private_file(&candidate) {
-            Ok(file) => break (candidate, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {
-                attempt += 1;
+            let mut current = state.write().unwrap_or_else(PoisonError::into_inner);
+            if let Some(users) = users {
+                current.users = users;
             }
-            Err(error) => return Err(error),
-        }
-    };
-
-    let result = (|| {
-        file.write_all(content)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+            if let Some(sessions) = sessions {
+                current.sessions = sessions;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| AuthError::Storage(error.to_string()))?
     }
-    result
-}
-
-fn create_private_file(path: &Path) -> io::Result<fs::File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)
-}
-
-#[cfg(unix)]
-fn set_private_dir_mode(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-}
-
-#[cfg(not(unix))]
-fn set_private_dir_mode(_path: &Path) -> io::Result<()> {
-    Ok(())
 }
 
 fn validate_username(raw: &str) -> Result<String, AuthError> {
@@ -1332,7 +1138,8 @@ mod tests {
 
     fn test_store() -> (tempfile::TempDir, Arc<AuthStore>) {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(AuthStore::load(dir.path()).unwrap());
+        let store =
+            Arc::new(AuthStore::load(Db::open(&dir.path().join("arcadock.db")).unwrap()).unwrap());
         (dir, store)
     }
 
@@ -1340,7 +1147,6 @@ mod tests {
     async fn setup_is_single_shot_even_under_concurrency() {
         let (dir, store) = test_store();
         assert!(!store.is_initialized());
-        // Loading an uninitialized store must not eagerly create <data_dir>/auth/.
         assert!(!dir.path().join("auth").exists());
 
         let s1 = store.clone();
@@ -1359,26 +1165,29 @@ mod tests {
         assert_eq!(ok_count, 1);
         assert_eq!(already_count, 1);
         assert!(store.is_initialized());
-        assert!(dir.path().join("auth").join(USERS_FILE).exists());
-        assert!(dir.path().join("auth").join(SESSIONS_FILE).exists());
+        assert_eq!(store.db.list_users().unwrap().len(), 1);
+        assert_eq!(store.db.list_sessions().unwrap().len(), 1);
+        assert!(!dir.path().join("auth").exists());
     }
 
     #[tokio::test]
     async fn argon2id_hash_and_debug_redaction() {
-        let (dir, store) = test_store();
+        let (_dir, store) = test_store();
         let issued = store
             .setup_first_admin("AdminUser", None, "super-secret-pass-99", "Browser/1.0")
             .await
             .unwrap();
 
-        let users_raw = fs::read_to_string(dir.path().join("auth").join(USERS_FILE)).unwrap();
-        assert!(users_raw.contains("$argon2id$v=19$m=19456,t=2,p=1$"));
-        assert!(!users_raw.contains("super-secret-pass-99"));
-
-        let sessions_raw = fs::read_to_string(dir.path().join("auth").join(SESSIONS_FILE)).unwrap();
-        assert!(!sessions_raw.contains(&issued.raw_token));
-        assert!(sessions_raw.contains(&sha256_hex(issued.raw_token.as_bytes())));
-        assert!(!sessions_raw.contains("expires_at"));
+        let users = store.db.list_users().unwrap();
+        assert!(users[0]
+            .password_hash
+            .starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+        let sessions = store.db.list_sessions().unwrap();
+        assert_eq!(
+            sessions[0].token_hash,
+            sha256_hex(issued.raw_token.as_bytes())
+        );
+        assert_ne!(sessions[0].token_hash, issued.raw_token);
 
         let guard = store.state.read().unwrap();
         let user_dbg = format!("{:?}", guard.users[0]);
@@ -1394,46 +1203,32 @@ mod tests {
         assert!(issued_dbg.contains("[REDACTED]"));
     }
 
-    #[test]
-    fn corrupted_users_fails_closed_and_corrupted_sessions_fails_safe() {
-        let dir = tempfile::tempdir().unwrap();
-        let auth_dir = dir.path().join("auth");
-        fs::create_dir_all(&auth_dir).unwrap();
+    #[tokio::test]
+    async fn sqlite_preserves_users_and_sessions_across_restart() {
+        let (dir, store) = test_store();
+        let issued = store
+            .setup_first_admin("admin", Some("Admin"), "password-1234", "browser")
+            .await
+            .unwrap();
+        let revoked = store
+            .login("admin", "password-1234", true, "other")
+            .await
+            .unwrap();
+        store.logout_token(&revoked.raw_token).await.unwrap();
+        drop(store);
 
-        fs::write(auth_dir.join(USERS_FILE), b"{not-json").unwrap();
-        assert!(AuthStore::load(dir.path()).is_err());
-
-        fs::write(
-            auth_dir.join(USERS_FILE),
-            r#"{"schema_version": 2, "users": []}"#,
-        )
-        .unwrap();
-        assert!(AuthStore::load(dir.path()).is_err());
-
-        fs::write(
-            auth_dir.join(USERS_FILE),
-            r#"{"schema_version": 1, "users": []}"#,
-        )
-        .unwrap();
-        fs::write(auth_dir.join(SESSIONS_FILE), b"{broken-sessions").unwrap();
-        let store = AuthStore::load(dir.path()).unwrap();
-        assert!(!store.is_initialized());
-        assert!(store.list_users().is_empty());
-    }
-
-    #[test]
-    fn atomic_write_private_replaces_file_and_leaves_no_tmp() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("auth").join(USERS_FILE);
-        atomic_write_private(&target, b"first").unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"first");
-        atomic_write_private(&target, b"second").unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"second");
-        let entries: Vec<_> = fs::read_dir(target.parent().unwrap())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(entries.len(), 1);
+        let store = AuthStore::load(Db::open(&dir.path().join("arcadock.db")).unwrap()).unwrap();
+        assert_eq!(store.list_users()[0].username, "admin");
+        assert_eq!(
+            store
+                .authenticate_token(&issued.raw_token)
+                .await
+                .unwrap()
+                .session_id,
+            issued.session_id
+        );
+        assert!(store.authenticate_token(&revoked.raw_token).await.is_none());
+        assert!(!dir.path().join("auth").exists());
     }
 
     #[tokio::test]

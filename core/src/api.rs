@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex as SyncMutex, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Instant, SystemTime};
 
 use axum::body::Bytes;
@@ -25,13 +25,17 @@ use crate::auth::{
 };
 use crate::catalog::{self, AssetSlot, Catalog, GameRecord, LibrarySnapshot, RawMetaFile};
 use crate::config::{
-    dedup_library_paths, validate_scan_config, validate_scraper_config, AppConfig, ConfigError,
-    LibraryConfig, ScanConfig, ScrapeMode, ScraperConfig,
+    validate_scan_config, validate_scraper_config, AppConfig, ConfigError, LibraryConfig,
+    ScanConfig, ScrapeMode, ScraperConfig,
 };
+use crate::db::{Db, DbError, LibraryScanStats};
 use crate::distribution::{self, ZipLimits};
 use crate::plugin::{
-    jobs::ScrapeJobManager, run_local, runtime::FetchRequest, settings::NetworkSettings,
-    ScraperManager, SettingsError,
+    jobs::{JobStartError, ScrapeJobManager},
+    run_local,
+    runtime::FetchRequest,
+    settings::{NetworkSettings, PluginSettings},
+    LibraryWriteLocks, ScraperManager, SettingsError,
 };
 
 const SESSION_COOKIE_NAME: &str = "arcadock_session";
@@ -129,12 +133,22 @@ pub struct AppState {
     pub scraper: Arc<ScraperManager>,
     pub scrape_jobs: Arc<ScrapeJobManager>,
     pub rescan_lock: Arc<Mutex<()>>,
-    pub scanning_libraries: Arc<RwLock<BTreeSet<String>>>,
+    db: Db,
+    library_write_locks: LibraryWriteLocks,
+    scanning_libraries: Arc<RwLock<BTreeMap<String, usize>>>,
     admin_digest: Option<[u8; 32]>,
 }
 
 impl AppState {
-    pub fn new(config: Arc<AppConfig>, catalog: Catalog, auth: Arc<AuthStore>) -> Self {
+    pub fn new(
+        config: Arc<AppConfig>,
+        catalog: Catalog,
+        db: Db,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let auth = Arc::new(AuthStore::load(db.clone())?);
+        let settings = PluginSettings::load(&db)?;
+        let scrape_jobs = Arc::new(ScrapeJobManager::load(db.clone())?);
+        let library_write_locks = LibraryWriteLocks::default();
         let admin_digest = config
             .admin_token
             .as_deref()
@@ -144,94 +158,126 @@ impl AppState {
         let scraper = Arc::new(ScraperManager::new(
             config.data_dir.clone(),
             catalog.clone(),
+            db.clone(),
+            library_write_locks.clone(),
+            settings,
         ));
-        Self {
+        Ok(Self {
             config,
             catalog,
             scraper,
-            scrape_jobs: Arc::default(),
+            scrape_jobs,
             auth,
             rescan_lock: Arc::new(Mutex::new(())),
-            scanning_libraries: Arc::new(RwLock::new(BTreeSet::new())),
+            db,
+            library_write_locks,
+            scanning_libraries: Arc::default(),
             admin_digest,
-        }
+        })
     }
 
-    pub fn start_scanning_library(&self, id: &str) {
-        self.scanning_libraries
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.to_owned());
+    fn library_write_lock(&self, id: &str) -> Arc<SyncMutex<()>> {
+        self.library_write_locks.for_library(id)
     }
 
-    pub fn finish_scanning_library(&self, id: &str) {
-        self.scanning_libraries
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(id);
-    }
-
-    pub fn is_library_scanning(&self, id: &str) -> bool {
+    fn is_library_scanning(&self, id: &str) -> bool {
         self.scanning_libraries
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(id)
+            .contains_key(id)
     }
 
-    pub fn spawn_library_scan(&self, library: LibraryConfig) {
-        let id = library.id.clone();
-        self.start_scanning_library(&id);
+    pub fn spawn_library_scans(&self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        {
+            let mut scanning = self
+                .scanning_libraries
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            for id in &ids {
+                *scanning.entry(id.clone()).or_default() += 1;
+            }
+        }
         let state = self.clone();
         tokio::spawn(async move {
-            let started = std::time::Instant::now();
-            let scanned_at = catalog::format_utc(std::time::SystemTime::now());
-            let data_dir = state.config.data_dir.clone();
-            let scan_lib = library.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                catalog::scan_single_library(&scan_lib, &data_dir)
-            })
-            .await;
-            match result {
-                Ok((snapshot, new_games, new_errors)) => {
-                    let duration_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    let game_count = snapshot.game_count;
-                    let error_count = snapshot.error_count;
-                    let mut catalog = state
-                        .catalog
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if catalog.libraries.iter().any(|lib| lib.id == id) {
-                        catalog.replace_library(
-                            &id,
-                            snapshot,
-                            new_games,
-                            new_errors,
-                            scanned_at,
-                            duration_ms,
-                        );
+            for id in ids {
+                let scan_state = state.clone();
+                let scan_id = id.clone();
+                let result = tokio::task::spawn_blocking(move || -> Result<(), DbError> {
+                    let lock = scan_state.library_write_lock(&scan_id);
+                    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(library) = scan_state.db.get_library(&scan_id)? {
+                        if library.scan.last_scanned_at.is_none() {
+                            scan_state.scan_library(&library.config)?;
+                            scan_state.scrape_jobs.start_auto_scrape_if_needed(
+                                &scan_state.scraper,
+                                &scan_id,
+                                &library.config.scraper,
+                                true,
+                            )?;
+                        }
                     }
-                    drop(catalog);
-                    state.scrape_jobs.start_auto_scrape_if_needed(
-                        &state.scraper,
-                        &id,
-                        &library.scraper,
-                        true,
-                    );
-                    tracing::info!(
-                        library_id = %id,
-                        game_count,
-                        error_count,
-                        duration_ms,
-                        "library scan finished"
-                    );
+                    Ok(())
+                })
+                .await;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::error!(library_id = %id, %error, "library scan failed")
+                    }
+                    Err(error) => {
+                        tracing::error!(library_id = %id, %error, "library scan task failed")
+                    }
                 }
-                Err(error) => {
-                    tracing::error!(library_id = %id, %error, "library scan task failed");
+                let mut scanning = state
+                    .scanning_libraries
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let count = scanning.get_mut(&id).expect("queued library scan");
+                *count -= 1;
+                if *count == 0 {
+                    scanning.remove(&id);
                 }
             }
-            state.finish_scanning_library(&id);
         });
+    }
+
+    // The caller holds the library write lock through both the scan and publication.
+    fn scan_library(&self, library: &LibraryConfig) -> Result<LibrarySnapshot, DbError> {
+        let started = Instant::now();
+        let (snapshot, games, errors) =
+            catalog::scan_single_library(library, &self.config.data_dir);
+        let scanned_at = catalog::format_utc(SystemTime::now());
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let stats = LibraryScanStats {
+            game_count: snapshot.game_count as u64,
+            error_count: snapshot.error_count as u64,
+            total_size_bytes: snapshot.total_size_bytes,
+            last_scanned_at: Some(scanned_at.clone()),
+            last_duration_ms: duration_ms,
+        };
+        let stored: Vec<_> = games
+            .iter()
+            .map(|game| game.to_stored(&scanned_at))
+            .collect();
+        self.db
+            .replace_library_scan(&library.id, &stats, &stored, &errors, &scanned_at)?;
+        self.catalog
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace_library(
+                &library.id,
+                snapshot.clone(),
+                games,
+                errors,
+                scanned_at,
+                duration_ms,
+            );
+        tracing::info!(library_id = %library.id, game_count = snapshot.game_count,
+            error_count = snapshot.error_count, duration_ms, "library scan finished");
+        Ok(snapshot)
     }
 
     fn read_catalog(&self) -> RwLockReadGuard<'_, Catalog> {
@@ -339,6 +385,7 @@ pub fn api_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+#[derive(Debug)]
 pub(crate) enum ApiError {
     NotFound(&'static str),
     BadQuery,
@@ -362,7 +409,6 @@ pub(crate) enum ApiError {
     SelfOperationForbidden,
     RateLimited,
     AuthStoreFailed,
-    ConfigReloadFailed(String),
     InvalidLibrary,
     InvalidScanConfig(String),
     LastLibraryForbidden,
@@ -373,6 +419,13 @@ pub(crate) enum ApiError {
     InvalidMeta,
     InvalidImage,
     PayloadTooLarge,
+}
+
+impl From<DbError> for ApiError {
+    fn from(error: DbError) -> Self {
+        tracing::error!(%error, "database operation failed");
+        Self::Internal
+    }
 }
 
 impl From<AuthError> for ApiError {
@@ -498,11 +551,6 @@ impl IntoResponse for ApiError {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "AUTH_STORE_FAILED",
                 "failed to persist authentication state",
-            ),
-            Self::ConfigReloadFailed(ref message) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "CONFIG_RELOAD_FAILED",
-                message.as_str(),
             ),
             Self::InvalidLibrary => (
                 StatusCode::BAD_REQUEST,
@@ -1323,23 +1371,19 @@ async fn run_admin<T: Send + 'static>(
 
 async fn rescan(State(state): State<AppState>) -> Result<Response, ApiError> {
     run_admin(state, |state| {
-        let libraries = state.config.reload_libraries().map_err(|error| {
-            let message = error.public_message();
-            tracing::warn!(%message, "catalog configuration reload failed");
-            ApiError::ConfigReloadFailed(message)
-        })?;
-        let catalog = catalog::scan(&libraries, &state.config.data_dir);
-        let summary = scan_summary(&catalog);
-        replace_catalog(&state, catalog);
-        for library in &libraries {
+        for library in state.db.list_libraries()? {
+            let library = library.config;
+            let lock = state.library_write_lock(&library.id);
+            let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.scan_library(&library)?;
             state.scrape_jobs.start_auto_scrape_if_needed(
                 &state.scraper,
                 &library.id,
                 &library.scraper,
                 true,
-            );
+            )?;
         }
-        Ok(json_response(summary))
+        Ok(json_response(scan_summary(&state.read_catalog())))
     })
     .await
 }
@@ -1373,21 +1417,19 @@ async fn rescan_library(
         serde_json::from_slice::<LibraryRescanRequest>(&bytes)
             .map_err(|_| ApiError::BadRequest("invalid rescan request"))?
     };
-    run_admin(state, move |state| {
-        let libraries = state.config.reload_libraries().map_err(|error| {
-            let message = error.public_message();
-            tracing::warn!(%message, "catalog configuration reload failed");
-            ApiError::ConfigReloadFailed(message)
-        })?;
-        let library = libraries
-            .into_iter()
-            .find(|lib| lib.id == id)
-            .ok_or(LIBRARY_NOT_FOUND)?;
-        let started = Instant::now();
-        let scanned_at = catalog::format_utc(SystemTime::now());
-        let (snapshot, games, errors) =
-            catalog::scan_single_library(&library, &state.config.data_dir);
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tokio::task::spawn_blocking(move || {
+        if !state
+            .read_catalog()
+            .libraries
+            .iter()
+            .any(|library| library.id == id)
+        {
+            return Err(LIBRARY_NOT_FOUND);
+        }
+        let lock = state.library_write_lock(&id);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let library = state.db.get_library(&id)?.ok_or(LIBRARY_NOT_FOUND)?.config;
+        let snapshot = state.scan_library(&library)?;
         let lib_json = json!({
             "id": snapshot.id,
             "name": snapshot.name,
@@ -1403,21 +1445,6 @@ async fn rescan_library(
             LibraryScanMode::FillMissing => (ScrapeMode::FillMissing, false),
             LibraryScanMode::ReplaceAll => (ScrapeMode::ReplaceAll, false),
         };
-        let (library_count, game_count, scanned_at_out, duration_ms_out, etag, scan_errors) = {
-            let mut catalog = state
-                .catalog
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            catalog.replace_library(&id, snapshot, games, errors, scanned_at, duration_ms);
-            (
-                catalog.libraries.len(),
-                catalog.games.len(),
-                catalog.scanned_at.clone(),
-                catalog.duration_ms,
-                catalog.etag.clone(),
-                catalog.scan_errors.clone(),
-            )
-        };
         let (scrape_job, scrape_conflict) = match state.scrape_jobs.start_library_scrape_with_mode(
             &state.scraper,
             &id,
@@ -1427,22 +1454,17 @@ async fn rescan_library(
         ) {
             Ok(Some(snapshot)) => (Some(snapshot.summary), false),
             Ok(None) => (None, false),
-            Err(_) => (None, true),
+            Err(JobStartError::Conflict) => (None, true),
+            Err(JobStartError::Storage(error)) => return Err(error.into()),
         };
-        let body = json!({
-            "library": lib_json,
-            "library_count": library_count,
-            "game_count": game_count,
-            "scanned_at": scanned_at_out,
-            "duration_ms": duration_ms_out,
-            "etag": etag,
-            "scan_errors": scan_errors,
-            "scrape_job": scrape_job,
-            "scrape_conflict": scrape_conflict,
-        });
+        let mut body = scan_summary(&state.read_catalog());
+        body["library"] = lib_json;
+        body["scrape_job"] = json!(scrape_job);
+        body["scrape_conflict"] = json!(scrape_conflict);
         Ok(json_response(body))
     })
     .await
+    .map_err(|_| ApiError::Internal)?
 }
 
 fn scan_summary(catalog: &Catalog) -> Value {
@@ -1452,19 +1474,8 @@ fn scan_summary(catalog: &Catalog) -> Value {
         "scanned_at": catalog.scanned_at,
         "duration_ms": catalog.duration_ms,
         "etag": catalog.etag,
-        "scan_errors": catalog.scan_errors,
+        "scan_errors": catalog.titled_scan_errors(&catalog.scan_errors),
     })
-}
-
-fn replace_catalog(state: &AppState, catalog: Catalog) {
-    let old = std::mem::replace(
-        &mut *state
-            .catalog
-            .write()
-            .unwrap_or_else(PoisonError::into_inner),
-        catalog,
-    );
-    drop(old);
 }
 
 async fn admin_overview(State(state): State<AppState>) -> Response {
@@ -1475,7 +1486,7 @@ async fn admin_overview(State(state): State<AppState>) -> Response {
             "game_count": catalog.games.len(),
             "scanned_at": catalog.scanned_at,
             "etag": catalog.etag,
-            "scan_errors": catalog.scan_errors,
+            "scan_errors": catalog.titled_scan_errors(&catalog.scan_errors),
             "config_mode": state.config.config_mode(),
             "config_writable": state.config.is_writable(),
             "data_dir": state.config.data_dir.to_string_lossy(),
@@ -1602,10 +1613,12 @@ async fn admin_delete_user(
 
 async fn admin_libraries(State(state): State<AppState>) -> Result<Response, ApiError> {
     tokio::task::spawn_blocking(move || {
-        let libraries = state
-            .config
-            .read_raw_libraries()
-            .map_err(|error| ApiError::ConfigReloadFailed(error.public_message()))?;
+        let libraries: Vec<_> = state
+            .db
+            .list_libraries()?
+            .into_iter()
+            .map(|library| library.config)
+            .collect();
         let snapshots = state.read_catalog().libraries.clone();
         Ok(json_response(json!({
             "config_mode": state.config.config_mode(),
@@ -1723,14 +1736,10 @@ async fn reload_plugins(State(state): State<AppState>) -> Result<Response, ApiEr
 }
 
 async fn library_scraper_config(state: &AppState, id: String) -> Result<ScraperConfig, ApiError> {
-    let config = state.config.clone();
+    let db = state.db.clone();
     tokio::task::spawn_blocking(move || {
-        config
-            .reload_libraries()
-            .map_err(|error| ApiError::ConfigReloadFailed(error.public_message()))?
-            .into_iter()
-            .find(|library| library.id == id)
-            .map(|library| library.scraper)
+        db.get_library(&id)?
+            .map(|library| library.config.scraper)
             .ok_or(LIBRARY_NOT_FOUND)
     })
     .await
@@ -1932,17 +1941,26 @@ async fn start_scrape_job(
             return Err(PLUGIN_NOT_FOUND);
         }
     }
-    let item_ids = state
-        .read_catalog()
-        .games
-        .iter()
-        .filter(|game| game.library_id == id)
-        .map(|game| game.id.clone())
-        .collect();
-    let job = state
-        .scrape_jobs
-        .start_library_job(state.scraper, id, item_ids, config, request.mode)
-        .map_err(|_| ApiError::Conflict("library already has an active scrape job"))?;
+    let job = tokio::task::spawn_blocking(move || {
+        let catalog = state.read_catalog();
+        let item_ids = catalog
+            .games
+            .iter()
+            .filter(|game| game.library_id == id)
+            .map(|game| game.id.clone())
+            .collect();
+        state
+            .scrape_jobs
+            .start_library_job(state.scraper.clone(), id, item_ids, config, request.mode)
+            .map_err(|error| match error {
+                JobStartError::Conflict => {
+                    ApiError::Conflict("library already has an active scrape job")
+                }
+                JobStartError::Storage(error) => error.into(),
+            })
+    })
+    .await
+    .map_err(|_| ApiError::Internal)??;
     Ok((StatusCode::ACCEPTED, json_response(json!({ "job": job }))).into_response())
 }
 
@@ -1956,7 +1974,9 @@ async fn get_scrape_job(
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
     let job = state.scrape_jobs.get_job(&id).ok_or(JOB_NOT_FOUND)?;
-    Ok(json_response(json!({ "job": job })))
+    Ok(json_response(
+        json!({ "job": job.with_item_titles(&state.read_catalog()) }),
+    ))
 }
 
 async fn cancel_scrape_job(
@@ -1965,7 +1985,9 @@ async fn cancel_scrape_job(
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
     let job = state.scrape_jobs.cancel_job(&id).ok_or(JOB_NOT_FOUND)?;
-    Ok(json_response(json!({ "job": job })))
+    Ok(json_response(
+        json!({ "job": job.with_item_titles(&state.read_catalog()) }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -2000,7 +2022,9 @@ async fn scan_preview(
     })
     .await
     .map_err(|_| ApiError::Internal)?;
-    Ok(json_response(json!(preview)))
+    let mut body = json!(preview);
+    body["errors"] = json!(state.read_catalog().titled_scan_errors(&preview.errors));
+    Ok(json_response(body))
 }
 
 fn library_rows(
@@ -2008,7 +2032,6 @@ fn library_rows(
     libraries: &[LibraryConfig],
     snapshots: &[LibrarySnapshot],
 ) -> Vec<Value> {
-    let config = &state.config;
     let snapshots: BTreeMap<_, _> = snapshots.iter().map(|lib| (&lib.id, lib)).collect();
     libraries
         .iter()
@@ -2017,16 +2040,15 @@ fn library_rows(
             let paths: Vec<_> = library
                 .paths
                 .iter()
-                .map(|raw| {
-                    let resolved = config.resolve_library_path(raw);
-                    let metadata = fs::metadata(&resolved);
+                .map(|path| {
+                    let metadata = fs::metadata(path);
                     let is_dir = metadata.as_ref().is_ok_and(fs::Metadata::is_dir);
                     json!({
-                        "raw": raw.to_string_lossy(),
-                        "resolved": resolved.to_string_lossy(),
+                        "raw": path.to_string_lossy(),
+                        "resolved": path.to_string_lossy(),
                         "exists": metadata.is_ok(),
                         "is_dir": is_dir,
-                        "readable": is_dir && fs::read_dir(&resolved).is_ok(),
+                        "readable": is_dir && fs::read_dir(path).is_ok(),
                     })
                 })
                 .collect();
@@ -2071,8 +2093,7 @@ fn generate_library_id(existing: &[LibraryConfig]) -> String {
 }
 
 enum LibraryChangeOp {
-    Upsert(String),
-    Rename { id: String, name: String },
+    Save(String),
     Remove(String),
 }
 
@@ -2094,16 +2115,14 @@ async fn create_library(
         if libraries.iter().any(|lib| lib.id == id) {
             return Err(ApiError::LibraryExists);
         }
-        let mut scraper = request.scraper.unwrap_or_default();
-        validate_scraper_config(&id, &mut scraper).map_err(library_save_error)?;
         libraries.push(LibraryConfig {
             id: id.clone(),
             name: request.name,
             paths: request.paths,
             scan: request.scan,
-            scraper,
+            scraper: request.scraper.unwrap_or_default(),
         });
-        Ok(LibraryChangeOp::Upsert(id))
+        Ok(LibraryChangeOp::Save(id))
     })
     .await
 }
@@ -2129,23 +2148,15 @@ async fn update_library(
             .find(|lib| lib.id == id)
             .ok_or(LIBRARY_NOT_FOUND)?;
         let Json(update) = payload.map_err(|_| ApiError::InvalidLibrary)?;
-        if let Some(mut scraper) = update.scraper {
-            validate_scraper_config(&id, &mut scraper).map_err(library_save_error)?;
+        if let Some(scraper) = update.scraper {
             library.scraper = scraper;
         }
-        let mut new_paths = update.paths;
-        dedup_library_paths(&id, &mut new_paths);
-        let scan = update.scan.unwrap_or_else(|| library.scan.clone());
-        let scan_inputs_unchanged = library.paths == new_paths && library.scan == scan;
-        let new_name = update.name.trim().to_owned();
         library.name = update.name;
-        library.paths = new_paths;
-        library.scan = scan;
-        if scan_inputs_unchanged {
-            Ok(LibraryChangeOp::Rename { id, name: new_name })
-        } else {
-            Ok(LibraryChangeOp::Upsert(id))
+        library.paths = update.paths;
+        if let Some(scan) = update.scan {
+            library.scan = scan;
         }
+        Ok(LibraryChangeOp::Save(id))
     })
     .await
 }
@@ -2178,60 +2189,68 @@ async fn change_libraries(
         if !config.is_writable() {
             return Err(ApiError::ConfigReadOnly);
         }
-        let mut libraries = config.read_raw_libraries().map_err(library_save_error)?;
+        let mut libraries: Vec<_> = state
+            .db
+            .list_libraries()?
+            .into_iter()
+            .map(|library| library.config)
+            .collect();
         let op = change(&mut libraries)?;
-        for library in &mut libraries {
-            dedup_library_paths(&library.id, &mut library.paths);
-        }
-        let resolved = config
-            .save_libraries(libraries.clone())
+        config
+            .prepare_libraries(&mut libraries)
             .map_err(library_save_error)?;
-        let all_source_paths: Vec<PathBuf> = resolved
+        let source_paths = libraries
             .iter()
             .flat_map(|library| library.paths.iter().cloned())
             .collect();
-
-        // Only scan the affected library asynchronously so the save API returns immediately.
-        let (mut body, snapshots) = match op {
-            LibraryChangeOp::Upsert(target_id) => {
-                let target = resolved
+        let id = match &op {
+            LibraryChangeOp::Save(id) | LibraryChangeOp::Remove(id) => id,
+        };
+        let lock = state.library_write_lock(id);
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let needs_scan = match op {
+            LibraryChangeOp::Save(ref id) => {
+                let target = libraries
                     .iter()
-                    .find(|library| library.id == target_id)
-                    .ok_or(LIBRARY_NOT_FOUND)?
-                    .clone();
-                let (summary, snapshots) = {
-                    let mut catalog = state
-                        .catalog
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    catalog.ensure_library_stub(&target, &config.data_dir, all_source_paths);
-                    catalog.duration_ms = 0;
-                    (scan_summary(&catalog), catalog.libraries.clone())
+                    .find(|library| library.id == *id)
+                    .expect("library to save");
+                let now = catalog::format_utc(SystemTime::now());
+                let needs_scan = if let Some(previous) = state.db.get_library(id)? {
+                    let needs_scan = previous.config.paths != target.paths
+                        || previous.config.scan != target.scan;
+                    state.db.update_library_config(target, needs_scan, &now)?;
+                    needs_scan
+                } else {
+                    state.db.insert_library(target, &now)?;
+                    true
                 };
-                state.spawn_library_scan(target);
-                (summary, snapshots)
-            }
-            LibraryChangeOp::Rename { id, name } => {
-                let mut catalog = state
+                let snapshot = LibrarySnapshot::new(target, &config.data_dir);
+                state
                     .catalog
                     .write()
-                    .unwrap_or_else(PoisonError::into_inner);
-                catalog.rename_library(&id, name);
-                catalog.duration_ms = 0;
-                (scan_summary(&catalog), catalog.libraries.clone())
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .configure_library(snapshot, source_paths, needs_scan);
+                needs_scan
             }
-            LibraryChangeOp::Remove(target_id) => {
-                let scanned_at = catalog::format_utc(std::time::SystemTime::now());
-                state.finish_scanning_library(&target_id);
-                let mut catalog = state
+            LibraryChangeOp::Remove(ref id) => {
+                state.db.delete_library(id)?;
+                state
                     .catalog
                     .write()
-                    .unwrap_or_else(PoisonError::into_inner);
-                catalog.remove_library(&target_id, all_source_paths, scanned_at);
-                (scan_summary(&catalog), catalog.libraries.clone())
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove_library(id, source_paths);
+                false
             }
         };
+        if needs_scan {
+            state.spawn_library_scans(vec![id.clone()]);
+        }
+        let (mut body, snapshots) = {
+            let catalog = state.read_catalog();
+            (scan_summary(&catalog), catalog.libraries.clone())
+        };
 
+        drop(guard);
         body["libraries"] = json!(library_rows(&state, &libraries, &snapshots));
         body["config_mode"] = json!(config.config_mode());
         body["config_writable"] = json!(config.is_writable());
@@ -2244,7 +2263,6 @@ fn library_save_error(error: ConfigError) -> ApiError {
     match error {
         ConfigError::InvalidScanConfig(message) => ApiError::InvalidScanConfig(message),
         ConfigError::InvalidScraperConfig(message) => ApiError::InvalidScraperConfig(message),
-        ConfigError::ReadOnly => ApiError::ConfigReadOnly,
         ConfigError::MissingLibraries
         | ConfigError::InvalidLibraryId(_)
         | ConfigError::DuplicateLibraryId(_)
@@ -2428,6 +2446,8 @@ async fn put_library_cover(
     })?;
     let ext = detect_image_ext(&body)?;
     run_admin(state, move |state| {
+        let lock = state.library_write_lock(&id);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let sources = {
             let catalog = state.read_catalog();
             if !catalog.libraries.iter().any(|lib| lib.id == id) {
@@ -2476,6 +2496,8 @@ async fn delete_library_cover(
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| LIBRARY_NOT_FOUND)?;
     run_admin(state, move |state| {
+        let lock = state.library_write_lock(&id);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let sources = {
             let catalog = state.read_catalog();
             if !catalog.libraries.iter().any(|lib| lib.id == id) {
@@ -2567,6 +2589,14 @@ async fn edit_game(
     response: impl FnOnce(&GameRecord) -> Value + Send + 'static,
 ) -> Result<Response, ApiError> {
     run_admin(state, move |state| {
+        let library_id = state
+            .read_catalog()
+            .get_game(&id)
+            .ok_or(GAME_NOT_FOUND)?
+            .library_id
+            .clone();
+        let lock = state.library_write_lock(&library_id);
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let (mut game, sources) = {
             let catalog = state.read_catalog();
             (
@@ -2584,22 +2614,25 @@ async fn edit_game(
                 return Err(ApiError::Internal);
             }
         }
-        let result = edit(data_dir, &game);
-        let mut errors = Vec::new();
-        catalog::read_game_meta(&mut game, data_dir, &mut errors);
-        let body = {
-            let mut catalog = state
-                .catalog
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            let game = catalog.reload_game_meta(game, errors);
-            response(game)
-        };
-        result.map_err(|error| {
+        edit(data_dir, &game).map_err(|error| {
             tracing::warn!(item_id = %id, %error, "game data edit failed");
             ApiError::Internal
         })?;
-        Ok(json_response(body))
+        let mut errors = Vec::new();
+        catalog::read_game_meta(&mut game, data_dir, &mut errors);
+        state.db.update_game_metadata(
+            &library_id,
+            &id,
+            &game.stored_metadata(),
+            &errors,
+            &catalog::format_utc(SystemTime::now()),
+        )?;
+        let mut catalog = state
+            .catalog
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let game = catalog.reload_game_meta(game, errors);
+        Ok(json_response(response(game)))
     })
     .await
 }
@@ -2704,7 +2737,7 @@ mod tests {
     use std::pin::Pin;
     use tower::ServiceExt;
 
-    use crate::catalog::{compute_item_id, scan};
+    use crate::catalog::compute_item_id;
     use crate::config::LibraryConfig;
     use crate::distribution::CHUNK_SIZE;
     use axum::body::to_bytes;
@@ -2754,18 +2787,20 @@ mod tests {
             let broken_meta = mkdir(&data.join("meta"), &compute_item_id("pc", &broken));
             fs::write(broken_meta.join("meta.json"), b"{broken").unwrap();
 
-            let catalog = scan(
-                &[library("pc", &[pc, offline]), library("indie", &[indie])],
-                &data,
-            );
+            let config_path = temp.path().join("arcadock.toml");
+            let libraries = vec![library("pc", &[pc, offline]), library("indie", &[indie])];
+            let toml = toml::Table::from_iter([(
+                "libraries".into(),
+                toml::Value::try_from(libraries).unwrap(),
+            )]);
+            fs::write(&config_path, toml::to_string(&toml).unwrap()).unwrap();
             let config = config::load_from_cli(config::CliArgs {
-                repo_dir: Some(temp.path().join("pc")),
-                data_dir: Some(data.clone()),
+                config: Some(config_path),
+                data_dir: Some(data),
                 ..Default::default()
             })
             .unwrap();
-            let auth = Arc::new(AuthStore::load(&data).unwrap());
-            let state = AppState::new(Arc::new(config), catalog, auth);
+            let state = scanned_state(config);
             Self {
                 temp,
                 root,
@@ -2957,10 +2992,12 @@ mod tests {
         assert_eq!(errors.len(), 2);
         assert!(errors.iter().any(|e| e["library_id"] == "pc"
             && e["path"].as_str().unwrap().ends_with("offline")
-            && e["item_id"].is_null()));
+            && e["item_id"].is_null()
+            && e["item_title"] == "offline"));
         assert!(errors.iter().any(|e| e["library_id"] == "pc"
             && e["path"].as_str().unwrap().ends_with("meta.json")
-            && e["item_id"].is_string()));
+            && e["item_id"].is_string()
+            && e["item_title"] == "Broken"));
         for error in errors {
             assert!(!error["reason"].as_str().unwrap().is_empty());
         }
@@ -3440,6 +3477,17 @@ mod tests {
     const ADMIN_LIBRARIES: &str = "/api/v1/admin/libraries";
     const ADMIN_DIRS: &str = "/api/v1/admin/fs/dirs";
 
+    fn scanned_state(config: AppConfig) -> AppState {
+        let (db, catalog, pending) = crate::load_index(&config).unwrap();
+        let state = AppState::new(Arc::new(config), catalog, db).unwrap();
+        for id in pending {
+            state
+                .scan_library(&state.db.get_library(&id).unwrap().unwrap().config)
+                .unwrap();
+        }
+        state
+    }
+
     struct AdminFixture {
         temp: TempDir,
         config_path: PathBuf,
@@ -3487,9 +3535,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-            let catalog = scan(&config.libraries, &config.data_dir);
-            let auth = Arc::new(AuthStore::load(&config.data_dir).unwrap());
-            AppState::new(Arc::new(config), catalog, auth)
+            scanned_state(config)
         }
 
         fn edit_url(&self, suffix: &str) -> String {
@@ -3799,7 +3845,12 @@ mod tests {
             let root = mkdir(fixture.root.parent().unwrap(), folder);
             let item_id = compute_item_id("local", &root);
             if index == 0 {
-                state.spawn_library_scan(state.config.libraries[0].clone());
+                let library = state.db.get_library("local").unwrap().unwrap().config;
+                state
+                    .db
+                    .update_library_config(&library, true, &catalog::format_utc(SystemTime::now()))
+                    .unwrap();
+                state.spawn_library_scans(vec!["local".into()]);
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     while state.is_library_scanning("local") {
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -4173,7 +4224,7 @@ mod tests {
             };
             Ok(scraper_mock_response(status, json!({})))
         });
-        let router = crate::build_app(state);
+        let router = crate::build_app(state.clone());
         let send =
             |method, path, body| admin_request(router.clone(), method, path, Some(TOKEN), body);
         let start = "/api/v1/admin/libraries/local/scrape";
@@ -4184,6 +4235,11 @@ mod tests {
         let completed = wait_for_scrape_job(&router, &detail, "completed").await;
         assert_eq!(ATTEMPTS.load(SeqCst), 4);
         assert_eq!(completed["items"][0]["status"], "succeeded");
+        let item_id = completed["items"][0]["item_id"].as_str().unwrap();
+        assert_eq!(
+            completed["items"][0]["item_title"],
+            state.read_catalog().get_game(item_id).unwrap().title
+        );
 
         PHASE.store(1, SeqCst);
         let created = json_body(send("POST", start, steam_only).await, StatusCode::ACCEPTED).await;
@@ -4216,6 +4272,17 @@ mod tests {
             assert_eq!(failed["items"][0]["status"], "failed");
             assert_eq!(ATTEMPTS.load(SeqCst), attempts);
         }
+        state
+            .catalog
+            .write()
+            .unwrap()
+            .remove_library("local", Vec::new());
+        let removed = json_body(
+            send("GET", &format!("{SCRAPE_JOBS}/{first}"), "").await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(removed["job"]["items"][0]["item_title"], "已移除的游戏");
     }
 
     async fn wait_for_scrape_job(router: &Router, url: &str, terminal: &str) -> Value {
@@ -4367,13 +4434,11 @@ mod tests {
             let response = admin_request(router.clone(), method, path, Some(TOKEN), payload).await;
             let body = json_body(response, status).await;
             assert_eq!(body["libraries"][1]["scan"]["mode"], mode);
-            let saved: toml::Value = fs::read_to_string(&fixture.config_path)
-                .unwrap()
-                .parse()
-                .unwrap();
-            assert_eq!(saved["libraries"][1]["scan"]["mode"].as_str(), Some(mode));
+            let db = Db::open(&fixture.data.join("arcadock.db")).unwrap();
+            let saved = db.get_library("extra").unwrap().unwrap().config;
+            assert_eq!(json!(saved.scan.mode), mode);
             if mode == "fixed_depth" {
-                assert_eq!(saved["libraries"][1]["scan"]["depth"].as_integer(), Some(2));
+                assert_eq!(saved.scan.depth, Some(2));
             }
             for attempt in 0..100 {
                 let response = get_with_auth(router.clone(), ADMIN_LIBRARIES, TOKEN).await;
@@ -4533,7 +4598,7 @@ mod tests {
             assert_eq!(
                 library["paths"][index],
                 json!({
-                    "raw": raw,
+                    "raw": fixture.temp.path().join(raw).to_string_lossy(),
                     "resolved": fixture.temp.path().join(raw).to_string_lossy(),
                     "exists": exists,
                     "is_dir": is_dir,
@@ -4604,12 +4669,23 @@ mod tests {
             if method == "POST" {
                 assert_eq!(body["libraries"][1]["name"], "Added");
                 assert_eq!(body["libraries"][1]["paths"].as_array().unwrap().len(), 1);
-                assert_eq!(body["libraries"][1]["paths"][0]["raw"], "second");
+                assert_eq!(
+                    body["libraries"][1]["paths"][0]["raw"],
+                    fixture
+                        .temp
+                        .path()
+                        .join("second")
+                        .to_string_lossy()
+                        .as_ref()
+                );
                 wait_for_library_scan(router.clone(), "extra").await;
             } else if method == "PUT" {
                 assert_eq!(body["libraries"][1]["id"], "extra");
                 assert_eq!(body["libraries"][1]["name"], "Updated");
-                assert_eq!(body["libraries"][1]["paths"][0]["raw"], "third");
+                assert_eq!(
+                    body["libraries"][1]["paths"][0]["raw"],
+                    fixture.temp.path().join("third").to_string_lossy().as_ref()
+                );
                 wait_for_library_scan(router.clone(), "extra").await;
             }
             let persisted = fixture.router(true, false);
@@ -4715,29 +4791,147 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn library_save_failure_preserves_index_and_redacts_config_contents() {
+    async fn deleted_toml_library_stays_deleted_after_restart() {
+        let fixture = AdminFixture::new();
+        let mut config = fs::read_to_string(&fixture.config_path).unwrap();
+        config.push_str("[[libraries]]\nid = 'keep'\nname = 'Keep'\npaths = ['second']\n");
+        mkdir(fixture.temp.path(), "second");
+        fs::write(&fixture.config_path, &config).unwrap();
+
+        let state = fixture.state(true, false);
+        assert!(state.read_catalog().get_game(&fixture.id).is_some());
+        let response = admin_request(
+            crate::build_app(state),
+            "DELETE",
+            &format!("{ADMIN_LIBRARIES}/local"),
+            Some(TOKEN),
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(fs::read_to_string(&fixture.config_path).unwrap(), config);
+
+        let restarted = fixture.state(true, false);
+        assert!(restarted.db.libraries_seeded().unwrap());
+        assert!(restarted.db.get_library("local").unwrap().is_none());
+        assert_eq!(restarted.read_catalog().libraries[0].id, "keep");
+        assert!(restarted.read_catalog().get_game(&fixture.id).is_none());
+    }
+
+    #[test]
+    fn restart_reads_sqlite_without_sources_or_meta_and_recovers_after_db_removal() {
+        let fixture = AdminFixture::new();
+        let config = fs::read_to_string(&fixture.config_path)
+            .unwrap()
+            .replace("paths = ['repo']", "paths = ['repo', 'missing']");
+        fs::write(&fixture.config_path, config).unwrap();
+        let cover = mkdir(&fixture.data.join("libraries"), "local").join("cover.png");
+        let poster = mkdir(&fixture.meta_dir(), "assets").join("cover_p.png");
+        fs::write(&cover, IMAGE).unwrap();
+        fs::write(&poster, IMAGE).unwrap();
+        let meta = fixture.meta_dir().join("meta.json");
+        fs::write(
+            &meta,
+            r#"{
+            "schema_version":1, "title":"Night Lake", "sort_title":"Lake",
+            "version":"1.2", "summary":"A game",
+            "launch":{"exe":"game.exe","args":"--windowed"},
+            "steam":{"tags":["Deck"], "proton":{"tool":"GE"}},
+            "external_ids":{"steam":"42"}
+        }"#,
+        )
+        .unwrap();
+
+        let state = fixture.state(true, false);
+        let initial = state.read_catalog().clone();
+        let config = state.config.clone();
+        drop(state);
+        let offline = fixture.temp.path().join("offline");
+        let source = fixture.root.parent().unwrap();
+        let saved_meta = meta.with_extension("saved");
+        fs::rename(source, &offline).unwrap();
+        fs::rename(&meta, &saved_meta).unwrap();
+
+        let (db, restarted, pending) = crate::load_index(&config).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(restarted.etag, initial.etag);
+        assert_eq!(restarted.scan_errors, initial.scan_errors);
+        assert_eq!(restarted.scan_errors.len(), 1);
+        assert_eq!(restarted.scanned_at, initial.scanned_at);
+        assert_eq!(restarted.duration_ms, initial.duration_ms);
+        assert_eq!(restarted.source_paths, initial.source_paths);
+        assert_eq!(restarted.libraries, initial.libraries);
+        let game = restarted.get_game(&fixture.id).unwrap();
+        assert_eq!(game.title, "Night Lake");
+        assert_eq!(game.assets[&AssetSlot::CoverP], poster);
+        assert_eq!(restarted.libraries[0].cover_path.as_ref(), Some(&cover));
+        assert_eq!(restarted.libraries[0].preview_covers.len(), 1);
+        drop(db);
+
+        fs::rename(&offline, source).unwrap();
+        fs::rename(&saved_meta, &meta).unwrap();
+        fs::remove_file(fixture.data.join("arcadock.db")).unwrap();
+        let (db, catalog, pending) = crate::load_index(&config).unwrap();
+        assert!(catalog.games.is_empty());
+        assert_eq!(pending, ["local"]);
+        drop(db);
+        let recovered = scanned_state((*config).clone());
+        let recovered = recovered.read_catalog();
+        assert_eq!(recovered.etag, initial.etag);
+        assert_eq!(
+            recovered.get_game(&fixture.id).unwrap().stored_metadata(),
+            initial.get_game(&fixture.id).unwrap().stored_metadata()
+        );
+        assert_eq!(recovered.libraries, initial.libraries);
+        assert_eq!(fs::read(cover).unwrap(), IMAGE);
+        assert_eq!(fs::read(poster).unwrap(), IMAGE);
+    }
+
+    #[test]
+    fn cli_path_override_marks_only_default_pending() {
+        let fixture = AdminFixture::new();
+        let file_state = fixture.state(true, false);
+        let first = fixture.state(true, true);
+        let mut config = (*first.config).clone();
+        let replacement = mkdir(fixture.temp.path(), "replacement");
+        config.source = config::ConfigSource::SingleRepo(replacement.clone());
+        let (db, _, pending) = crate::load_index(&config).unwrap();
+        assert_eq!(pending, ["default"]);
+        assert_eq!(
+            db.get_library("default").unwrap().unwrap().config.paths,
+            [replacement]
+        );
+        assert!(db
+            .get_library("local")
+            .unwrap()
+            .unwrap()
+            .scan
+            .last_scanned_at
+            .is_some());
+        drop((file_state, first, db));
+
+        let state = scanned_state(config);
+        let catalog = state.read_catalog();
+        assert_eq!(catalog.games.len(), 1);
+        assert_eq!(catalog.games[0].library_id, "local");
+    }
+
+    #[tokio::test]
+    async fn library_writes_use_sqlite_without_reopening_toml() {
         let fixture = AdminFixture::new();
         let router = fixture.router(true, false);
-        let etag =
-            get_with_auth(router.clone(), GAMES, TOKEN).await.headers()[header::ETAG].clone();
         let invalid = "admin_token = 'fixture-token' junk";
         fs::write(&fixture.config_path, invalid).unwrap();
         let response = admin_request(
-            router.clone(),
+            router,
             "POST",
             ADMIN_LIBRARIES,
             Some(TOKEN),
             r#"{"id":"extra","name":"Games","paths":["repo"]}"#,
         )
         .await;
-        let body = json_body(response, StatusCode::INTERNAL_SERVER_ERROR).await;
-        assert_eq!(body["error"]["code"], "CONFIG_SAVE_FAILED");
-        assert!(!body.to_string().contains("fixture-token"));
+        assert_eq!(response.status(), StatusCode::CREATED);
         assert_eq!(fs::read_to_string(&fixture.config_path).unwrap(), invalid);
-        assert_eq!(
-            get_with_auth(router, GAMES, TOKEN).await.headers()[header::ETAG],
-            etag
-        );
     }
 
     #[tokio::test]
@@ -4930,7 +5124,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a3_rescan_reloads_config_and_replaces_catalog() {
+    async fn a3_rescan_uses_database_config_and_replaces_catalog() {
         let fixture = AdminFixture::new();
         let router = fixture.router(true, false);
         let before =
@@ -4959,11 +5153,11 @@ mod tests {
         );
         let games = json_body(response, StatusCode::OK).await;
         assert_eq!(games["games"][0]["title"], "new");
-        assert_eq!(games["games"][1]["library_id"], "updated");
+        assert_eq!(games["games"][1]["library_id"], "local");
     }
 
     #[tokio::test]
-    async fn a4_failed_rescan_preserves_old_index_and_hides_toml_source() {
+    async fn a4_rescan_does_not_reopen_toml() {
         let fixture = AdminFixture::new();
         let router = fixture.router(true, false);
         let original = get_with_auth(router.clone(), GAMES, TOKEN).await;
@@ -4972,11 +5166,7 @@ mod tests {
         fs::write(&fixture.config_path, "admin_token = 'fixture-token' junk").unwrap();
 
         let response = admin_request(router.clone(), "POST", RESCAN, Some(TOKEN), "").await;
-        let error = json_body(response, StatusCode::INTERNAL_SERVER_ERROR).await;
-        assert_eq!(error["error"]["code"], "CONFIG_RELOAD_FAILED");
-        let message = error["error"]["message"].as_str().unwrap();
-        assert!(message.contains("invalid TOML"));
-        assert!(!message.contains("fixture-token"));
+        assert_eq!(response.status(), StatusCode::OK);
         let response = get_with_auth(router, GAMES, TOKEN).await;
         assert_eq!(response.headers()[header::ETAG], etag);
         assert_eq!(body_bytes(response).await, original);
@@ -5099,6 +5289,18 @@ mod tests {
         let saved: Value =
             serde_json::from_slice(&fs::read(meta.join("meta.json")).unwrap()).unwrap();
         assert_eq!(saved["schema_version"], 1);
+        let db = Db::open(&fixture.data.join("arcadock.db")).unwrap();
+        let indexed = db
+            .list_games(Some("local"))
+            .unwrap()
+            .into_iter()
+            .find(|game| game.id == fixture.id)
+            .unwrap()
+            .metadata;
+        assert!(indexed.has_metadata);
+        assert_eq!(indexed.title, saved["title"].as_str().unwrap());
+        assert_eq!(indexed.sort_title, saved["sort_title"].as_str().unwrap());
+        assert_eq!(json!(indexed.launch), saved["launch"]);
         assert!(!meta.join("meta.json.tmp").exists());
         assert_eq!(
             json_body(
@@ -5131,19 +5333,14 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 1);
 
-        let mut config = config::load_from_cli(config::CliArgs {
+        let config = config::load_from_cli(config::CliArgs {
             config: Some(fixture.config_path.clone()),
             data_dir: Some(fixture.root.join("nested-data")),
             admin_token: Some("fixture-token".into()),
             ..Default::default()
         })
         .unwrap();
-        config.libraries.clear();
-        let catalog = scan(&config.libraries, &config.data_dir);
-        let auth = Arc::new(AuthStore::load(&config.data_dir).unwrap());
-        let router = crate::build_app(AppState::new(Arc::new(config), catalog, auth));
-        let response = admin_request(router.clone(), "POST", RESCAN, Some(TOKEN), "").await;
-        assert_eq!(response.status(), StatusCode::OK);
+        let router = crate::build_app(scanned_state(config));
         let response =
             admin_request(router, "PUT", &fixture.edit_url("meta"), Some(TOKEN), "{}").await;
         assert_error(
@@ -5152,7 +5349,55 @@ mod tests {
             "INTERNAL_ERROR",
         )
         .await;
-        assert!(!fixture.root.join("nested-data").exists());
+        assert!(!fixture.root.join("nested-data/meta").exists());
+    }
+
+    #[tokio::test]
+    async fn metadata_edit_waits_for_same_library_scan_to_publish() {
+        let fixture = AdminFixture::new();
+        let state = fixture.state(true, false);
+        let scan_state = state.clone();
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let scan = tokio::task::spawn_blocking(move || {
+            let lock = scan_state.library_write_lock("local");
+            let _guard = lock.lock().unwrap();
+            let library = scan_state.db.get_library("local").unwrap().unwrap().config;
+            locked_tx.send(()).unwrap();
+            release_rx.blocking_recv().unwrap();
+            scan_state.scan_library(&library).unwrap();
+        });
+        locked_rx.await.unwrap();
+        let edit_url = fixture.edit_url("meta");
+        let mut edit = tokio::spawn(async move {
+            admin_request(
+                crate::build_app(state),
+                "PUT",
+                &edit_url,
+                Some(TOKEN),
+                r#"{"title":"After scan"}"#,
+            )
+            .await
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut edit)
+                .await
+                .is_err()
+        );
+        assert!(!fixture.meta_dir().join("meta.json").exists());
+
+        release_tx.send(()).unwrap();
+        scan.await.unwrap();
+        assert_eq!(edit.await.unwrap().status(), StatusCode::OK);
+        let restarted = fixture.state(true, false);
+        assert_eq!(
+            restarted
+                .read_catalog()
+                .get_game(&fixture.id)
+                .unwrap()
+                .title,
+            "After scan"
+        );
     }
 
     #[tokio::test]
@@ -5177,7 +5422,7 @@ mod tests {
             .await;
             assert_error(response, StatusCode::BAD_REQUEST, "INVALID_META").await;
         }
-        assert!(!fixture.data.exists());
+        assert!(!fixture.data.join("meta").exists());
     }
 
     #[tokio::test]
@@ -5227,6 +5472,9 @@ mod tests {
         )
         .await;
         assert_eq!(body["libraries"][0]["error_count"], 1);
+        let restarted = fixture.state(true, false);
+        assert_eq!(restarted.read_catalog().scan_errors.len(), 1);
+        assert_eq!(restarted.read_catalog().libraries[0].error_count, 1);
     }
 
     #[tokio::test]
@@ -5260,7 +5508,7 @@ mod tests {
         )
         .await;
         max_image.pop();
-        assert!(!fixture.data.exists());
+        assert!(!fixture.data.join("meta").exists());
 
         let public = fixture.public_url("/assets/cover_p");
         let assets = fixture.meta_dir().join("assets");

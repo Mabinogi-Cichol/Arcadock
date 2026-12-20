@@ -30,7 +30,7 @@ local function search_poster(id)
 end
 
 function M.search(ctx, query)
-  local id = query:match("^%d+$") or ctx.external_ids.steam
+  local id = query:lower():match("^appid%s*[:=]%s*(%d+)$") or ctx.external_ids.steam
   if id then
     local data = appdetails(ctx, id)
     return data and {{ id = id, title = data.name, thumb_url = search_poster(id), confidence = 1 }} or {}

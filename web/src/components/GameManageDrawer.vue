@@ -183,18 +183,7 @@ onUnmounted(() => {
               <FluentIcon name="wand" /> 在线刮削
             </button>
           </div>
-          <div class="copy-row">
-            <span>item_id：{{ game.id }}</span>
-            <button @click="copy(game.id)">
-              <FluentIcon name="copy" /> 复制
-            </button>
-          </div>
-          <div class="copy-row">
-            <span>{{ metaPath }}</span>
-            <button @click="copy(metaPath)">
-              <FluentIcon name="copy" /> 复制
-            </button>
-          </div>
+          <p class="muted">{{ [...game.category_path, game.folder_name].join(' / ') }}</p>
 
           <section class="drawer-section">
             <h3>基础信息</h3>
@@ -348,6 +337,21 @@ onUnmounted(() => {
               </div>
             </div>
           </section>
+          <details v-if="isAdmin" class="drawer-section">
+            <summary>高级 / 存储路径</summary>
+            <div class="copy-row">
+              <span>item_id：{{ game.id }}</span>
+              <button @click="copy(game.id)">
+                <FluentIcon name="copy" /> 复制
+              </button>
+            </div>
+            <div class="copy-row">
+              <span>{{ metaPath }}</span>
+              <button @click="copy(metaPath)">
+                <FluentIcon name="copy" /> 复制
+              </button>
+            </div>
+          </details>
         </div>
       </aside>
     </div>

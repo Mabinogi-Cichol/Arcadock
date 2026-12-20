@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
 
-use super::manifest::{PluginManifest, PluginSettingType};
+use crate::catalog::format_utc;
+use crate::db::{Db, DbError};
 
-const SCHEMA_VERSION: u32 = 1;
+use super::manifest::{PluginManifest, PluginSettingType};
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -76,58 +76,37 @@ impl Default for PluginSettingsEntry {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct PluginSettings {
-    schema_version: u32,
-    #[serde(default)]
     network: NetworkSettings,
-    #[serde(default)]
     plugins: BTreeMap<String, PluginSettingsEntry>,
 }
 
-impl Default for PluginSettings {
-    fn default() -> Self {
-        Self {
-            schema_version: SCHEMA_VERSION,
-            network: NetworkSettings::default(),
-            plugins: BTreeMap::new(),
-        }
-    }
-}
-
 impl PluginSettings {
-    pub fn load(data_dir: &Path) -> io::Result<Self> {
-        let file = match File::open(settings_path(data_dir)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(error),
-        };
-        let settings: Self = serde_json::from_reader(file).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid plugin settings JSON")
-        })?;
-        if settings.schema_version != SCHEMA_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported plugin settings schema_version",
-            ));
-        }
-        settings
-            .network
+    pub fn load(db: &Db) -> io::Result<Self> {
+        let network = db
+            .get_plugin_network_settings()
+            .map_err(io::Error::other)?
+            .map(|row| row.settings)
+            .unwrap_or_default();
+        network
             .validate()
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
-        Ok(settings)
+        let plugins = db
+            .list_plugin_settings()
+            .map_err(io::Error::other)?
+            .into_iter()
+            .map(|row| (row.plugin_id, row.settings))
+            .collect();
+        Ok(Self { network, plugins })
     }
 
-    pub fn save(&self, data_dir: &Path) -> io::Result<()> {
-        let path = settings_path(data_dir);
-        let parent = path.parent().expect("settings path has a parent");
-        fs::create_dir_all(parent)?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer_pretty(&mut temp, self)?;
-        temp.flush()?;
-        temp.persist(path).map_err(|error| error.error)?;
-        Ok(())
+    pub(super) fn save_network(&self, db: &Db) -> Result<(), DbError> {
+        db.upsert_plugin_network_settings(&self.network, &format_utc(SystemTime::now()))
+    }
+
+    pub(super) fn save_plugin(&self, db: &Db, id: &str) -> Result<(), DbError> {
+        db.upsert_plugin_settings(id, &self.plugins[id], &format_utc(SystemTime::now()))
     }
 
     pub fn network(&self) -> &NetworkSettings {
@@ -212,30 +191,38 @@ impl PluginSettings {
     }
 }
 
-fn settings_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("plugins").join("settings.json")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn loads_defaults_and_atomically_replaces_settings() {
+    fn sqlite_preserves_network_and_plugin_settings_across_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let mut settings = PluginSettings::load(dir.path()).unwrap();
+        let path = dir.path().join("arcadock.db");
+        let db = Db::open(&path).unwrap();
+        let mut settings = PluginSettings::load(&db).unwrap();
+        let manifest =
+            PluginManifest::parse(super::super::manifest::tests::MANIFEST, None).unwrap();
         assert!(settings == PluginSettings::default());
         assert_eq!(settings.network().request_timeout_secs, 15);
-        settings.save(dir.path()).unwrap();
         settings
             .update_network(NetworkSettings {
                 proxy_url: "socks5h://user:password@example.com:1080".into(),
                 request_timeout_secs: 3,
             })
             .unwrap();
-        settings.save(dir.path()).unwrap();
-        assert!(PluginSettings::load(dir.path()).unwrap() == settings);
-        assert_eq!(fs::read_dir(dir.path().join("plugins")).unwrap().count(), 1);
+        settings.save_network(&db).unwrap();
+        settings
+            .update_plugin(
+                &manifest,
+                Some(false),
+                BTreeMap::from([("token".into(), json!("private"))]),
+            )
+            .unwrap();
+        settings.save_plugin(&db, &manifest.id).unwrap();
+        drop(db);
+        assert!(PluginSettings::load(&Db::open(&path).unwrap()).unwrap() == settings);
+        assert!(!dir.path().join("plugins/settings.json").exists());
         assert!(settings
             .update_network(NetworkSettings {
                 proxy_url: "ftp://example.com".into(),
