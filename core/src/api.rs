@@ -1700,7 +1700,7 @@ async fn game_scraper_config(state: &AppState, id: &str) -> Result<ScraperConfig
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ScrapeSearchRequest {
-    plugin_id: String,
+    plugin_id: Option<String>,
     query: Option<String>,
 }
 
@@ -1713,23 +1713,30 @@ async fn search_scraper_game(
     let request = scrape_payload(payload)?;
     let config = game_scraper_config(&state, &id).await?;
     state.scraper.initialize().await;
-    if !state.scraper.has_plugin(&request.plugin_id) {
+    if request
+        .plugin_id
+        .as_deref()
+        .is_some_and(|plugin_id| !state.scraper.has_plugin(plugin_id))
+    {
         return Err(PLUGIN_NOT_FOUND);
     }
     let result = run_local(move || async move {
-        state
-            .scraper
-            .search_game(
-                &id,
-                &request.plugin_id,
-                &config.language,
-                request.query.as_deref(),
-            )
-            .await
+        let query = request.query.as_deref();
+        match request.plugin_id.as_deref() {
+            Some(plugin_id) => state
+                .scraper
+                .search_game(&id, plugin_id, &config.language, query)
+                .await
+                .map_err(|_| ApiError::ScrapeFailed),
+            None => state
+                .scraper
+                .search_game_all(&id, &config, query)
+                .await
+                .map_err(|_| ApiError::ScrapeFailed),
+        }
     })
     .await
-    .map_err(|_| ApiError::Internal)?
-    .map_err(|_| ApiError::ScrapeFailed)?;
+    .map_err(|_| ApiError::Internal)??;
     Ok(json_response(json!(result)))
 }
 
@@ -3845,6 +3852,9 @@ mod tests {
         assert_eq!(search["query"], "Moon");
         assert_eq!(search["candidates"][0]["id"], "123");
         assert_eq!(search["candidates"][0]["subtitle"], "[redacted]");
+        assert_eq!(search["candidates"][0]["plugin_id"], "steam");
+        assert_eq!(search["candidates"][0]["plugin_name"], "Steam");
+        assert_eq!(search["errors"], json!([]));
         let path = fixture.edit_url("scrape/apply");
         let apply = json_body(send("POST", &path,
             r#"{"plugin_id":"steam","external_id":"456","mode":"replace_all","want_artwork":false}"#).await, StatusCode::OK).await;
@@ -3866,6 +3876,83 @@ mod tests {
         assert_eq!(auto["plugin_id"], "steam");
         assert_eq!(auto["matched_id"], "123");
         assert_eq!(auto["game"]["external_ids"]["steam"], "123");
+    }
+
+    #[tokio::test]
+    async fn scraper_game_search_aggregates_sources_in_provider_order_and_keeps_partial_results() {
+        let fixture = AdminFixture::new();
+        let mut config = fs::read_to_string(&fixture.config_path).unwrap();
+        config.push_str("[libraries.scraper]\nproviders = ['vndb', 'steam']\n");
+        fs::write(&fixture.config_path, &config).unwrap();
+        scraper_override(
+            &fixture,
+            r#"
+            return {
+                search = function(_, query)
+                    if query == "Broken" then error("source temporarily unavailable") end
+                    return {{id="123", title=query}}
+                end,
+                fetch = function() end
+            }
+            "#,
+        );
+        let state = fixture.state(true, false);
+        *state.scraper.mock.lock().unwrap() = Some(|_, url, _| {
+            assert_eq!(url, "https://api.vndb.org/kana/vn");
+            Ok(scraper_mock_response(
+                200,
+                json!({"results":[{"id":"v17","title":"VNDB title"}]}),
+            ))
+        });
+        let router = crate::build_app(state);
+        let path = fixture.edit_url("scrape/search");
+        let search = |body| admin_request(router.clone(), "POST", &path, Some(TOKEN), body);
+
+        let both = json_body(search(r#"{"query":"  Moon  "}"#).await, StatusCode::OK).await;
+        assert_eq!(both["query"], "Moon");
+        let candidates = both["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0]["id"], "v17");
+        assert_eq!(candidates[0]["plugin_id"], "vndb");
+        assert_eq!(candidates[0]["plugin_name"], "VNDB");
+        assert_eq!(candidates[1]["id"], "123");
+        assert_eq!(candidates[1]["title"], "Moon");
+        assert_eq!(candidates[1]["plugin_id"], "steam");
+        assert_eq!(candidates[1]["plugin_name"], "Steam");
+        assert_eq!(both["errors"], json!([]));
+
+        let partial = json_body(search(r#"{"query":"Broken"}"#).await, StatusCode::OK).await;
+        assert_eq!(partial["candidates"], json!([candidates[0]]));
+        let errors = partial["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["plugin_id"], "steam");
+        assert_eq!(errors[0]["plugin_name"], "Steam");
+        assert!(errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("source temporarily unavailable"));
+
+        fs::write(
+            &fixture.config_path,
+            config.replace("['vndb', 'steam']", "['vndb']"),
+        )
+        .unwrap();
+        assert_eq!(
+            admin_request(
+                router.clone(),
+                "PUT",
+                "/api/v1/admin/plugins/vndb",
+                Some(TOKEN),
+                r#"{"enabled":false}"#,
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        let fallback = json_body(search("{}").await, StatusCode::OK).await;
+        assert_eq!(fallback["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(fallback["candidates"][0]["plugin_id"], "steam");
+        assert_eq!(fallback["errors"], json!([]));
     }
 
     #[tokio::test]

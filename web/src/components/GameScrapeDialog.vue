@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import {
   api, scrapeModeLabels, type Detail, type PluginInfo, type ScrapeApplyResult,
   type ScrapeAutoResult, type ScrapeCandidate, type ScrapeMode,
@@ -11,16 +11,42 @@ const props = defineProps<{ game: Detail }>()
 const emit = defineEmits<{ close: []; applied: [game: Detail] }>()
 
 const dialog = ref<HTMLDialogElement>()
+const body = ref<HTMLElement>()
 const plugins = ref<PluginInfo[]>([])
-const pluginId = ref('')
 const query = ref('')
 const mode = ref<ScrapeMode>('fill_missing')
 const searchResult = ref<Awaited<ReturnType<typeof api.scrapeSearch>> | null>(null)
+const sourceFilter = ref('')
+const failedPosters = ref(new Set<string>())
 const selected = ref<ScrapeCandidate | null>(null)
 const result = ref<ScrapeApplyResult | ScrapeAutoResult | null>(null)
 const busy = ref<'load' | 'search' | 'apply' | 'auto' | null>('load')
 const error = ref('')
 const autoLabels = { succeeded: '匹配成功', unmatched: '未匹配', failed: '刮削失败' }
+
+const sources = computed(() => {
+  const counts = new Map<string, { name: string; count: number }>()
+  for (const { plugin_id, plugin_name } of searchResult.value?.candidates ?? []) {
+    const source = counts.get(plugin_id)
+    if (source) source.count++
+    else counts.set(plugin_id, { name: plugin_name, count: 1 })
+  }
+  return [...counts]
+})
+const visibleCandidates = computed(() => {
+  const candidates = searchResult.value?.candidates ?? []
+  return sourceFilter.value ? candidates.filter(candidate => candidate.plugin_id === sourceFilter.value) : candidates
+})
+
+function candidateKey(candidate: ScrapeCandidate) {
+  return JSON.stringify([candidate.plugin_id, candidate.id])
+}
+
+function filterBy(id: string) {
+  sourceFilter.value = id
+  body.value?.scrollTo(0, 0)
+  if (id && selected.value?.plugin_id !== id) selected.value = null
+}
 
 function pluginName(id: string) {
   return plugins.value.find(plugin => plugin.manifest.id === id)?.manifest.name ?? id
@@ -32,14 +58,13 @@ onMounted(async () => {
     const [report, libraries] = await Promise.all([api.getPlugins(), api.adminLibraries()])
     const config = libraries.libraries.find(library => library.id === props.game.library_id)?.scraper
     plugins.value = report.plugins.filter(plugin => plugin.settings.enabled)
-    pluginId.value = config?.providers.find(id => plugins.value.some(plugin => plugin.manifest.id === id))
-      ?? plugins.value[0]?.manifest.id ?? ''
     if (config) mode.value = config.default_mode
   } catch {
     error.value = '无法读取刮削配置，请关闭弹窗后重试。'
   } finally {
     busy.value = null
   }
+  if (!error.value && dialog.value?.open) await search()
 })
 
 function close() {
@@ -48,20 +73,18 @@ function close() {
   emit('close')
 }
 
-function resetSearch() {
+async function search() {
+  if (busy.value) return
   searchResult.value = null
+  sourceFilter.value = ''
+  failedPosters.value.clear()
   selected.value = null
   result.value = null
   error.value = ''
-}
-
-async function search() {
-  if (!pluginId.value || busy.value) return
-  resetSearch()
   busy.value = 'search'
   try {
     searchResult.value = await api.scrapeSearch(props.game.id, {
-      plugin_id: pluginId.value, query: query.value.trim() || undefined,
+      query: query.value.trim() || undefined,
     })
   } catch {
     error.value = '搜索失败，请检查插件配置与网络连接。'
@@ -71,14 +94,14 @@ async function search() {
 }
 
 async function apply(candidate?: ScrapeCandidate) {
-  if (!pluginId.value || busy.value) return
+  if (busy.value) return
   busy.value = candidate ? 'apply' : 'auto'
   error.value = ''
   result.value = null
   try {
     const next = candidate
-      ? await api.scrapeApply(props.game.id, { plugin_id: pluginId.value, external_id: candidate.id, mode: mode.value })
-      : await api.scrapeAuto(props.game.id, { plugin_id: pluginId.value, mode: mode.value })
+      ? await api.scrapeApply(props.game.id, { plugin_id: candidate.plugin_id, external_id: candidate.id, mode: mode.value })
+      : await api.scrapeAuto(props.game.id, { mode: mode.value })
     result.value = next
     if (next.game) {
       emit('applied', next.game)
@@ -87,6 +110,7 @@ async function apply(candidate?: ScrapeCandidate) {
   } catch {
     error.value = '刮削失败，请检查插件配置与网络连接。'
   } finally {
+    body.value?.scrollTo(0, 0)
     busy.value = null
   }
 }
@@ -104,103 +128,222 @@ async function apply(candidate?: ScrapeCandidate) {
       </button>
     </header>
 
-    <p v-if="busy === 'load'" role="status" class="muted">正在加载插件…</p>
-    <p v-else-if="!plugins.length && !error" class="notice">请先在控制台启用刮削插件。</p>
-    <template v-if="plugins.length">
-      <form class="scrape-form" @submit.prevent="search">
-        <label>
-          插件
-          <select v-model="pluginId" :disabled="!!busy" @change="resetSearch">
-            <option v-for="plugin in plugins" :key="plugin.manifest.id" :value="plugin.manifest.id">
-              {{ plugin.manifest.name }}
-            </option>
-          </select>
-        </label>
-        <label>
-          搜索词
-          <input v-model="query" :disabled="!!busy" placeholder="留空时根据游戏目录名搜索">
-        </label>
+    <div v-if="plugins.length" class="scrape-controls">
+      <form class="scrape-form" role="search" @submit.prevent="search">
+        <input v-model="query" type="search" aria-label="搜索词" :disabled="!!busy" placeholder="游戏名、Steam AppID 或 VNDB ID">
         <button type="submit" :disabled="!!busy">
           <FluentIcon name="search" /> {{ busy === 'search' ? '正在搜索…' : '搜索' }}
         </button>
       </form>
+      <div v-if="searchResult?.candidates.length" class="scrape-sources" role="group" aria-label="筛选来源">
+        <button type="button" class="chip" :class="{ active: !sourceFilter }" :aria-pressed="!sourceFilter" @click="filterBy('')">
+          全部 ({{ searchResult.candidates.length }})
+        </button>
+        <button v-for="[id, source] in sources" :key="id" type="button" class="chip"
+          :class="{ active: sourceFilter === id }" :aria-pressed="sourceFilter === id" @click="filterBy(id)">
+          {{ source.name }} ({{ source.count }})
+        </button>
+      </div>
+    </div>
 
+    <div ref="body" class="scrape-body">
+      <p v-if="busy === 'load'" role="status" class="muted">正在加载刮削配置…</p>
+      <p v-else-if="busy === 'search'" role="status" class="muted">正在搜索刮削来源…</p>
+      <p v-else-if="!plugins.length && !error" class="notice">请先在控制台启用刮削插件。</p>
+      <p v-if="error" class="error small" role="alert">{{ error }}</p>
+      <div v-if="result" class="notice scrape-result" role="status">
+        <template v-if="'status' in result">
+          <strong>{{ autoLabels[result.status] }}</strong>
+          <div v-if="result.plugin_id">
+            插件 {{ pluginName(result.plugin_id) }}
+            <span v-if="pluginName(result.plugin_id) !== result.plugin_id" class="muted small">（{{ result.plugin_id }}）</span>
+          </div>
+          <div v-if="result.matched_id">匹配 ID {{ result.matched_id }}</div>
+        </template>
+        <template v-else>
+          <strong>已更新 {{ result.updated_fields.length }} 个字段和 {{ result.updated_assets.length }} 张艺术图</strong>
+          <div v-if="result.updated_fields.length">字段 {{ result.updated_fields.join('、') }}</div>
+          <div v-if="result.updated_assets.length">艺术图 {{ result.updated_assets.join('、') }}</div>
+        </template>
+        <ul v-if="result.warnings.length">
+          <li v-for="(warning, index) in result.warnings" :key="index">{{ warning }}</li>
+        </ul>
+      </div>
       <template v-if="searchResult">
-        <p class="muted small">「{{ searchResult.query }}」找到 {{ searchResult.candidates.length }} 个候选</p>
-        <ul v-if="searchResult.candidates.length" class="scrape-candidates" aria-label="搜索候选">
-          <li v-for="candidate in searchResult.candidates" :key="candidate.id">
+        <p v-if="searchResult.errors.length" class="notice scrape-source-notice small" role="status">
+          {{ searchResult.errors.map(source => source.plugin_name).join('、') }} 暂不可用。
+        </p>
+        <p v-if="!searchResult.candidates.length && plugins.length" class="muted" role="status">
+          「{{ searchResult.query }}」未找到候选。
+        </p>
+        <ul v-if="visibleCandidates.length" class="scrape-candidates" aria-label="搜索候选">
+          <li v-for="candidate in visibleCandidates" :key="candidateKey(candidate)">
             <button type="button" class="scrape-candidate" :disabled="!!busy"
-              :aria-pressed="selected === candidate" @click="selected = candidate">
-              <img v-if="candidate.thumb_url" :src="candidate.thumb_url" alt="" loading="lazy" referrerpolicy="no-referrer">
-              <span>
-                <strong>{{ candidate.title }}</strong>
-                <span v-if="candidate.year || candidate.subtitle" class="muted small">
+              :aria-pressed="selected === candidate" @click="selected = candidate" @dblclick="apply(candidate)">
+              <span class="scrape-poster">
+                <img v-if="candidate.thumb_url && !failedPosters.has(candidateKey(candidate))"
+                  :src="candidate.thumb_url" alt="" loading="lazy" referrerpolicy="no-referrer"
+                  @error="failedPosters.add(candidateKey(candidate))">
+                <span v-else class="scrape-poster-placeholder" aria-hidden="true">{{ [...candidate.title][0] }}</span>
+                <span class="scrape-source-badge">{{ candidate.plugin_name }}</span>
+              </span>
+              <span class="scrape-card-details">
+                <strong class="scrape-card-title">{{ candidate.title }}</strong>
+                <span v-if="candidate.year || candidate.subtitle" class="scrape-card-meta muted small">
                   {{ [candidate.year, candidate.subtitle].filter(Boolean).join(' · ') }}
                 </span>
-                <span class="muted small">外部 ID {{ candidate.id }}</span>
+                <span class="scrape-card-meta muted small">外部 ID {{ candidate.id }}</span>
               </span>
             </button>
           </li>
         </ul>
       </template>
-
-      <label>
-        落盘策略
-        <select v-model="mode" :disabled="!!busy">
-          <option v-for="(label, value) in scrapeModeLabels" :key="value" :value="value">{{ label }}</option>
-        </select>
-      </label>
-      <p v-if="mode === 'replace_all'" class="notice small">插件返回的内容可能覆盖已有元数据与艺术图。</p>
-      <div class="actions end">
-        <button type="button" :disabled="!!busy" @click="apply()">
-          <FluentIcon name="wand" /> {{ busy === 'auto' ? '正在匹配…' : '一键自动匹配' }}
-        </button>
-        <button type="button" class="primary" :disabled="!!busy || !selected" @click="selected && apply(selected)">
-          {{ busy === 'apply' ? '正在应用…' : '应用所选候选' }}
-        </button>
-      </div>
-    </template>
-
-    <p v-if="error" class="error small" role="alert">{{ error }}</p>
-    <div v-if="result" class="notice scrape-result" role="status">
-      <template v-if="'status' in result">
-        <strong>{{ autoLabels[result.status] }}</strong>
-        <div v-if="result.plugin_id">
-          插件 {{ pluginName(result.plugin_id) }}
-          <span v-if="pluginName(result.plugin_id) !== result.plugin_id" class="muted small">（{{ result.plugin_id }}）</span>
-        </div>
-        <div v-if="result.matched_id">匹配 ID {{ result.matched_id }}</div>
-      </template>
-      <template v-else>
-        <strong>已更新 {{ result.updated_fields.length }} 个字段和 {{ result.updated_assets.length }} 张艺术图</strong>
-        <div v-if="result.updated_fields.length">字段 {{ result.updated_fields.join('、') }}</div>
-        <div v-if="result.updated_assets.length">艺术图 {{ result.updated_assets.join('、') }}</div>
-      </template>
-      <ul v-if="result.warnings.length">
-        <li v-for="(warning, index) in result.warnings" :key="index">{{ warning }}</li>
-      </ul>
     </div>
+
+    <footer v-if="plugins.length" class="scrape-footer">
+      <div class="scrape-footer-row">
+        <label>
+          落盘策略
+          <select v-model="mode" :disabled="!!busy">
+            <option v-for="(label, value) in scrapeModeLabels" :key="value" :value="value">{{ label }}</option>
+          </select>
+        </label>
+        <div class="scrape-actions">
+          <button type="button" :disabled="!!busy" @click="apply()">
+            <FluentIcon name="wand" /> {{ busy === 'auto' ? '正在匹配…' : '一键自动匹配' }}
+          </button>
+          <button type="button" class="primary" :disabled="!!busy || !selected" @click="selected && apply(selected)">
+            {{ busy === 'apply' ? '正在应用…' : '应用所选' }}
+          </button>
+        </div>
+      </div>
+      <p v-if="mode === 'replace_all'" class="small warning">插件返回的内容可能覆盖已有元数据与艺术图。</p>
+    </footer>
   </dialog>
 </template>
 
 <style scoped>
 .scrape-modal {
   position: fixed;
-  width: min(740px, calc(100vw - 40px));
+  width: min(920px, calc(100vw - 40px));
+  max-height: calc(100dvh - 40px);
   margin: auto;
   color: var(--text-primary);
-  overscroll-behavior: contain;
+  overflow: hidden;
+}
+.scrape-modal[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 .scrape-modal::backdrop { background: rgba(0, 0, 0, .38); }
-.scrape-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto; align-items: end; gap: 12px; }
-.scrape-form label { margin-bottom: 0; }
-.scrape-candidates { display: grid; gap: 8px; list-style: none; padding: 0; max-height: 30vh; overflow: auto; }
-.scrape-candidate { display: flex; width: 100%; justify-content: flex-start; gap: 12px; text-align: left; }
-.scrape-candidate[aria-pressed="true"] { background: var(--accent-subtle); border-color: var(--accent); }
-.scrape-candidate span { display: block; overflow-wrap: anywhere; }
-.scrape-candidate img { width: 42px; height: 56px; object-fit: cover; border-radius: 4px; }
-.scrape-result { margin-top: 16px; overflow-wrap: anywhere; }
+.dialog-heading h2, .dialog-heading p { margin: 0; }
+.dialog-heading p { margin-top: 4px; overflow-wrap: anywhere; }
+.scrape-controls, .scrape-footer, .dialog-heading { flex: none; }
+.scrape-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.scrape-sources { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.scrape-body {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 5px;
+  margin: -5px;
+}
+.scrape-body > p { margin: 0 0 12px; }
+.scrape-source-notice { padding: 8px 12px; }
+.scrape-candidates {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 12px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.scrape-candidates li { min-width: 0; }
+.scrape-candidate {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 1px solid var(--stroke-subtle);
+  border-radius: var(--radius-card);
+  background: var(--card-fill);
+  overflow: hidden;
+  text-align: left;
+}
+.scrape-candidate[aria-pressed="true"] {
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+  outline: 1px solid var(--accent);
+}
+.scrape-candidate[aria-pressed="true"]:focus-visible { outline-width: 2px; }
+.scrape-poster {
+  position: relative;
+  display: grid;
+  aspect-ratio: 2 / 3;
+  background: var(--surface2);
+}
+.scrape-poster img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  object-fit: cover;
+}
+.scrape-poster-placeholder {
+  display: grid;
+  place-items: center;
+  color: var(--text-secondary);
+  font-size: 2.5rem;
+  font-weight: 600;
+}
+.scrape-source-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  width: fit-content;
+  max-width: calc(100% - 16px);
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--layer-elevated);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+.scrape-card-details { display: grid; gap: 4px; padding: 8px 10px 10px; }
+.scrape-card-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.scrape-source-badge, .scrape-card-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.scrape-footer { padding-top: 12px; border-top: 1px solid var(--stroke-subtle); }
+.scrape-footer-row, .scrape-actions, .scrape-footer label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.scrape-footer-row { justify-content: space-between; }
+.scrape-footer label { margin: 0; }
+.scrape-footer select { width: auto; margin: 0; }
+.scrape-footer p { margin: 8px 0 0; }
+.scrape-result { margin-bottom: 12px; overflow-wrap: anywhere; }
 @media (max-width: 580px) {
-  .scrape-form { grid-template-columns: minmax(0, 1fr); }
+  .scrape-modal { padding: 16px; }
+}
+@media (max-height: 540px) {
+  .scrape-modal[open] { overflow: auto; }
+  .scrape-body { min-height: min(180px, 35dvh); }
 }
 </style>

@@ -25,17 +25,22 @@ local function keyword_search(ctx, query)
   return store_request(ctx, "storesearch/", { term = query })
 end
 
+local function search_poster(id)
+  return "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" .. id .. "/library_600x900.jpg"
+end
+
 function M.search(ctx, query)
   local id = query:match("^%d+$") or ctx.external_ids.steam
   if id then
     local data = appdetails(ctx, id)
-    return data and {{ id = id, title = data.name, thumb_url = data.header_image, confidence = 1 }} or {}
+    return data and {{ id = id, title = data.name, thumb_url = search_poster(id), confidence = 1 }} or {}
   end
   local results = {}
   local items = store_json(keyword_search(ctx, query)).items
   for _, row in ipairs(type(items) == "table" and items or {}) do
     if row.type == "app" then
-      results[#results + 1] = { id = tostring(row.id), title = row.name, thumb_url = row.tiny_image }
+      local id = tostring(row.id)
+      results[#results + 1] = { id = id, title = row.name, thumb_url = search_poster(id) }
       if #results == 10 then break end
     end
   end

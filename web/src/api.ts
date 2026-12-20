@@ -151,6 +151,8 @@ export interface PluginTestResult {
 export interface ScrapeCandidate {
   id: string
   title: string
+  plugin_id: string
+  plugin_name: string
   subtitle: string | null
   thumb_url: string | null
   year: string | null
@@ -435,8 +437,12 @@ export const api = {
     sendJson<{ settings: PluginSettings }>(pluginPath(id), 'PUT', payload),
   testPlugin: (id: string) => request<PluginTestResult>(`${pluginPath(id)}/test`, { method: 'POST' }),
   reloadPlugins: () => request<PluginReport>('/admin/plugins/reload', { method: 'POST' }),
-  scrapeSearch: (id: string, payload: { plugin_id: string; query?: string }) =>
-    sendJson<{ query: string; candidates: ScrapeCandidate[] }>(`${gamePath(id)}/scrape/search`, 'POST', payload),
+  scrapeSearch: (id: string, payload: { plugin_id?: string; query?: string }) =>
+    sendJson<{
+      query: string
+      candidates: ScrapeCandidate[]
+      errors: { plugin_id: string; plugin_name: string; message: string }[]
+    }>(`${gamePath(id)}/scrape/search`, 'POST', payload),
   scrapeApply: (id: string, payload: { plugin_id: string; external_id: string; mode?: ScrapeMode; want_artwork?: boolean }) =>
     sendJson<ScrapeApplyResult>(`${gamePath(id)}/scrape/apply`, 'POST', payload),
   scrapeAuto: (id: string, payload: { plugin_id?: string; mode?: ScrapeMode }) =>

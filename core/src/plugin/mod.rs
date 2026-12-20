@@ -58,9 +58,40 @@ struct LoadedPlugin {
 }
 
 #[derive(Serialize)]
-pub struct SearchResult {
+pub struct AggregatedSearchCandidate {
+    #[serde(flatten)]
+    pub candidate: SearchCandidate,
+    pub plugin_id: String,
+    pub plugin_name: String,
+}
+
+#[derive(Serialize)]
+pub struct PluginSearchError {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub message: String,
+}
+
+#[derive(Serialize)]
+pub struct AggregatedSearchResult {
     pub query: String,
-    pub candidates: Vec<SearchCandidate>,
+    pub candidates: Vec<AggregatedSearchCandidate>,
+    pub errors: Vec<PluginSearchError>,
+}
+
+impl LoadedPlugin {
+    fn tag_candidates(
+        &self,
+        candidates: Vec<SearchCandidate>,
+    ) -> impl Iterator<Item = AggregatedSearchCandidate> + '_ {
+        candidates
+            .into_iter()
+            .map(|candidate| AggregatedSearchCandidate {
+                candidate,
+                plugin_id: self.manifest.id.clone(),
+                plugin_name: self.manifest.name.clone(),
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -468,25 +499,104 @@ impl ScraperManager {
         id: &str,
         language: &str,
         query: Option<&str>,
-    ) -> Result<SearchResult, String> {
+    ) -> Result<AggregatedSearchResult, String> {
         let game = self.game(item_id)?;
         let query = query
             .map(str::trim)
             .filter(|query| !query.is_empty())
             .map_or_else(|| clean_search_query(&game.folder_name), str::to_owned);
         let registry = self.registry();
-        let (runtime, ctx) = self.invocation(
-            &registry,
-            registry.plugin(id)?,
-            language,
-            game.external_ids,
-            true,
-        )?;
+        let plugin = registry.plugin(id)?;
+        let (runtime, ctx) =
+            self.invocation(&registry, plugin, language, game.external_ids, true)?;
         let candidates = runtime
             .call_search(&ctx, &query)
             .await
             .map_err(|error| error.to_string())?;
-        Ok(SearchResult { query, candidates })
+        Ok(AggregatedSearchResult {
+            query,
+            candidates: plugin.tag_candidates(candidates).collect(),
+            errors: Vec::new(),
+        })
+    }
+
+    pub async fn search_game_all(
+        &self,
+        item_id: &str,
+        config: &ScraperConfig,
+        query: Option<&str>,
+    ) -> Result<AggregatedSearchResult, ScrapeError> {
+        let game = self.game(item_id)?;
+        let query = query.map(str::trim).filter(|query| !query.is_empty());
+        // An explicit query takes precedence over a previously matched ID.
+        let external_ids = if query.is_some() {
+            BTreeMap::new()
+        } else {
+            game.external_ids
+        };
+        let query = query.map_or_else(|| clean_search_query(&game.folder_name), str::to_owned);
+        let registry = self.registry();
+        let enabled = |plugin: &&Arc<LoadedPlugin>| {
+            registry.settings.effective_plugin(&plugin.manifest).enabled
+        };
+        let mut plugins: Vec<_> = config
+            .providers
+            .iter()
+            .filter_map(|id| registry.plugins.get(id))
+            .filter(enabled)
+            .collect();
+        if plugins.is_empty() {
+            plugins.extend(registry.plugins.values().filter(enabled));
+        }
+
+        let result = tokio::task::LocalSet::new()
+            .run_until(async {
+                let searches: Vec<_> = plugins
+                    .into_iter()
+                    .map(|plugin| {
+                        let invocation = self.invocation(
+                            &registry,
+                            plugin,
+                            &config.language,
+                            external_ids.clone(),
+                            true,
+                        );
+                        let query = query.clone();
+                        let task = tokio::task::spawn_local(async move {
+                            let (runtime, ctx) = invocation?;
+                            runtime
+                                .call_search(&ctx, &query)
+                                .await
+                                .map_err(|error| error.to_string())
+                        });
+                        (plugin, task)
+                    })
+                    .collect();
+                let mut result = AggregatedSearchResult {
+                    query,
+                    candidates: Vec::new(),
+                    errors: Vec::new(),
+                };
+                for (plugin, task) in searches {
+                    match task
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result)
+                    {
+                        Ok(candidates) => {
+                            result.candidates.extend(plugin.tag_candidates(candidates))
+                        }
+                        Err(message) => result.errors.push(PluginSearchError {
+                            plugin_id: plugin.manifest.id.clone(),
+                            plugin_name: plugin.manifest.name.clone(),
+                            message,
+                        }),
+                    }
+                }
+                result
+            })
+            .await;
+        Ok(result)
     }
 
     pub async fn apply_game(
@@ -1008,10 +1118,13 @@ mod tests {
         let keyword = runtime.call_search(&ctx, "Hades").await.unwrap();
         assert_eq!(keyword.len(), 10);
         assert_eq!(keyword[0].id, "20");
-        assert_eq!(
-            runtime.call_search(&ctx, "20").await.unwrap()[0].confidence,
-            Some(1.0)
+        let direct = runtime.call_search(&ctx, "20").await.unwrap();
+        let poster = Some(
+            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/20/library_600x900.jpg",
         );
+        assert_eq!(keyword[0].thumb_url.as_deref(), poster);
+        assert_eq!(direct[0].thumb_url.as_deref(), poster);
+        assert_eq!(direct[0].confidence, Some(1.0));
         ctx.external_ids.insert("steam".into(), "20".into());
         assert_eq!(
             runtime.call_search(&ctx, "Folder").await.unwrap()[0].id,
