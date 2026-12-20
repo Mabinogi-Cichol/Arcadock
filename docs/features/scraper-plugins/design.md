@@ -256,6 +256,7 @@ function M.search(ctx, query)
     {
       id = "1145360",            -- 外部来源 ID（字符串，必填）
       title = "Hades",           -- 展示标题（必填）
+      aliases = {"黑帝斯"},      -- 可选标题别名数组，用于自动匹配
       subtitle = "2020",         -- 可选副标题（如发行年份/开发商）
       thumb_url = "https://...", -- 可选候选缩略图 URL
       year = "2020",             -- 可选年份
@@ -337,13 +338,14 @@ return M
 | 参数键 | 类型 | 默认值 | 可选值与说明 |
 | --- | --- | --- | --- |
 | `title_lang` | `select` | `"zh-Hans"` | `"zh-Hans"` / `"zh-Hant"` / `"ja"` / `"en"`；优先展示标题语言，缺失时按 `zh-Hans → zh-Hant → ja → en → 默认 title` 依次回退 |
-| `max_sexual_level` | `select` | `"0"` | `"0"` 全年龄 / `"1"` 轻度 / `"2"` 全部；过滤封面与截图的 `sexual` 分级上限 |
+| `max_sexual_level` | `select` | `"2"` | `"0"` 全年龄 / `"1"` 轻度 / `"2"` 全部；过滤封面与截图的 `sexual` 分级上限 |
 | `max_violence_level` | `select` | `"1"` | `"0"` / `"1"` / `"2"`；过滤暴力分级上限 |
 | `tag_spoiler_level` | `select` | `"0"` | `"0"` 无剧透 / `"1"` 轻度剧透 / `"2"` 全部；控制导入 `steam.tags` 的标签剧透等级上限 |
 
 1. **搜索（`search`）**：
    - 若 `query` 匹配 `^v?\d+$`（如 `"v17"` 或 `"17"`）或 `ctx.external_ids.vndb` 已存在（自动刮削场景），直接按 `["id", "=", "v..."]` 精确查询 `POST https://api.vndb.org/kana/vn`。
    - 否则按 `["search", "=", query]` 调用 `POST https://api.vndb.org/kana/vn`，请求字段 `id,title,alttitle,released,titles{lang,title,official,main},image{url,sexual,violence}`，返回前 10 条候选（优先展示 `title_lang` 对应译名，副标题附带发行年份与日文原名 `alttitle`）。
+   - 候选的 `aliases` 收集 `title`、`alttitle` 和 `titles[].title` 中所有非空标题并去重。
 2. **元数据与图片提取（`fetch`）**：
    - 调用 `POST https://api.vndb.org/kana/vn` 查询详情字段：`id,title,alttitle,released,description,titles{lang,title,official,main},developers{name,original},tags{name,rating,spoiler},image{url,sexual,violence},screenshots{url,sexual,violence,thumbnail}`。
    - **元数据映射**：
@@ -367,7 +369,7 @@ return M
 - 宿主提供确定性的轻量文件夹名清洗函数 `clean_search_query(folder_name)`：
   - 剥离末尾括号中的常见版本号、日期与打包标识（如 `(v1.0.9)`、`[Build 12345]`、`v2.3.1`、`Portable` 等），折叠多余空白与下划线。
   - 若清洗后为空则回退原 `folder_name`。
-- 自动刮削（单游戏 `auto` 与整库批量）时，优先直接使用既有 `external_ids[plugin.external_id_key]`；否则对 `search` 返回的候选计算规范化名称相似度（大小写/标点归一化后的精确匹配与编辑距离比值）。低于阈值（默认 `0.72`）时标记为 `unmatched`，**宁缺毋滥，不乱写无关元数据**。
+- 自动刮削（单游戏 `auto` 与整库批量）时，优先直接使用既有 `external_ids[plugin.external_id_key]`。对搜索候选分别计算展示标题和各别名的规范化名称相似度（大小写与标点归一化后的精确匹配与编辑距离比值），取最高分。候选置信度达到 `0.99` 时直接用置信度计分，上限为 `1.0`。所有候选低于阈值（默认 `0.72`）时标记为 `unmatched`。
 
 ### 7.2 两档合并策略（参考 Jellyfin）
 
@@ -396,9 +398,10 @@ return M
 ### 8.1 批量任务调度（`jobs.rs`）
 
 - 任务状态仅驻留内存（`VecDeque<ScrapeJobSnapshot>` 保留最近 20 条已完成任务），遵循无数据库原则。
+- 启动后台扫描的每个库、后台单库扫描和管理员全量重扫在更新索引后自动检查刮削。已启用刮削的库仅将 `has_metadata == false` 的游戏加入 `fill_missing` 任务。待刮削列表为空或同库已有活跃任务时跳过。
 - **状态机**：`queued` → `running` → `completed` | `cancelled` | `failed`。
 - **并发与限流**：
-  - 同库防重入：同一 `library_id` 同时只允许存在 1 个未完成批量任务（冲突返回 `409 Conflict`）。
+  - 同库防重入：同一 `library_id` 同时只允许存在 1 个未完成批量任务（手动创建任务冲突时返回 `409 Conflict`）。
   - 单游戏互斥锁：`ScraperManager` 维护按 `item_id` 的异步互斥表，防止单游戏手动刮削与整库批量任务并发写同一个 `meta.json`。
   - 并发度默认 `2`（固定低并发），遇到 HTTP `429` 或瞬时 `5xx` 时执行短退避重试（最多 2 次）。
 - **取消机制**：支持随时调用取消接口触发 `CancellationToken`（`tokio::sync::watch`），已完成的游戏结果保留，剩余条目停止调度并标记为 `cancelled`。

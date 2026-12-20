@@ -51,3 +51,11 @@
     - 批量任务：`POST /api/v1/admin/libraries/pc/scrape` 启动并完成（`scrape-0000000000000001`，`processed: 1/1`, `status: "completed"`）。
     - 内嵌前端响应：`GET /` 与 `GET /console` 均返回 HTTP `200`。
     - 浏览器画面检查：本机 Chrome 未开启远程调试（缺失 `DevToolsActivePort`），暂未执行真实浏览器渲染截图检查。
+- **日文 Galgame 实机问题修复与自动联动刮削验收（Codex `gpt-6.2-sol` / `01a29251-68fe-79f3-a0c5-4e39129d93cb` + 主调度端实机验证）**：
+  - 问题定位（结合用户实机截图与 `.local/debug/`）：① 扫描完成后未自动联动刮削；② `vndb` 默认返回 `zh-Hans`/`en` 作为 `title`，日文原名文件夹跨语种编辑距离过低导致 `unmatched`；③ `vndb` 默认 `max_sexual_level = "0"` 过滤掉了商业 Galgame 封面与截图。
+  - 改动：`core/src/plugin/runtime.rs`（`SearchCandidate` 新增 `aliases`）、`plugins/vndb/main.lua`（收集并去重多语言标题填入 `aliases`）、`core/src/plugin/mod.rs`（`auto_scrape_game` 取 `title` 与 `aliases` 最高匹配分，置信度 `>= 0.99` 直接采用）、`plugins/vndb/plugin.toml`（`max_sexual_level` 默认改为 `"2"`）、`core/src/plugin/jobs.rs`（新增 `start_auto_scrape_if_needed` 仅针对 `has_metadata == false` 触发 `FillMissing`，无待刮削项或有活跃任务时静默跳过）、`core/src/main.rs` 与 `core/src/api.rs`（在启动后台扫描、单库扫描与全量 `rescan` 完成后自动联动刮削）、`docs/features/scraper-plugins/design.md` 同步更新。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（124 passed, 0 failed）、`cargo build --release`（41.16s）全部通过。
+  - 真实日文 Galgame 自动联动端到端实机验证（启动 `arcadock.exe` 独立监听 `127.0.0.1:18090`，不手写 `[libraries.scraper]`、不手动触发刮削）：
+    - 启动扫描完成后自动创建并完成 `scrape-0000000000000001`（`processed: 2/2`, `status: "completed"`, 0 警告）。
+    - `俺嫁！？` → 命中 `vndb: v20679`，自动写入 `meta.json` + `cover_p`（`63,597` 字节 JPEG, HTTP `200`）/ `cover_wide` / `hero`。
+    - `百機夜行` → 命中 `vndb: v11164`，自动写入 `meta.json` + `cover_p`（`49,117` 字节 JPEG, HTTP `200`）/ `cover_wide` / `hero`。
