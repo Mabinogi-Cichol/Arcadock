@@ -1,6 +1,3 @@
-// The persistence layer is wired into its callers in the following phases.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
@@ -231,17 +228,20 @@ pub struct StoredGameMetadata {
     pub external_ids: BTreeMap<String, String>,
 }
 
+#[allow(dead_code)]
 pub struct StoredNetworkSettings {
     pub settings: NetworkSettings,
     pub updated_at: String,
 }
 
+#[allow(dead_code)]
 pub struct StoredPluginSettings {
     pub plugin_id: String,
     pub settings: PluginSettingsEntry,
     pub updated_at: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct StoredJob {
     pub id: String,
@@ -254,6 +254,7 @@ pub struct StoredJob {
     pub finished_at: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct StoredJobItem {
     pub item_id: String,
@@ -314,7 +315,7 @@ impl Db {
         self.connection.lock().map_err(|_| DbError::LockPoisoned)
     }
 
-    pub fn get_meta(&self, key: &str) -> Result<Option<String>, DbError> {
+    fn get_meta(&self, key: &str) -> Result<Option<String>, DbError> {
         Ok(self
             .lock()?
             .query_row("SELECT value FROM app_meta WHERE key = ?1", [key], |row| {
@@ -323,7 +324,8 @@ impl Db {
             .optional()?)
     }
 
-    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), DbError> {
+    #[cfg(test)]
+    fn set_meta(&self, key: &str, value: &str) -> Result<(), DbError> {
         self.lock()?.execute(
             "INSERT INTO app_meta (key, value) VALUES (?1, ?2)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -336,14 +338,28 @@ impl Db {
         Ok(self.get_meta(LIBRARIES_SEEDED)?.as_deref() == Some("1"))
     }
 
-    pub fn mark_libraries_seeded(&self) -> Result<(), DbError> {
-        self.set_meta(LIBRARIES_SEEDED, "1")
+    pub fn seed_libraries(
+        &self,
+        libraries: &[LibraryConfig],
+        updated_at: &str,
+    ) -> Result<(), DbError> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        for library in libraries {
+            insert_library_row(&tx, library, updated_at)?;
+        }
+        tx.execute(
+            "INSERT INTO app_meta (key, value) VALUES (?1, '1')",
+            [LIBRARIES_SEEDED],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn list_libraries(&self) -> Result<Vec<StoredLibrary>, DbError> {
         query_all(
             &*self.lock()?,
-            "SELECT * FROM libraries ORDER BY id",
+            "SELECT * FROM libraries ORDER BY rowid",
             [],
             read_library,
         )
@@ -356,42 +372,31 @@ impl Db {
             .optional()?)
     }
 
-    pub fn upsert_library(&self, config: &LibraryConfig, updated_at: &str) -> Result<(), DbError> {
-        self.lock()?.execute(
-            "INSERT INTO libraries (id, name, paths_json, scan_config_json, scraper_config_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (id) DO UPDATE SET name = excluded.name, paths_json = excluded.paths_json,
-                 scan_config_json = excluded.scan_config_json, scraper_config_json = excluded.scraper_config_json,
-                 updated_at = excluded.updated_at",
-            params![config.id, config.name, encode_json(&config.paths)?, encode_json(&config.scan)?,
-                encode_json(&config.scraper)?, updated_at],
-        )?;
+    pub fn insert_library(&self, config: &LibraryConfig, updated_at: &str) -> Result<(), DbError> {
+        insert_library_row(&*self.lock()?, config, updated_at)?;
         Ok(())
     }
 
     pub fn update_library_config(
         &self,
         config: &LibraryConfig,
+        needs_scan: bool,
         updated_at: &str,
     ) -> Result<bool, DbError> {
         Ok(self.lock()?.execute(
             "UPDATE libraries SET name = ?2, paths_json = ?3, scan_config_json = ?4,
-                 scraper_config_json = ?5, updated_at = ?6 WHERE id = ?1",
+                 scraper_config_json = ?5, updated_at = ?6,
+                 last_scanned_at = CASE WHEN ?7 THEN NULL ELSE last_scanned_at END,
+                 last_duration_ms = CASE WHEN ?7 THEN 0 ELSE last_duration_ms END WHERE id = ?1",
             params![
                 config.id,
                 config.name,
                 encode_json(&config.paths)?,
                 encode_json(&config.scan)?,
                 encode_json(&config.scraper)?,
-                updated_at
+                updated_at,
+                needs_scan
             ],
-        )? != 0)
-    }
-
-    pub fn rename_library(&self, id: &str, name: &str, updated_at: &str) -> Result<bool, DbError> {
-        Ok(self.lock()?.execute(
-            "UPDATE libraries SET name = ?2, updated_at = ?3 WHERE id = ?1",
-            [id, name, updated_at],
         )? != 0)
     }
 
@@ -512,38 +517,51 @@ impl Db {
                     game.updated_at
                 ])?;
             }
-
-            let mut insert_error = tx.prepare(
-                "INSERT INTO scan_errors (library_id, item_id, path, reason) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for error in errors {
-                insert_error.execute(params![
-                    library_id,
-                    error.item_id,
-                    error.path,
-                    error.reason
-                ])?;
-            }
         }
+        insert_scan_errors(&tx, library_id, errors)?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn update_game_metadata(
         &self,
+        library_id: &str,
         id: &str,
         metadata: &StoredGameMetadata,
+        errors: &[ScanError],
         updated_at: &str,
-    ) -> Result<bool, DbError> {
-        Ok(self.lock()?.execute(
+    ) -> Result<(), DbError> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        let changed = tx.execute(
             "UPDATE games SET has_metadata = ?2, title = ?3, sort_title = ?4, version = ?5, summary = ?6,
-                 launch_json = ?7, steam_json = ?8, external_ids_json = ?9, updated_at = ?10 WHERE id = ?1",
+                 launch_json = ?7, steam_json = ?8, external_ids_json = ?9, updated_at = ?10
+             WHERE id = ?1 AND library_id = ?11",
             params![id, metadata.has_metadata, metadata.title, metadata.sort_title, metadata.version,
                 metadata.summary, encode_json(&metadata.launch)?, encode_json(&metadata.steam)?,
-                encode_json(&metadata.external_ids)?, updated_at],
-        )? != 0)
+                encode_json(&metadata.external_ids)?, updated_at, library_id],
+        )?;
+        if changed == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+        }
+        tx.execute(
+            "DELETE FROM scan_errors WHERE library_id = ?1 AND item_id = ?2",
+            [library_id, id],
+        )?;
+        insert_scan_errors(&tx, library_id, errors)?;
+        tx.execute(
+            "UPDATE libraries SET error_count = (SELECT COUNT(*) FROM scan_errors WHERE library_id = ?1)
+             WHERE id = ?1",
+            [library_id],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
+}
 
+// Auth and plugin persistence are wired in the next phase.
+#[allow(dead_code)]
+impl Db {
     pub fn list_users(&self) -> Result<Vec<UserRecord>, DbError> {
         query_all(
             &*self.lock()?,
@@ -811,6 +829,34 @@ impl Db {
             [JOB_HISTORY_LIMIT],
         )?)
     }
+}
+
+fn insert_library_row(
+    connection: &Connection,
+    config: &LibraryConfig,
+    updated_at: &str,
+) -> rusqlite::Result<()> {
+    connection.execute(
+        "INSERT INTO libraries (id, name, paths_json, scan_config_json, scraper_config_json, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![config.id, config.name, encode_json(&config.paths)?, encode_json(&config.scan)?,
+            encode_json(&config.scraper)?, updated_at],
+    )?;
+    Ok(())
+}
+
+fn insert_scan_errors(
+    connection: &Connection,
+    library_id: &str,
+    errors: &[ScanError],
+) -> rusqlite::Result<()> {
+    let mut insert = connection.prepare(
+        "INSERT INTO scan_errors (library_id, item_id, path, reason) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for error in errors {
+        insert.execute(params![library_id, error.item_id, error.path, error.reason])?;
+    }
+    Ok(())
 }
 
 fn query_all<T>(
@@ -1156,8 +1202,7 @@ mod tests {
         db.set_meta("setting", "first").unwrap();
         db.clone().set_meta("setting", "second").unwrap();
         assert_eq!(db.get_meta("setting").unwrap().as_deref(), Some("second"));
-        db.mark_libraries_seeded().unwrap();
-        db.mark_libraries_seeded().unwrap();
+        db.seed_libraries(&[], CREATED).unwrap();
         drop(db);
 
         let reopened = Db::open(&temp.path().join("arcadock.db")).unwrap();
@@ -1174,8 +1219,8 @@ mod tests {
         let mut library_a = library("a");
         let library_b = library("b");
         assert!(db.get_library("a").unwrap().is_none());
-        db.upsert_library(&library_a, CREATED).unwrap();
-        db.upsert_library(&library_b, CREATED).unwrap();
+        db.insert_library(&library_a, CREATED).unwrap();
+        db.insert_library(&library_b, CREATED).unwrap();
         assert_eq!(
             db.get_library("a").unwrap().unwrap().scan.last_scanned_at,
             None
@@ -1210,12 +1255,9 @@ mod tests {
         library_a.scan.use_standard_package_layout = true;
         library_a.scraper.language = "en".into();
         library_a.paths.push(PathBuf::from("/nas/other"));
-        assert!(db.update_library_config(&library_a, UPDATED).unwrap());
-        assert!(db.rename_library("a", "Renamed", UPDATED).unwrap());
-        library_a.name = "Renamed".into();
-        assert_eq!(db.get_library("a").unwrap().unwrap().config, library_a);
-        library_a.name = "Upserted".into();
-        db.upsert_library(&library_a, UPDATED).unwrap();
+        assert!(db
+            .update_library_config(&library_a, false, UPDATED)
+            .unwrap());
         assert_eq!(db.list_libraries().unwrap()[0].config, library_a);
         assert_eq!(db.get_library("a").unwrap().unwrap().scan, stats_a);
         assert_eq!(db.list_games(Some("a")).unwrap(), games_a);
@@ -1230,9 +1272,8 @@ mod tests {
         expected.metadata.steam = SteamConfig::default();
         expected.metadata.external_ids.clear();
         expected.updated_at = UPDATED.into();
-        assert!(db
-            .update_game_metadata("game-a", &expected.metadata, UPDATED)
-            .unwrap());
+        db.update_game_metadata("a", "game-a", &expected.metadata, &[], UPDATED)
+            .unwrap();
         assert_eq!(db.list_games(Some("a")).unwrap(), [expected]);
 
         let replacement = [game("new-a", "a")];
@@ -1253,8 +1294,8 @@ mod tests {
     #[test]
     fn failed_scan_replacement_rolls_back_library_stats_and_rows() {
         let (_temp, db) = open_db();
-        db.upsert_library(&library("a"), CREATED).unwrap();
-        db.upsert_library(&library("b"), CREATED).unwrap();
+        db.insert_library(&library("a"), CREATED).unwrap();
+        db.insert_library(&library("b"), CREATED).unwrap();
         let games_a = [game("original", "a")];
         let errors_a = [scan_error("a", Some("original"))];
         let games_b = [game("already-in-b", "b")];

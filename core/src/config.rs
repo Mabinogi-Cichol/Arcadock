@@ -2,10 +2,9 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::net::{AddrParseError, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -30,8 +29,7 @@ struct FileConfig {
     listen: Option<String>,
     data_dir: Option<PathBuf>,
     admin_token: Option<String>,
-    #[serde(default)]
-    libraries: Vec<LibraryConfig>,
+    libraries: Option<toml::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -116,7 +114,7 @@ impl Default for ScanConfig {
     }
 }
 
-pub(crate) fn dedup_library_paths(id: &str, paths: &mut Vec<PathBuf>) {
+fn dedup_library_paths(id: &str, paths: &mut Vec<PathBuf>) {
     let mut seen = HashSet::new();
     paths.retain(|path| {
         let unique = seen.insert(path.as_os_str().to_os_string());
@@ -139,7 +137,7 @@ pub struct AppConfig {
     pub listen: SocketAddr,
     pub data_dir: PathBuf,
     pub admin_token: Option<String>,
-    pub libraries: Vec<LibraryConfig>,
+    library_seeds: Option<toml::Value>,
 }
 
 #[derive(Debug)]
@@ -150,9 +148,6 @@ pub enum ConfigError {
     ReadFile(PathBuf, io::Error),
     ParseFile(PathBuf, Option<usize>),
     InvalidListen(AddrParseError),
-    ReadOnly,
-    SerializeFile,
-    WriteFile(PathBuf, io::Error),
     MissingLibraries,
     InvalidLibraryId(String),
     DuplicateLibraryId(String),
@@ -178,9 +173,6 @@ impl fmt::Display for ConfigError {
                 Ok(())
             }
             Self::InvalidListen(error) => write!(f, "invalid listen address: {error}"),
-            Self::ReadOnly => write!(f, "library configuration is read-only"),
-            Self::SerializeFile => write!(f, "cannot serialize library configuration"),
-            Self::WriteFile(path, error) => write!(f, "cannot write {}: {error}", path.display()),
             Self::MissingLibraries => write!(f, "at least one library is required"),
             Self::InvalidLibraryId(id) => write!(f, "invalid library ID {id:?}"),
             Self::DuplicateLibraryId(id) => write!(f, "duplicate library ID {id:?}"),
@@ -203,9 +195,7 @@ impl ConfigError {
 impl Error for ConfigError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::CurrentDirectory(error)
-            | Self::ReadFile(_, error)
-            | Self::WriteFile(_, error) => Some(error),
+            Self::CurrentDirectory(error) | Self::ReadFile(_, error) => Some(error),
             Self::InvalidListen(error) => Some(error),
             _ => None,
         }
@@ -237,11 +227,7 @@ pub fn load_from_cli(cli: CliArgs) -> Result<AppConfig, ConfigError> {
         }
         (None, Some(repo_dir)) => {
             let path = cwd.join(repo_dir);
-            let file = FileConfig {
-                libraries: single_library(&path),
-                ..FileConfig::default()
-            };
-            (ConfigSource::SingleRepo(path), file, None)
+            (ConfigSource::SingleRepo(path), FileConfig::default(), None)
         }
         (Some(_), Some(_)) => return Err(ConfigError::ConflictingSource),
         (None, None) => return Err(ConfigError::MissingSource),
@@ -263,18 +249,11 @@ pub fn load_from_cli(cli: CliArgs) -> Result<AppConfig, ConfigError> {
             .admin_token
             .filter(|token| !token.trim().is_empty())
             .or(file.admin_token),
-        libraries: file.libraries,
+        library_seeds: file.libraries,
     })
 }
 
 impl AppConfig {
-    pub fn reload_libraries(&self) -> Result<Vec<LibraryConfig>, ConfigError> {
-        match &self.source {
-            ConfigSource::File(path) => Ok(read_config_file(path)?.0.libraries),
-            ConfigSource::SingleRepo(path) => Ok(single_library(path)),
-        }
-    }
-
     pub fn config_mode(&self) -> &'static str {
         match self.source {
             ConfigSource::File(_) => "file",
@@ -286,13 +265,6 @@ impl AppConfig {
         matches!(self.source, ConfigSource::File(_))
     }
 
-    pub fn read_raw_libraries(&self) -> Result<Vec<LibraryConfig>, ConfigError> {
-        match &self.source {
-            ConfigSource::File(path) => Ok(read_raw_config_file(path)?.libraries),
-            ConfigSource::SingleRepo(path) => Ok(single_library(path)),
-        }
-    }
-
     pub(crate) fn resolve_library_path(&self, path: &Path) -> PathBuf {
         match &self.source {
             ConfigSource::File(config) => config_base(config).join(path),
@@ -300,32 +272,40 @@ impl AppConfig {
         }
     }
 
-    pub fn save_libraries(
-        &self,
-        mut libraries: Vec<LibraryConfig>,
-    ) -> Result<Vec<LibraryConfig>, ConfigError> {
-        let ConfigSource::File(path) = &self.source else {
-            return Err(ConfigError::ReadOnly);
+    pub fn seed_libraries(&self) -> Result<Vec<LibraryConfig>, ConfigError> {
+        let mut libraries = match &self.source {
+            ConfigSource::File(path) => decode_library_seeds(self.library_seeds.clone())
+                .map_err(|_| ConfigError::ParseFile(path.clone(), None))?,
+            ConfigSource::SingleRepo(path) => vec![single_library(path)],
         };
-        validate_libraries(&mut libraries)?;
-        let mut file = read_raw_config_file(path)?;
-        file.libraries = libraries.clone();
-        let content = toml::to_string_pretty(&file).map_err(|_| ConfigError::SerializeFile)?;
-        replace_config(path, content.as_bytes())
-            .map_err(|error| ConfigError::WriteFile(path.clone(), error))?;
-        expand_library_paths(config_base(path), &mut libraries);
+        self.prepare_libraries(&mut libraries)?;
         Ok(libraries)
+    }
+
+    pub fn prepare_libraries(&self, libraries: &mut [LibraryConfig]) -> Result<(), ConfigError> {
+        validate_libraries(libraries)?;
+        for library in libraries {
+            for path in &mut library.paths {
+                *path = self.resolve_library_path(path);
+            }
+            dedup_library_paths(&library.id, &mut library.paths);
+        }
+        Ok(())
     }
 }
 
-fn single_library(path: &Path) -> Vec<LibraryConfig> {
-    vec![LibraryConfig {
+pub(crate) fn single_library(path: &Path) -> LibraryConfig {
+    LibraryConfig {
         id: "default".into(),
         name: "游戏库".into(),
         paths: vec![path.to_path_buf()],
         scan: ScanConfig::default(),
         scraper: ScraperConfig::default(),
-    }]
+    }
+}
+
+fn decode_library_seeds(value: Option<toml::Value>) -> Result<Vec<LibraryConfig>, toml::de::Error> {
+    value.map_or_else(|| Ok(Vec::new()), toml::Value::try_into)
 }
 
 fn read_raw_config_file(path: &Path) -> Result<FileConfig, ConfigError> {
@@ -339,10 +319,7 @@ fn read_raw_config_file(path: &Path) -> Result<FileConfig, ConfigError> {
 fn read_config_file(path: &Path) -> Result<(FileConfig, Option<SocketAddr>), ConfigError> {
     let mut file = read_raw_config_file(path)?;
     let listen = parse_listen(file.listen.as_deref()).map_err(ConfigError::InvalidListen)?;
-    validate_libraries(&mut file.libraries)?;
-
     let base = config_base(path);
-    expand_library_paths(base, &mut file.libraries);
     file.data_dir = file
         .data_dir
         .filter(|path| !path_is_blank(path))
@@ -354,37 +331,6 @@ fn read_config_file(path: &Path) -> Result<(FileConfig, Option<SocketAddr>), Con
 fn config_base(path: &Path) -> &Path {
     path.parent()
         .expect("absolute config file path has a parent")
-}
-
-fn expand_library_paths(base: &Path, libraries: &mut [LibraryConfig]) {
-    for library in libraries {
-        for path in &mut library.paths {
-            *path = base.join(&*path);
-        }
-    }
-}
-
-fn replace_config(path: &Path, contents: &[u8]) -> io::Result<()> {
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let mut temp = path.as_os_str().to_owned();
-    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-    temp.push(format!(".{}.{sequence}.tmp", std::process::id()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temp)?;
-    let written = file.write_all(contents).and_then(|()| file.sync_all());
-    drop(file);
-    // rename replaces an existing file on Windows too. Keep the original until the swap.
-    let result = written.and_then(|()| fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
 }
 
 pub(crate) fn valid_config_id(value: &str) -> bool {
@@ -415,7 +361,6 @@ fn validate_libraries(libraries: &mut [LibraryConfig]) -> Result<(), ConfigError
         if library.paths.iter().any(|path| path_is_blank(path)) {
             return Err(ConfigError::BlankLibraryPath(library.id.clone()));
         }
-        dedup_library_paths(&library.id, &mut library.paths);
         validate_scan_config(&library.id, &mut library.scan)?;
         validate_scraper_config(&library.id, &mut library.scraper)?;
     }
@@ -520,16 +465,19 @@ paths = ["games", "other", "games"]
     }
 
     fn load_file(path: PathBuf) -> Result<AppConfig, ConfigError> {
-        load_from_cli(CliArgs {
+        let config = load_from_cli(CliArgs {
             config: Some(path),
             ..CliArgs::default()
-        })
+        })?;
+        config.seed_libraries()?;
+        Ok(config)
     }
 
     #[test]
     fn scraper_config_defaults_and_round_trips() {
         let file: FileConfig = toml::from_str(LIBRARY).unwrap();
-        let scraper = &file.libraries[0].scraper;
+        let libraries = decode_library_seeds(file.libraries.clone()).unwrap();
+        let scraper = &libraries[0].scraper;
         assert!(scraper.enabled);
         assert_eq!(scraper.providers, ["steam", "vndb"]);
         assert_eq!(scraper.default_mode, ScrapeMode::FillMissing);
@@ -540,7 +488,8 @@ paths = ["games", "other", "games"]
              default_mode = \"replace_all\"\nlanguage = \"japanese\""
         );
         let file: FileConfig = toml::from_str(&contents).unwrap();
-        let scraper = &file.libraries[0].scraper;
+        let libraries = decode_library_seeds(file.libraries.clone()).unwrap();
+        let scraper = &libraries[0].scraper;
         assert!(!scraper.enabled);
         assert_eq!(scraper.default_mode, ScrapeMode::ReplaceAll);
         assert_eq!(scraper.providers, ["vndb", "steam"]);
@@ -574,7 +523,8 @@ paths = ["games", "other", "games"]
             ),
         );
         let config = load_file(path).unwrap();
-        let scraper = &config.libraries[0].scraper;
+        let libraries = config.seed_libraries().unwrap();
+        let scraper = &libraries[0].scraper;
         assert_eq!(scraper.providers, ["vndb", "steam-1"]);
         assert_eq!(scraper.language, "english");
     }
@@ -582,7 +532,8 @@ paths = ["games", "other", "games"]
     #[test]
     fn omitted_scan_config_uses_defaults() {
         let file: FileConfig = toml::from_str(LIBRARY).unwrap();
-        let scan = &file.libraries[0].scan;
+        let libraries = decode_library_seeds(file.libraries).unwrap();
+        let scan = &libraries[0].scan;
         assert_eq!(scan.mode, ScanMode::Auto);
         assert_eq!(scan.max_depth, 5);
         assert!(!scan.use_standard_package_layout);
@@ -605,7 +556,7 @@ force_category_paths = ["Action"]
         );
         let file: FileConfig = toml::from_str(&contents).unwrap();
         assert_eq!(
-            file.libraries[0].scan,
+            decode_library_seeds(file.libraries.clone()).unwrap()[0].scan,
             ScanConfig {
                 mode: ScanMode::FixedDepth,
                 depth: Some(2),
@@ -710,13 +661,14 @@ paths = ["indie"]
         let config = load_file(path.clone()).unwrap();
         assert_eq!(config.source, ConfigSource::File(path));
         assert_eq!(config.data_dir, dir.path().join("app-data"));
-        assert_eq!(config.libraries.len(), 2);
+        let libraries = config.seed_libraries().unwrap();
+        assert_eq!(libraries.len(), 2);
         assert_eq!(
-            config.libraries[0].paths,
+            libraries[0].paths,
             [dir.path().join("games"), dir.path().join("other")]
         );
-        assert_eq!(config.libraries[1].id, "2_indie");
-        assert_eq!(config.libraries[1].paths, [dir.path().join("indie")]);
+        assert_eq!(libraries[1].id, "2_indie");
+        assert_eq!(libraries[1].paths, [dir.path().join("indie")]);
         assert_eq!(config.listen, SocketAddr::from(([127, 0, 0, 1], 9000)));
         assert_eq!(config.admin_token.as_deref(), Some("token"));
     }
@@ -812,7 +764,7 @@ paths = ["indie"]
         let path = std::env::current_dir().unwrap().join("repo");
         assert_eq!(config.source, ConfigSource::SingleRepo(path.clone()));
         assert_eq!(
-            config.libraries,
+            config.seed_libraries().unwrap(),
             [LibraryConfig {
                 id: "default".into(),
                 name: "游戏库".into(),
@@ -821,7 +773,6 @@ paths = ["indie"]
                 scraper: ScraperConfig::default(),
             }]
         );
-        assert_eq!(config.reload_libraries().unwrap(), config.libraries);
     }
 
     #[test]
@@ -896,117 +847,6 @@ paths = ["indie"]
             config.data_dir,
             std::env::current_dir().unwrap().join("data")
         );
-    }
-
-    #[test]
-    fn c7_reloads_libraries_and_reports_invalid_toml() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = load_file(write_config(&dir, LIBRARY)).unwrap();
-        write_config(
-            &dir,
-            &LIBRARY
-                .replace("pc-main", "indie")
-                .replace("games", "indie"),
-        );
-        let libraries = config.reload_libraries().unwrap();
-        assert_eq!(libraries[0].id, "indie");
-        assert_eq!(libraries[0].paths[0], dir.path().join("indie"));
-        assert_eq!(config.libraries[0].id, "pc-main");
-        write_config(&dir, "[[");
-        assert!(matches!(
-            config.reload_libraries(),
-            Err(ConfigError::ParseFile(..))
-        ));
-    }
-
-    #[test]
-    fn save_libraries_preserves_raw_startup_fields_and_resolves_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        for (listen, data_dir, token) in [
-            ("[0:0:0:0:0:0:0:1]:9001", "./file-data", " fixture-secret "),
-            ("  ", "  ", "  "),
-        ] {
-            let path = write_config(
-                &dir,
-                &format!("listen = {listen:?}\ndata_dir = {data_dir:?}\nadmin_token = {token:?}\n{LIBRARY}"),
-            );
-            let config = load_from_cli(CliArgs {
-                config: Some(path.clone()),
-                listen: Some("127.0.0.1:9002".into()),
-                data_dir: Some(dir.path().join("override")),
-                admin_token: Some("override-token".into()),
-                ..Default::default()
-            })
-            .unwrap();
-            assert_eq!(config.config_mode(), "file");
-            assert!(config.is_writable());
-            let mut libraries = config.read_raw_libraries().unwrap();
-            assert_eq!(
-                libraries[0].paths,
-                [PathBuf::from("games"), "other".into(), "games".into()]
-            );
-            libraries[0].name = "Updated".into();
-            let resolved = config.save_libraries(libraries).unwrap();
-            let saved = read_raw_config_file(&path).unwrap();
-            assert_eq!(saved.listen.as_deref(), Some(listen));
-            assert_eq!(saved.data_dir.as_deref(), Some(Path::new(data_dir)));
-            assert!(saved.admin_token.as_deref() == Some(token));
-            assert_eq!(saved.libraries[0].name, "Updated");
-            assert_eq!(
-                saved.libraries[0].paths,
-                [PathBuf::from("games"), "other".into()]
-            );
-            assert_eq!(
-                resolved[0].paths,
-                [dir.path().join("games"), dir.path().join("other")]
-            );
-            assert_eq!(config.reload_libraries().unwrap(), resolved);
-            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-        }
-    }
-
-    #[test]
-    fn save_libraries_rejects_single_repo() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = load_from_cli(CliArgs {
-            repo_dir: Some(dir.path().to_path_buf()),
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(config.config_mode(), "single_repo");
-        assert!(!config.is_writable());
-        let libraries = config.read_raw_libraries().unwrap();
-        assert_eq!(libraries, single_library(dir.path()));
-        assert!(matches!(
-            config.save_libraries(libraries),
-            Err(ConfigError::ReadOnly)
-        ));
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn validation_failure_leaves_config_file_intact() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_config(&dir, LIBRARY);
-        let config = load_file(path.clone()).unwrap();
-        let mut libraries = config.read_raw_libraries().unwrap();
-        libraries[0].paths.push("  ".into());
-        assert!(matches!(
-            config.save_libraries(libraries),
-            Err(ConfigError::BlankLibraryPath(_))
-        ));
-        assert_eq!(fs::read_to_string(path).unwrap(), LIBRARY);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn failed_replacement_removes_temporary_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("arcadock.toml");
-        fs::create_dir(&target).unwrap();
-        assert!(replace_config(&target, b"fixture").is_err());
-        assert!(target.is_dir());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
