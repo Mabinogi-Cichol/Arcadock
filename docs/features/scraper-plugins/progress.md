@@ -59,3 +59,6 @@
     - 启动扫描完成后自动创建并完成 `scrape-0000000000000001`（`processed: 2/2`, `status: "completed"`, 0 警告）。
     - `俺嫁！？` → 命中 `vndb: v20679`，自动写入 `meta.json` + `cover_p`（`63,597` 字节 JPEG, HTTP `200`）/ `cover_wide` / `hero`。
     - `百機夜行` → 命中 `vndb: v11164`，自动写入 `meta.json` + `cover_p`（`49,117` 字节 JPEG, HTTP `200`）/ `cover_wide` / `hero`。
+- **Jellyfin 式跨源聚合海报墙识别升级（Codex `gpt-6.2-sol` / `01a2926c-6256-77a1-b53a-b58dbd608e6b`）**：
+  - 改动：`core/src/api.rs`（`ScrapeSearchRequest.plugin_id` 改为可选）、`core/src/plugin/mod.rs`（新增 `search_game_all` 按库优先级并发聚合所有启用来源，单源失败记录 `errors` 不阻断其他源；统一返回带 `plugin_id`/`plugin_name` 的候选结构并向后兼容单源调用）、`plugins/steam/main.lua`（搜索缩略图升级为高清竖版 `library_600x900.jpg`）、`web/src/api.ts` 与 `web/src/components/GameScrapeDialog.vue`（打开即自动并发搜索、去掉“先选插件”下拉、新增来源 Chip 筛选与 2:3 竖版海报网格，缺图/裂图首字占位，点击选中、双击或按钮直接按候选自带 `plugin_id` 应用）、`docs/features/scraper-plugins/design.md` 同步更新。
+  - 验证：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（125 passed, 0 failed）、`npm --prefix web run typecheck`、`npm --prefix web run build`（1.70s）、`cargo build --release`（23.10s）全部通过。

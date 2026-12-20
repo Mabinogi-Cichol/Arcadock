@@ -78,7 +78,7 @@ flowchart LR
     Writer --> Cat["Catalog::reload_game_meta"]
 ```
 
-1. **单游戏搜索匹配**：前端提交搜索词（或由宿主清洗游戏文件夹名生成默认词）→ `ScraperManager` 调用目标插件 `search(ctx, query)` → 返回结构化候选列表供用户预览选择。
+1. **单游戏搜索匹配**：前端提交搜索词（省略时由宿主清洗游戏文件夹名生成默认词）→ `ScraperManager` 并发调用库配置中已启用来源的 `search(ctx, query)` → 按来源配置顺序合并候选，独立返回失败来源。库配置未包含可用来源时搜索所有已启用插件。传入 `plugin_id` 时只搜索指定插件。
 2. **单游戏应用/自动刮削**：用户选定候选（或由自动刮削按相似度阈值选取最佳候选）→ 插件执行 `fetch(ctx, req)` → 宿主下载并校验图片 → 按 `fill_missing` / `replace_all` 原子写入 `<data_dir>/meta/<item_id>/` → 调用 `Catalog::reload_game_meta` 即时更新内存索引、所属库 `preview_covers` 与 `ETag`。
 3. **整库批量刮削**：创建内存态异步任务 `ScrapeJobSnapshot` → 按游戏库 `[libraries.scraper]` 配置的 `providers` 优先级顺序依次尝试 → 对每个游戏获取单游戏互斥锁执行自动匹配与落盘 → 实时更新任务统计（`succeeded` / `skipped` / `unmatched` / `failed`）与明细日志。
 
@@ -418,7 +418,7 @@ return M
 | `POST /api/v1/admin/plugins/{id}/test` | 执行插件 `test(ctx)` 连通性测试 | `200`: `{ ok, message, duration_ms }` |
 | `POST /api/v1/admin/plugins/reload` | 重新扫描加载内置与 `<data_dir>/plugins/` 外置插件 | `200`: `{ plugins, errors }` |
 | `POST /api/v1/admin/libraries` / `PUT /api/v1/admin/libraries/{id}` | 扩展现有库 CRUD，支持读写 `scraper` 字段 | 沿用现有契约，返回含 `scraper` 的库配置 |
-| `POST /api/v1/admin/games/{id}/scrape/search` | 单游戏搜索候选 | 请求 `{ plugin_id, query? }` → `200`: `{ query, candidates }` |
+| `POST /api/v1/admin/games/{id}/scrape/search` | 单游戏搜索候选 | 请求 `{ plugin_id?, query? }` → `200` 返回 `{ query, candidates, errors }`。候选沿用原字段并附带 `plugin_id`、`plugin_name`，聚合搜索的失败条目包含 `plugin_id`、`plugin_name`、`message`。 |
 | `POST /api/v1/admin/games/{id}/scrape/apply` | 应用用户选定的候选 | 请求 `{ plugin_id, external_id, mode?, want_artwork? }` → `200`: `{ game, updated_fields, updated_assets, warnings }` |
 | `POST /api/v1/admin/games/{id}/scrape/auto` | 按指定插件或库默认优先级自动匹配并落盘 | 请求 `{ plugin_id?, mode? }` → `200`: `{ status, plugin_id?, matched_id?, game?, warnings }` |
 | `POST /api/v1/admin/libraries/{id}/scrape` | 创建整库批量刮削异步任务 | 请求 `{ mode?, plugin_ids? }` → `202`: `{ job }`；同库已有任务返回 `409` |
@@ -443,7 +443,9 @@ return M
    - 在控制台「游戏库」列表行与 `LibraryView.vue` 管理操作菜单中提供「刮削元数据」入口，点击后弹出简洁确认弹窗（选择 `仅补全缺失` 或 `全量覆盖`），启动任务后给出进度 Toast 并可跳转控制台查看实时进度。
 4. **单游戏刮削弹窗（`GameScrapeDialog.vue`）**：
    - 从 `GameDetailView.vue` 与 `GameManageDrawer.vue` 均可一键打开「在线刮削」。
-   - 支持切换插件、编辑搜索词（默认预填清洗后的文件夹名）、查看候选卡片（缩略图、标题、年份/副标题、外部 ID）、选择 `仅补全缺失` / `全量覆盖` 并确认应用。
+   - 加载库配置后自动聚合搜索。可修改游戏名或输入 Steam AppID、VNDB ID 重搜，使用「全部」和来源 Chip 即时筛选 Jellyfin 式 2:3 海报墙。
+   - 卡片显示来源徽章、标题、年份/副标题和外部 ID，图片缺失或加载失败时用标题首字占位。部分来源失败时在网格上方显示提示，其余候选仍可应用。
+   - 点击卡片选中，双击或点击「应用所选」时使用该候选的插件和外部 ID。底部保留 `仅补全缺失` / `全量覆盖` 策略和按库配置执行的「一键自动匹配」。
    - 成功后立即刷新详情页/抽屉数据与封面缓存版本参数，并展示更新字段与 warnings 提示。
 
 ---
