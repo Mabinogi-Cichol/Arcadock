@@ -2,6 +2,7 @@ mod api;
 mod auth;
 mod catalog;
 mod config;
+mod db;
 mod distribution;
 mod embed;
 mod plugin;
