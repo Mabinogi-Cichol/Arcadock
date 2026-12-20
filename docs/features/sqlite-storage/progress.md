@@ -1,0 +1,22 @@
+# 嵌入式 SQLite 混合架构重构 — 施工记录
+
+> 当前状态：**进行中**（设计方案已定稿，按阶段施工）。
+
+## 2026-12-20
+
+- **分支准备**：经用户确认，将 `feature/scraper-plugins` 合并至 `main`（`34a4b57`），并从 `main` 创建 `feature/sqlite-storage` 分支。
+- **调研完成**：盘点 `core/Cargo.toml`、`core/src/{main,config,auth,catalog}.rs` 与 `core/src/plugin/{mod,settings,writer,jobs}.rs` 现有持久化结构。
+- **设计起草**：编写 [design.md](design.md)，明确 `rusqlite`（bundled）选型、混合存储边界、`arcadock.toml` 同步规则、v1 表结构 Schema、启动秒开 vs 按需扫描策略、并发与事务策略、规范文档修订草案与分阶段施工计划。
+- **方案修订（方案 B）**：根据评审反馈，将架构调整为更贴合 Jellyfin 的三层混合架构——保留 `<data_dir>/meta/<item_id>/meta.json` 与 `assets/` 图片文件（支持手改、删库重建无损恢复及未来同目录模式演进），SQLite 作为高速索引、元数据查询镜像与运行态主存储（账户、插件设置、任务历史）；编辑/刮削先写 `meta.json` 再更新 SQLite，扫描时读回 `meta.json` 同步入库。
+- **方案补充（去内部 ID 展示）**：排查 `web/src/` 后，在 [design.md](design.md) 补充第 8 节与阶段 4——数据库表不新增冗余列，改为在 `ScanError` / `ScrapeJobItem` 的 API 响应中通过 `item_id` 关联带出游戏标题，前端控制台（刮削任务明细、扫描异常列表）与游戏管理抽屉不再直接裸露 `item_id` / `library_id` 作为主展示信息。
+- **下一步**：交由用户最终评审确认 `design.md`，确认后再开始阶段 1 编码及正式修订 `docs/positioning.md`。
+
+## 2026-12-21
+
+- **规范审阅与修订**：对照最新 `AGENTS.md` 与 `docs/positioning.md` 审阅并更新 [design.md](design.md)：
+  - 补充 **3.1 节 Jellyfin 对照分析**（三层混合存储、按需扫描、`meta.json` ↔ SQLite 同步规则、前端去内部 ID 化的对齐点与刻意差异理由）。
+  - 修正 **第 10 节** 修订指向：删除对 `AGENTS.md` 的修改计划，全部归位到 `docs/positioning.md`（补齐 **5.3 节**长期架构约束与模块清单并修正行号）。
+  - 明确 **`arcadock.toml` 仅首次初始化导入一次**（后续以 SQLite 为准，避免删库复活），并补充 `StoredGameComponent` 持久化 `root_path` 约束、`Catalog` 启动重建与 `ETag` 一致性顺序。
+  - 补充 **数据库损坏显式报错退出**（严禁静默删库重建）与 **同库并发扫描/元数据编辑写序互斥**条款。
+- **下一步**：待用户最终确认修订后的 [design.md](design.md)，再进入阶段 1 编码及正式修订 `docs/positioning.md`。
+- **设计定稿**：用户确认最终方案，开始按 5 个阶段依次施工、验收与分阶段提交。
