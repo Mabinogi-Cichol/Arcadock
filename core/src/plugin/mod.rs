@@ -5,12 +5,12 @@ pub mod runtime;
 pub mod settings;
 pub mod writer;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -18,6 +18,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
 
 use crate::catalog::{AssetSlot, Catalog, GameRecord};
 use crate::config::{ScrapeMode, ScraperConfig};
+use crate::db::{Db, DbError};
 
 use manifest::{PluginManifest, PluginSettingType};
 use runtime::{FetchRequest, PluginContext, PluginRuntime, PluginTestResult, SearchCandidate};
@@ -158,11 +159,27 @@ where
     tokio::task::spawn_blocking(move || handle.block_on(operation())).await
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct LibraryWriteLocks(Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>);
+
+impl LibraryWriteLocks {
+    pub(crate) fn for_library(&self, id: &str) -> Arc<Mutex<()>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
+    }
+}
+
 pub struct ScraperManager {
     data_dir: PathBuf,
     catalog: Arc<RwLock<Catalog>>,
-    registry: RwLock<Arc<PluginRegistry>>,
-    mutation: AsyncMutex<()>,
+    db: Db,
+    library_write_locks: LibraryWriteLocks,
+    registry: Arc<RwLock<Arc<PluginRegistry>>>,
+    mutation: Arc<AsyncMutex<()>>,
     initialized: OnceCell<()>,
     #[cfg(test)]
     pub(crate) mock: Mutex<Option<http::MockTransport>>,
@@ -170,12 +187,23 @@ pub struct ScraperManager {
 }
 
 impl ScraperManager {
-    pub fn new(data_dir: PathBuf, catalog: Arc<RwLock<Catalog>>) -> Self {
+    pub(crate) fn new(
+        data_dir: PathBuf,
+        catalog: Arc<RwLock<Catalog>>,
+        db: Db,
+        library_write_locks: LibraryWriteLocks,
+        settings: PluginSettings,
+    ) -> Self {
         Self {
             data_dir,
             catalog,
-            registry: RwLock::default(),
-            mutation: AsyncMutex::default(),
+            db,
+            library_write_locks,
+            registry: Arc::new(RwLock::new(Arc::new(PluginRegistry {
+                settings,
+                ..PluginRegistry::default()
+            }))),
+            mutation: Arc::default(),
             initialized: OnceCell::new(),
             item_locks: Mutex::default(),
             #[cfg(test)]
@@ -185,9 +213,44 @@ impl ScraperManager {
 
     #[cfg(test)]
     pub async fn load(data_dir: PathBuf, catalog: Arc<RwLock<Catalog>>) -> io::Result<Self> {
-        let manager = Self::new(data_dir, catalog);
+        let db = Db::open(&data_dir.join("arcadock.db")).map_err(io::Error::other)?;
+        let settings = PluginSettings::load(&db)?;
+        let manager = Self::new(
+            data_dir,
+            catalog,
+            db,
+            LibraryWriteLocks::default(),
+            settings,
+        );
         manager.reload().await?;
         Ok(manager)
+    }
+
+    #[cfg(test)]
+    fn seed_test_library(&self, library: &crate::config::LibraryConfig) {
+        let catalog = self.catalog.read().unwrap();
+        let snapshot = catalog
+            .libraries
+            .iter()
+            .find(|row| row.id == library.id)
+            .unwrap();
+        let now = crate::catalog::format_utc(std::time::SystemTime::now());
+        let stats = crate::db::LibraryScanStats {
+            game_count: snapshot.game_count as u64,
+            error_count: snapshot.error_count as u64,
+            total_size_bytes: snapshot.total_size_bytes,
+            last_scanned_at: Some(now.clone()),
+            last_duration_ms: 0,
+        };
+        let games: Vec<_> = catalog
+            .games
+            .iter()
+            .map(|game| game.to_stored(&now))
+            .collect();
+        self.db.insert_library(library, &now).unwrap();
+        self.db
+            .replace_library_scan(&library.id, &stats, &games, &catalog.scan_errors, &now)
+            .unwrap();
     }
 
     pub async fn initialize(self: &Arc<Self>) {
@@ -215,15 +278,16 @@ impl ScraperManager {
         let _guard = self.mutation.lock().await;
         let mut plugins = BTreeMap::new();
         let mut errors = Vec::new();
-        let (external, settings) = match external_root(&self.data_dir) {
-            Ok(root) => (root, PluginSettings::load(&self.data_dir)?),
+        let settings = self.registry().settings.clone();
+        let external = match external_root(&self.data_dir) {
+            Ok(root) => root,
             Err(error) => {
                 errors.push(PluginLoadError {
                     id: "plugins".into(),
                     source: PluginSource::External,
                     message: error.to_string(),
                 });
-                (None, PluginSettings::default())
+                None
             }
         };
         let builtin_ids: BTreeSet<_> = EmbeddedPlugins::iter()
@@ -380,14 +444,15 @@ impl ScraperManager {
         &self,
         network: NetworkSettings,
     ) -> Result<NetworkSettings, SettingsError> {
-        let _guard = self.mutation.lock().await;
+        let guard = self.mutation.clone().lock_owned().await;
         let mut registry = (*self.registry()).clone();
         registry
             .settings
             .update_network(network)
             .map_err(|_| SettingsError::Invalid)?;
         let public = registry.settings.network().redacted();
-        self.save_settings(registry)?;
+        self.save_settings(guard, registry, PluginSettings::save_network)
+            .await?;
         Ok(public)
     }
 
@@ -397,7 +462,7 @@ impl ScraperManager {
         enabled: Option<bool>,
         values: BTreeMap<String, Value>,
     ) -> Result<PluginSettingsEntry, SettingsError> {
-        let _guard = self.mutation.lock().await;
+        let guard = self.mutation.clone().lock_owned().await;
         let mut registry = (*self.registry()).clone();
         let plugin = registry
             .plugins
@@ -408,18 +473,30 @@ impl ScraperManager {
             .update_plugin(&plugin.manifest, enabled, values)
             .map_err(|_| SettingsError::Invalid)?;
         let redacted = registry.settings.redacted_plugin(&plugin.manifest);
-        self.save_settings(registry)?;
+        let id = id.to_owned();
+        self.save_settings(guard, registry, move |settings, db| {
+            settings.save_plugin(db, &id)
+        })
+        .await?;
         Ok(redacted)
     }
 
-    fn save_settings(&self, registry: PluginRegistry) -> Result<(), SettingsError> {
-        external_root(&self.data_dir).map_err(|_| SettingsError::Save)?;
-        registry
-            .settings
-            .save(&self.data_dir)
-            .map_err(|_| SettingsError::Save)?;
-        *self.registry.write().expect("plugin registry poisoned") = Arc::new(registry);
-        Ok(())
+    async fn save_settings(
+        &self,
+        guard: OwnedMutexGuard<()>,
+        registry: PluginRegistry,
+        save: impl FnOnce(&PluginSettings, &Db) -> Result<(), DbError> + Send + 'static,
+    ) -> Result<(), SettingsError> {
+        let db = self.db.clone();
+        let snapshot = self.registry.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            save(&registry.settings, &db).map_err(|_| SettingsError::Save)?;
+            *snapshot.write().expect("plugin registry poisoned") = Arc::new(registry);
+            Ok(())
+        })
+        .await
+        .map_err(|_| SettingsError::Save)?
     }
 
     fn game(&self, id: &str) -> Result<GameRecord, String> {
@@ -639,8 +716,7 @@ impl ScraperManager {
             .assets
             .retain(|slot, _| request.want_artwork && request.slots.contains(slot));
         let applied = merge_and_write_meta(
-            &self.data_dir,
-            &self.catalog,
+            self,
             item_id,
             &plugin.manifest.external_id_key,
             payload,
@@ -907,20 +983,22 @@ mod tests {
             }
         "#).unwrap();
         let config = ScraperConfig::default();
+        let library = LibraryConfig {
+            id: "pc".into(),
+            name: "PC".into(),
+            paths: vec![repo],
+            scan: ScanConfig {
+                mode: ScanMode::Flat,
+                ..Default::default()
+            },
+            scraper: config.clone(),
+        };
         let catalog = Arc::new(RwLock::new(crate::catalog::scan(
-            &[LibraryConfig {
-                id: "pc".into(),
-                name: "PC".into(),
-                paths: vec![repo],
-                scan: ScanConfig {
-                    mode: ScanMode::Flat,
-                    ..Default::default()
-                },
-                scraper: config.clone(),
-            }],
+            std::slice::from_ref(&library),
             &data,
         )));
         let manager = ScraperManager::load(data, catalog.clone()).await.unwrap();
+        manager.seed_test_library(&library);
         let item_id = crate::catalog::compute_item_id("pc", &root);
         let unmatched = crate::catalog::compute_item_id("pc", &unmatched);
         let japanese = crate::catalog::compute_item_id("pc", &japanese);

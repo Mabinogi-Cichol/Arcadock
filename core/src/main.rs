@@ -84,32 +84,31 @@ async fn main() -> ExitCode {
         }
     };
     let index_config = config.clone();
-    let (db, catalog, pending_scans) = match tokio::task::spawn_blocking(move || {
-        load_index(&index_config)
+    let (state, pending_scans) = match tokio::task::spawn_blocking(move || {
+        let (db, catalog, pending_scans) = load_index(&index_config)?;
+        AppState::new(index_config, catalog, db).map(|state| (state, pending_scans))
     })
     .await
     {
         Ok(Ok(index)) => index,
         Ok(Err(error)) => {
-            eprintln!("failed to load library index: {error}");
-            if error.is::<DbError>() {
+            eprintln!("failed to load application state: {error}");
+            if matches!(error.downcast_ref::<DbError>(), Some(DbError::Open { .. })) {
                 eprintln!("Back up or remove arcadock.db, then restart Arcadock to rebuild the index by scanning the libraries.");
             }
             return ExitCode::FAILURE;
         }
         Err(error) => {
-            eprintln!("library index initialization task failed: {error}");
+            eprintln!("application state initialization task failed: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let library_count = catalog.libraries.len();
-    let auth = match auth::AuthStore::load(&config.data_dir) {
-        Ok(store) => Arc::new(store),
-        Err(error) => {
-            eprintln!("failed to load auth store: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let library_count = state
+        .catalog
+        .read()
+        .expect("catalog lock poisoned")
+        .libraries
+        .len();
     if config
         .admin_token
         .as_deref()
@@ -119,7 +118,6 @@ async fn main() -> ExitCode {
             "admin_token is deprecated; migrate to local admin accounts (bearer token remains temporarily active for headless automation)"
         );
     }
-    let state = AppState::new(config.clone(), catalog, auth, db);
     state.scraper.initialize().await;
     let listener = match tokio::net::TcpListener::bind(config.listen).await {
         Ok(listener) => listener,

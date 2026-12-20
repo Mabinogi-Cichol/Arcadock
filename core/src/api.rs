@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -31,8 +31,11 @@ use crate::config::{
 use crate::db::{Db, DbError, LibraryScanStats};
 use crate::distribution::{self, ZipLimits};
 use crate::plugin::{
-    jobs::ScrapeJobManager, run_local, runtime::FetchRequest, settings::NetworkSettings,
-    ScraperManager, SettingsError,
+    jobs::{JobStartError, ScrapeJobManager},
+    run_local,
+    runtime::FetchRequest,
+    settings::{NetworkSettings, PluginSettings},
+    LibraryWriteLocks, ScraperManager, SettingsError,
 };
 
 const SESSION_COOKIE_NAME: &str = "arcadock_session";
@@ -131,13 +134,21 @@ pub struct AppState {
     pub scrape_jobs: Arc<ScrapeJobManager>,
     pub rescan_lock: Arc<Mutex<()>>,
     db: Db,
-    library_write_locks: Arc<SyncMutex<HashMap<String, Arc<SyncMutex<()>>>>>,
+    library_write_locks: LibraryWriteLocks,
     scanning_libraries: Arc<RwLock<BTreeMap<String, usize>>>,
     admin_digest: Option<[u8; 32]>,
 }
 
 impl AppState {
-    pub fn new(config: Arc<AppConfig>, catalog: Catalog, auth: Arc<AuthStore>, db: Db) -> Self {
+    pub fn new(
+        config: Arc<AppConfig>,
+        catalog: Catalog,
+        db: Db,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let auth = Arc::new(AuthStore::load(db.clone())?);
+        let settings = PluginSettings::load(&db)?;
+        let scrape_jobs = Arc::new(ScrapeJobManager::load(db.clone())?);
+        let library_write_locks = LibraryWriteLocks::default();
         let admin_digest = config
             .admin_token
             .as_deref()
@@ -147,28 +158,26 @@ impl AppState {
         let scraper = Arc::new(ScraperManager::new(
             config.data_dir.clone(),
             catalog.clone(),
+            db.clone(),
+            library_write_locks.clone(),
+            settings,
         ));
-        Self {
+        Ok(Self {
             config,
             catalog,
             scraper,
-            scrape_jobs: Arc::default(),
+            scrape_jobs,
             auth,
             rescan_lock: Arc::new(Mutex::new(())),
             db,
-            library_write_locks: Arc::default(),
+            library_write_locks,
             scanning_libraries: Arc::default(),
             admin_digest,
-        }
+        })
     }
 
     fn library_write_lock(&self, id: &str) -> Arc<SyncMutex<()>> {
-        self.library_write_locks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(id.to_owned())
-            .or_default()
-            .clone()
+        self.library_write_locks.for_library(id)
     }
 
     fn is_library_scanning(&self, id: &str) -> bool {
@@ -207,7 +216,7 @@ impl AppState {
                                 &scan_id,
                                 &library.config.scraper,
                                 true,
-                            );
+                            )?;
                         }
                     }
                     Ok(())
@@ -414,7 +423,7 @@ pub(crate) enum ApiError {
 
 impl From<DbError> for ApiError {
     fn from(error: DbError) -> Self {
-        tracing::error!(%error, "library database operation failed");
+        tracing::error!(%error, "database operation failed");
         Self::Internal
     }
 }
@@ -1372,7 +1381,7 @@ async fn rescan(State(state): State<AppState>) -> Result<Response, ApiError> {
                 &library.id,
                 &library.scraper,
                 true,
-            );
+            )?;
         }
         Ok(json_response(scan_summary(&state.read_catalog())))
     })
@@ -1445,7 +1454,8 @@ async fn rescan_library(
         ) {
             Ok(Some(snapshot)) => (Some(snapshot.summary), false),
             Ok(None) => (None, false),
-            Err(_) => (None, true),
+            Err(JobStartError::Conflict) => (None, true),
+            Err(JobStartError::Storage(error)) => return Err(error.into()),
         };
         let mut body = scan_summary(&state.read_catalog());
         body["library"] = lib_json;
@@ -1931,17 +1941,26 @@ async fn start_scrape_job(
             return Err(PLUGIN_NOT_FOUND);
         }
     }
-    let item_ids = state
-        .read_catalog()
-        .games
-        .iter()
-        .filter(|game| game.library_id == id)
-        .map(|game| game.id.clone())
-        .collect();
-    let job = state
-        .scrape_jobs
-        .start_library_job(state.scraper, id, item_ids, config, request.mode)
-        .map_err(|_| ApiError::Conflict("library already has an active scrape job"))?;
+    let job = tokio::task::spawn_blocking(move || {
+        let catalog = state.read_catalog();
+        let item_ids = catalog
+            .games
+            .iter()
+            .filter(|game| game.library_id == id)
+            .map(|game| game.id.clone())
+            .collect();
+        state
+            .scrape_jobs
+            .start_library_job(state.scraper.clone(), id, item_ids, config, request.mode)
+            .map_err(|error| match error {
+                JobStartError::Conflict => {
+                    ApiError::Conflict("library already has an active scrape job")
+                }
+                JobStartError::Storage(error) => error.into(),
+            })
+    })
+    .await
+    .map_err(|_| ApiError::Internal)??;
     Ok((StatusCode::ACCEPTED, json_response(json!({ "job": job }))).into_response())
 }
 
@@ -1955,7 +1974,9 @@ async fn get_scrape_job(
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
     let job = state.scrape_jobs.get_job(&id).ok_or(JOB_NOT_FOUND)?;
-    Ok(json_response(json!({ "job": job })))
+    Ok(json_response(
+        json!({ "job": job.with_item_titles(&state.read_catalog()) }),
+    ))
 }
 
 async fn cancel_scrape_job(
@@ -1964,7 +1985,9 @@ async fn cancel_scrape_job(
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
     let job = state.scrape_jobs.cancel_job(&id).ok_or(JOB_NOT_FOUND)?;
-    Ok(json_response(json!({ "job": job })))
+    Ok(json_response(
+        json!({ "job": job.with_item_titles(&state.read_catalog()) }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -3456,8 +3479,7 @@ mod tests {
 
     fn scanned_state(config: AppConfig) -> AppState {
         let (db, catalog, pending) = crate::load_index(&config).unwrap();
-        let auth = Arc::new(AuthStore::load(&config.data_dir).unwrap());
-        let state = AppState::new(Arc::new(config), catalog, auth, db);
+        let state = AppState::new(Arc::new(config), catalog, db).unwrap();
         for id in pending {
             state
                 .scan_library(&state.db.get_library(&id).unwrap().unwrap().config)
@@ -4202,7 +4224,7 @@ mod tests {
             };
             Ok(scraper_mock_response(status, json!({})))
         });
-        let router = crate::build_app(state);
+        let router = crate::build_app(state.clone());
         let send =
             |method, path, body| admin_request(router.clone(), method, path, Some(TOKEN), body);
         let start = "/api/v1/admin/libraries/local/scrape";
@@ -4213,6 +4235,11 @@ mod tests {
         let completed = wait_for_scrape_job(&router, &detail, "completed").await;
         assert_eq!(ATTEMPTS.load(SeqCst), 4);
         assert_eq!(completed["items"][0]["status"], "succeeded");
+        let item_id = completed["items"][0]["item_id"].as_str().unwrap();
+        assert_eq!(
+            completed["items"][0]["item_title"],
+            state.read_catalog().get_game(item_id).unwrap().title
+        );
 
         PHASE.store(1, SeqCst);
         let created = json_body(send("POST", start, steam_only).await, StatusCode::ACCEPTED).await;
@@ -4245,6 +4272,17 @@ mod tests {
             assert_eq!(failed["items"][0]["status"], "failed");
             assert_eq!(ATTEMPTS.load(SeqCst), attempts);
         }
+        state
+            .catalog
+            .write()
+            .unwrap()
+            .remove_library("local", Vec::new());
+        let removed = json_body(
+            send("GET", &format!("{SCRAPE_JOBS}/{first}"), "").await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(removed["job"]["items"][0]["item_title"], "已移除的游戏");
     }
 
     async fn wait_for_scrape_job(router: &Router, url: &str, terminal: &str) -> Value {

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -17,7 +17,7 @@ use crate::plugin::settings::{NetworkSettings, PluginSettingsEntry};
 
 const SCHEMA_VERSION: i32 = 1;
 const LIBRARIES_SEEDED: &str = "libraries_seeded";
-const JOB_HISTORY_LIMIT: i64 = 100;
+pub const JOB_HISTORY_LIMIT: u32 = 100;
 
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS libraries (
@@ -228,20 +228,19 @@ pub struct StoredGameMetadata {
     pub external_ids: BTreeMap<String, String>,
 }
 
-#[allow(dead_code)]
 pub struct StoredNetworkSettings {
     pub settings: NetworkSettings,
+    #[cfg(test)]
     pub updated_at: String,
 }
 
-#[allow(dead_code)]
 pub struct StoredPluginSettings {
     pub plugin_id: String,
     pub settings: PluginSettingsEntry,
+    #[cfg(test)]
     pub updated_at: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct StoredJob {
     pub id: String,
@@ -254,7 +253,6 @@ pub struct StoredJob {
     pub finished_at: Option<String>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq)]
 pub struct StoredJobItem {
     pub item_id: String,
@@ -559,18 +557,17 @@ impl Db {
     }
 }
 
-// Auth and plugin persistence are wired in the next phase.
-#[allow(dead_code)]
 impl Db {
     pub fn list_users(&self) -> Result<Vec<UserRecord>, DbError> {
         query_all(
             &*self.lock()?,
-            "SELECT * FROM users ORDER BY id",
+            "SELECT * FROM users ORDER BY rowid",
             [],
             read_user,
         )
     }
 
+    #[cfg(test)]
     pub fn get_user(&self, id: &str) -> Result<Option<UserRecord>, DbError> {
         Ok(self
             .lock()?
@@ -578,6 +575,7 @@ impl Db {
             .optional()?)
     }
 
+    #[cfg(test)]
     pub fn get_user_by_username(&self, username: &str) -> Result<Option<UserRecord>, DbError> {
         Ok(self
             .lock()?
@@ -589,23 +587,12 @@ impl Db {
             .optional()?)
     }
 
+    #[cfg(test)]
     pub fn upsert_user(&self, user: &UserRecord) -> Result<(), DbError> {
-        let role = match user.role {
-            UserRole::Admin => "admin",
-            UserRole::User => "user",
-        };
-        self.lock()?.execute(
-            "INSERT INTO users (id, username, display_name, role, disabled, password_hash,
-                 library_access_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-             ON CONFLICT (id) DO UPDATE SET username = excluded.username, display_name = excluded.display_name,
-                 role = excluded.role, disabled = excluded.disabled, password_hash = excluded.password_hash,
-                 library_access_json = excluded.library_access_json, updated_at = excluded.updated_at",
-            params![user.id, user.username, user.display_name, role, user.disabled, user.password_hash,
-                encode_json(&user.library_access)?, user.created_at, user.updated_at],
-        )?;
-        Ok(())
+        upsert_user(&*self.lock()?, user)
     }
 
+    #[cfg(test)]
     pub fn delete_user(&self, id: &str) -> Result<bool, DbError> {
         Ok(self
             .lock()?
@@ -616,12 +603,13 @@ impl Db {
     pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, DbError> {
         query_all(
             &*self.lock()?,
-            "SELECT * FROM sessions ORDER BY id",
+            "SELECT * FROM sessions ORDER BY rowid",
             [],
             read_session,
         )
     }
 
+    #[cfg(test)]
     pub fn get_session_by_token_hash(
         &self,
         token_hash: &str,
@@ -636,19 +624,12 @@ impl Db {
             .optional()?)
     }
 
+    #[cfg(test)]
     pub fn upsert_session(&self, session: &SessionRecord) -> Result<(), DbError> {
-        self.lock()?.execute(
-            "INSERT INTO sessions (id, token_hash, user_id, remember_me, user_agent, created_at, last_used_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT (id) DO UPDATE SET token_hash = excluded.token_hash, user_id = excluded.user_id,
-                 remember_me = excluded.remember_me, user_agent = excluded.user_agent,
-                 last_used_at = excluded.last_used_at",
-            params![session.id, session.token_hash, session.user_id, session.remember_me,
-                session.user_agent, session.created_at, session.last_used_at],
-        )?;
-        Ok(())
+        upsert_session(&*self.lock()?, session)
     }
 
+    #[cfg(test)]
     pub fn update_session_last_used(
         &self,
         token_hash: &str,
@@ -660,11 +641,43 @@ impl Db {
         )? != 0)
     }
 
+    #[cfg(test)]
     pub fn delete_session(&self, id: &str) -> Result<bool, DbError> {
         Ok(self
             .lock()?
             .execute("DELETE FROM sessions WHERE id = ?1", [id])?
             != 0)
+    }
+
+    pub fn save_auth(
+        &self,
+        users: Option<(&[UserRecord], &[UserRecord])>,
+        sessions: Option<(&[SessionRecord], &[SessionRecord])>,
+    ) -> Result<(), DbError> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        if let Some((previous, next)) = users {
+            sync_auth_rows(
+                &tx,
+                previous,
+                next,
+                |user| &user.id,
+                upsert_user,
+                "DELETE FROM users WHERE id = ?1",
+            )?;
+        }
+        if let Some((previous, next)) = sessions {
+            sync_auth_rows(
+                &tx,
+                previous,
+                next,
+                |session| &session.id,
+                upsert_session,
+                "DELETE FROM sessions WHERE id = ?1",
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn get_plugin_network_settings(&self) -> Result<Option<StoredNetworkSettings>, DbError> {
@@ -673,6 +686,7 @@ impl Db {
             [],
             |row| Ok(StoredNetworkSettings {
                 settings: NetworkSettings { proxy_url: row.get(0)?, request_timeout_secs: row.get(1)? },
+                #[cfg(test)]
                 updated_at: row.get(2)?,
             }),
         ).optional()?)
@@ -702,6 +716,7 @@ impl Db {
         )
     }
 
+    #[cfg(test)]
     pub fn get_plugin_settings(
         &self,
         plugin_id: &str,
@@ -748,33 +763,48 @@ impl Db {
         total: u64,
         processed: u64,
         finished_at: Option<&str>,
-    ) -> Result<bool, DbError> {
-        Ok(self.lock()?.execute(
-            "UPDATE jobs SET status = ?2, total = ?3, processed = ?4, finished_at = ?5 WHERE id = ?1",
-            params![id, status, total, processed, finished_at],
-        )? != 0)
+    ) -> Result<(), DbError> {
+        update_job(&*self.lock()?, id, status, total, processed, finished_at)
     }
 
-    pub fn append_job_items(&self, job_id: &str, items: &[StoredJobItem]) -> Result<(), DbError> {
+    pub fn record_job_item(&self, job_id: &str, item: &StoredJobItem) -> Result<(), DbError> {
         let mut connection = self.lock()?;
         let tx = connection.transaction()?;
-        {
-            let mut insert = tx.prepare(
-                "INSERT INTO job_items (job_id, item_id, status, warnings_json) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for item in items {
-                insert.execute(params![
-                    job_id,
-                    item.item_id,
-                    item.status,
-                    encode_json(&item.warnings)?
-                ])?;
-            }
-        }
+        insert_job_items(&tx, job_id, std::slice::from_ref(item))?;
+        tx.execute(
+            "UPDATE jobs SET processed = processed + 1 WHERE id = ?1",
+            [job_id],
+        )?;
         tx.commit()?;
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn append_job_items(&self, job_id: &str, items: &[StoredJobItem]) -> Result<(), DbError> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        insert_job_items(&tx, job_id, items)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn finish_job(
+        &self,
+        id: &str,
+        status: &str,
+        total: u64,
+        processed: u64,
+        finished_at: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        update_job(&tx, id, status, total, processed, Some(finished_at))?;
+        let pruned = prune_job_history(&tx)?;
+        tx.commit()?;
+        Ok(pruned)
+    }
+
+    #[cfg(test)]
     pub fn get_job(&self, id: &str) -> Result<Option<StoredJob>, DbError> {
         Ok(self
             .lock()?
@@ -813,6 +843,13 @@ impl Db {
         )
     }
 
+    pub fn decode_job_status<T: DeserializeOwned>(status: &str) -> Result<T, DbError> {
+        T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(status))
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error)).into()
+            })
+    }
+
     pub fn fail_interrupted_jobs(&self, finished_at: &str) -> Result<usize, DbError> {
         Ok(self.lock()?.execute(
             "UPDATE jobs SET status = 'failed', finished_at = ?1 WHERE status IN ('queued', 'running')",
@@ -821,14 +858,107 @@ impl Db {
     }
 
     pub fn prune_job_history(&self) -> Result<usize, DbError> {
-        Ok(self.lock()?.execute(
-            "DELETE FROM jobs WHERE id IN (
-                 SELECT id FROM jobs WHERE status IN ('completed', 'failed', 'cancelled')
-                 ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?1
-             )",
-            [JOB_HISTORY_LIMIT],
-        )?)
+        Ok(prune_job_history(&*self.lock()?)?.len())
     }
+}
+
+fn update_job(
+    connection: &Connection,
+    id: &str,
+    status: &str,
+    total: u64,
+    processed: u64,
+    finished_at: Option<&str>,
+) -> Result<(), DbError> {
+    let changed = connection.execute(
+        "UPDATE jobs SET status = ?2, total = ?3, processed = ?4, finished_at = ?5 WHERE id = ?1",
+        params![id, status, total, processed, finished_at],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows.into());
+    }
+    Ok(())
+}
+
+fn insert_job_items(
+    connection: &Connection,
+    job_id: &str,
+    items: &[StoredJobItem],
+) -> Result<(), DbError> {
+    let mut insert = connection.prepare(
+        "INSERT INTO job_items (job_id, item_id, status, warnings_json) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for item in items {
+        insert.execute(params![
+            job_id,
+            item.item_id,
+            item.status,
+            encode_json(&item.warnings)?
+        ])?;
+    }
+    Ok(())
+}
+
+fn prune_job_history(connection: &Connection) -> Result<Vec<String>, DbError> {
+    query_all(
+        connection,
+        "DELETE FROM jobs WHERE id IN (
+             SELECT id FROM jobs WHERE status IN ('completed', 'failed', 'cancelled')
+             ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?1
+         ) RETURNING id",
+        [JOB_HISTORY_LIMIT],
+        |row| row.get(0),
+    )
+}
+
+fn sync_auth_rows<T: PartialEq>(
+    connection: &Connection,
+    previous: &[T],
+    next: &[T],
+    id: impl Fn(&T) -> &str,
+    upsert: impl Fn(&Connection, &T) -> Result<(), DbError>,
+    delete_sql: &str,
+) -> Result<(), DbError> {
+    let mut previous: HashMap<_, _> = previous.iter().map(|row| (id(row), row)).collect();
+    for row in next {
+        if previous.remove(id(row)) != Some(row) {
+            upsert(connection, row)?;
+        }
+    }
+    for id in previous.into_keys() {
+        connection.execute(delete_sql, [id])?;
+    }
+    Ok(())
+}
+
+fn upsert_user(connection: &Connection, user: &UserRecord) -> Result<(), DbError> {
+    let role = match user.role {
+        UserRole::Admin => "admin",
+        UserRole::User => "user",
+    };
+    connection.execute(
+        "INSERT INTO users (id, username, display_name, role, disabled, password_hash,
+             library_access_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (id) DO UPDATE SET username = excluded.username, display_name = excluded.display_name,
+             role = excluded.role, disabled = excluded.disabled, password_hash = excluded.password_hash,
+             library_access_json = excluded.library_access_json, updated_at = excluded.updated_at",
+        params![user.id, user.username, user.display_name, role, user.disabled, user.password_hash,
+            encode_json(&user.library_access)?, user.created_at, user.updated_at],
+    )?;
+    Ok(())
+}
+
+fn upsert_session(connection: &Connection, session: &SessionRecord) -> Result<(), DbError> {
+    connection.execute(
+        "INSERT INTO sessions (id, token_hash, user_id, remember_me, user_agent, created_at, last_used_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (id) DO UPDATE SET token_hash = excluded.token_hash, user_id = excluded.user_id,
+             remember_me = excluded.remember_me, user_agent = excluded.user_agent,
+             last_used_at = excluded.last_used_at",
+        params![session.id, session.token_hash, session.user_id, session.remember_me,
+            session.user_agent, session.created_at, session.last_used_at],
+    )?;
+    Ok(())
 }
 
 fn insert_library_row(
@@ -978,6 +1108,7 @@ fn read_plugin_settings(row: &Row<'_>) -> rusqlite::Result<StoredPluginSettings>
             enabled: row.get(1)?,
             values: decode_json(row, 2)?,
         },
+        #[cfg(test)]
         updated_at: row.get(3)?,
     })
 }
@@ -1477,13 +1608,12 @@ mod tests {
         db.create_job(&running).unwrap();
         db.create_job(&completed).unwrap();
         assert!(db.create_job(&queued).is_err());
-        assert!(db.update_job(&running.id, "running", 5, 2, None).unwrap());
+        db.update_job(&running.id, "running", 5, 2, None).unwrap();
         running.status = "running".into();
         running.total = 5;
         running.processed = 2;
-        assert!(db
-            .update_job(&completed.id, "completed", 2, 2, Some(CREATED))
-            .unwrap());
+        db.update_job(&completed.id, "completed", 2, 2, Some(CREATED))
+            .unwrap();
         completed.status = "completed".into();
         completed.processed = 2;
         completed.finished_at = Some(CREATED.into());

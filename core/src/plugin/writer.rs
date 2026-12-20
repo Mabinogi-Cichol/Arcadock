@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -12,6 +12,7 @@ use crate::config::ScrapeMode;
 
 use super::http::PluginHttpClient;
 use super::runtime::{AssetUrls, ScrapeMetadata, ScrapePayload};
+use super::ScraperManager;
 
 pub const DEFAULT_MATCH_THRESHOLD: f64 = 0.72;
 
@@ -224,8 +225,7 @@ fn check_source_overlap(target: &Path, catalog: &Catalog) -> io::Result<()> {
 }
 
 pub(super) async fn merge_and_write_meta(
-    data_dir: &Path,
-    catalog: &RwLock<Catalog>,
+    scraper: &ScraperManager,
     item_id: &str,
     external_id_key: &str,
     payload: ScrapePayload,
@@ -241,13 +241,21 @@ pub(super) async fn merge_and_write_meta(
             "invalid item or external ID",
         ));
     }
+    let data_dir = &scraper.data_dir;
     let target = data_dir.join("meta").join(item_id);
-    check_source_overlap(&target, &catalog.read().expect("catalog lock poisoned"))?;
+    let library_id = {
+        let index = scraper.catalog.read().expect("catalog lock poisoned");
+        check_source_overlap(&target, &index)?;
+        index
+            .get_game(item_id)
+            .ok_or_else(game_left_catalog)?
+            .library_id
+            .clone()
+    };
     fs::create_dir_all(data_dir)?;
     let data_root = data_dir.canonicalize()?;
     let meta_dir = ensure_dir(&ensure_dir(&data_root, "meta")?, item_id)?;
     let meta_path = meta_dir.join("meta.json");
-    let mut updated_fields = Vec::new();
     let mut warnings = Vec::new();
     let mut pending_assets = Vec::new();
     let ScrapePayload {
@@ -289,107 +297,141 @@ pub(super) async fn merge_and_write_meta(
             }
         }
     }
-    let mut index = catalog.write().expect("catalog lock poisoned");
-    let mut game = index
-        .get_game(item_id)
-        .cloned()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "game left the catalog"))?;
-    check_source_overlap(&target, &index)?;
-    let meta_root = data_root.join("meta");
-    ordinary_child_dir(&data_root, &meta_root)?;
-    ordinary_child_dir(&meta_root, &meta_dir)?;
-    let dir = meta_dir.join("assets");
-    if !pending_assets.is_empty() {
-        ordinary_child_dir(&meta_dir, &dir)?;
-    }
-    if fs::symlink_metadata(&meta_path).is_ok_and(|metadata| !metadata.is_file()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "meta.json must be a regular file",
-        ));
-    }
-    let existing = match fs::read(&meta_path) {
-        Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes)?),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    let create_meta = existing.is_none();
-    let mut document = existing.unwrap_or_else(|| json!({"schema_version": 1}));
-    let local = RawMetaFile::deserialize(&document)?;
-    if local.schema_version != 1 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unsupported metadata schema_version",
-        ));
-    }
-    let local = merge_meta(
-        local,
-        external_id_key,
-        external_id,
-        metadata,
-        mode,
-        &mut updated_fields,
-    );
-    if create_meta || !updated_fields.is_empty() {
-        // Patch only scraper-owned fields, retaining the original local configuration verbatim as JSON values.
-        let mut merged = serde_json::to_value(local)?;
-        for field in &updated_fields {
-            if let Some((section, key)) = field.split_once('.') {
-                document[section][key] = merged[section][key].take();
-            } else {
-                document[field.as_str()] = merged[field.as_str()].take();
+    let lock = scraper.library_write_locks.for_library(&library_id);
+    let catalog = scraper.catalog.clone();
+    let db = scraper.db.clone();
+    let data_dir = data_dir.clone();
+    let item_id = item_id.to_owned();
+    let external_id_key = external_id_key.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mut game, mut errors) = {
+            let index = catalog.read().expect("catalog lock poisoned");
+            let game = index
+                .get_game(&item_id)
+                .cloned()
+                .ok_or_else(game_left_catalog)?;
+            check_source_overlap(&target, &index)?;
+            let path = target.join("meta.json");
+            let errors: Vec<_> = index
+                .scan_errors
+                .iter()
+                .filter(|error| {
+                    error.item_id.as_deref() == Some(&item_id) && Path::new(&error.path) != path
+                })
+                .cloned()
+                .collect();
+            (game, errors)
+        };
+        let mut updated_fields = Vec::new();
+        let meta_root = data_root.join("meta");
+        ordinary_child_dir(&data_root, &meta_root)?;
+        ordinary_child_dir(&meta_root, &meta_dir)?;
+        let dir = meta_dir.join("assets");
+        if !pending_assets.is_empty() {
+            ordinary_child_dir(&meta_dir, &dir)?;
+        }
+        if fs::symlink_metadata(&meta_path).is_ok_and(|metadata| !metadata.is_file()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "meta.json must be a regular file",
+            ));
+        }
+        let existing = match fs::read(&meta_path) {
+            Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let create_meta = existing.is_none();
+        let mut document = existing.unwrap_or_else(|| json!({"schema_version": 1}));
+        let local = RawMetaFile::deserialize(&document)?;
+        if local.schema_version != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported metadata schema_version",
+            ));
+        }
+        let local = merge_meta(
+            local,
+            &external_id_key,
+            external_id,
+            metadata,
+            mode,
+            &mut updated_fields,
+        );
+        if create_meta || !updated_fields.is_empty() {
+            // Patch only scraper-owned fields, retaining the original local configuration verbatim as JSON values.
+            let mut merged = serde_json::to_value(local)?;
+            for field in &updated_fields {
+                if let Some((section, key)) = field.split_once('.') {
+                    document[section][key] = merged[section][key].take();
+                } else {
+                    document[field.as_str()] = merged[field.as_str()].take();
+                }
             }
+            let mut temp = NamedTempFile::new_in(&meta_dir)?;
+            serde_json::to_writer_pretty(&mut temp, &document)?;
+            temp.flush()?;
+            temp.persist(&meta_path).map_err(|error| error.error)?;
         }
-        let mut temp = NamedTempFile::new_in(&meta_dir)?;
-        serde_json::to_writer_pretty(&mut temp, &document)?;
-        temp.flush()?;
-        temp.persist(&meta_path).map_err(|error| error.error)?;
-    }
-    let mut updated_assets = Vec::new();
-    for (slot, ext, temp) in pending_assets {
-        if mode == ScrapeMode::FillMissing && has_asset(&dir, slot) {
-            continue;
-        }
-        if let Err(error) = temp.persist(asset_path(&dir, slot, ext)) {
-            warnings.push(format!("{}: {}", slot.as_str(), error.error));
-            continue;
-        }
-        updated_assets.push(slot);
-        if mode == ScrapeMode::ReplaceAll {
-            for old in AssetSlot::EXTENSIONS.into_iter().filter(|old| *old != ext) {
-                let path = asset_path(&dir, slot, old);
-                if let Err(error) = fs::remove_file(&path) {
-                    if error.kind() != io::ErrorKind::NotFound {
-                        warnings.push(format!("cannot remove {}.{old}: {error}", slot.as_str()));
+        let mut updated_assets = Vec::new();
+        for (slot, ext, temp) in pending_assets {
+            if mode == ScrapeMode::FillMissing && has_asset(&dir, slot) {
+                continue;
+            }
+            temp.persist(asset_path(&dir, slot, ext))
+                .map_err(|error| error.error)?;
+            updated_assets.push(slot);
+            if mode == ScrapeMode::ReplaceAll {
+                for old in AssetSlot::EXTENSIONS.into_iter().filter(|old| *old != ext) {
+                    let path = asset_path(&dir, slot, old);
+                    if let Err(error) = fs::remove_file(&path) {
+                        if error.kind() != io::ErrorKind::NotFound {
+                            warnings
+                                .push(format!("cannot remove {}.{old}: {error}", slot.as_str()));
+                        }
                     }
                 }
             }
         }
-    }
-    let meta_path = data_dir.join("meta").join(item_id).join("meta.json");
-    let mut errors: Vec<_> = index
-        .scan_errors
-        .iter()
-        .filter(|error| {
-            error.item_id.as_deref() == Some(item_id) && Path::new(&error.path) != meta_path
+        catalog::read_game_meta(&mut game, &data_dir, &mut errors);
+        db.update_game_metadata(
+            &library_id,
+            &item_id,
+            &game.stored_metadata(),
+            &errors,
+            &catalog::format_utc(SystemTime::now()),
+        )
+        .map_err(io::Error::other)?;
+        let game = catalog
+            .write()
+            .expect("catalog lock poisoned")
+            .reload_game_meta(game, errors)
+            .clone();
+        Ok(ApplyResult {
+            game,
+            updated_fields,
+            updated_assets,
+            warnings,
         })
-        .cloned()
-        .collect();
-    catalog::read_game_meta(&mut game, data_dir, &mut errors);
-    let game = index.reload_game_meta(game, errors).clone();
-    Ok(ApplyResult {
-        game,
-        updated_fields,
-        updated_assets,
-        warnings,
     })
+    .await
+    .map_err(io::Error::other)?
+}
+
+fn game_left_catalog() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "game left the catalog")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{LibraryConfig, ScanConfig, ScanMode};
+    use crate::db::Db;
     use serde_json::json;
+    use std::sync::{Arc, RwLock};
 
     #[test]
     fn cleans_release_suffixes_and_measures_title_similarity() {
@@ -449,8 +491,37 @@ mod tests {
         let id = catalog::compute_item_id("pc", &root);
         let dir = data.join("meta").join(&id);
         let assets = dir.join("assets");
-        fs::create_dir_all(&assets).unwrap();
         let meta = dir.join("meta.json");
+        let library = LibraryConfig {
+            id: "pc".into(),
+            name: "PC".into(),
+            paths: vec![repo],
+            scan: ScanConfig {
+                mode: ScanMode::Flat,
+                ..Default::default()
+            },
+            scraper: Default::default(),
+        };
+        let path = data.join("arcadock.db");
+        let db = Db::open(&path).unwrap();
+        let index = Arc::new(RwLock::new(catalog::scan(
+            std::slice::from_ref(&library),
+            &data,
+        )));
+        let scraper = ScraperManager::new(
+            data.clone(),
+            index.clone(),
+            db,
+            Default::default(),
+            Default::default(),
+        );
+        scraper.seed_test_library(&library);
+        assert!(
+            !scraper.db.list_games(Some("pc")).unwrap()[0]
+                .metadata
+                .has_metadata
+        );
+        fs::create_dir_all(&assets).unwrap();
         fs::write(&meta, json!({
             "schema_version":1,"title":"Local title","summary":" ","version":"1.2",
             "launch":{"exe":"game.exe","args":"--local","working_dir":"bin","custom":true},
@@ -459,27 +530,13 @@ mod tests {
         }).to_string()).unwrap();
         fs::write(assets.join("cover_p.png"), b"old cover").unwrap();
         fs::write(assets.join("hero.png"), b"old hero").unwrap();
-        let index = RwLock::new(catalog::scan(
-            &[LibraryConfig {
-                id: "pc".into(),
-                name: "PC".into(),
-                paths: vec![repo],
-                scan: ScanConfig {
-                    mode: ScanMode::Flat,
-                    ..Default::default()
-                },
-                scraper: Default::default(),
-            }],
-            &data,
-        ));
         let etag = index.read().unwrap().etag.clone();
         let mut http =
             PluginHttpClient::new(vec!["example.org".into()], &Default::default()).unwrap();
         http.mock = Some(image_mock);
 
         let fill = merge_and_write_meta(
-            &data,
-            &index,
+            &scraper,
             &id,
             "steam",
             payload("2.0"),
@@ -497,8 +554,7 @@ mod tests {
         assert_eq!(fs::read(assets.join("cover_p.png")).unwrap(), b"old cover");
 
         let replace = merge_and_write_meta(
-            &data,
-            &index,
+            &scraper,
             &id,
             "steam",
             payload(" "),
@@ -526,8 +582,7 @@ mod tests {
         let mut version = payload("2.0");
         version.assets.clear();
         merge_and_write_meta(
-            &data,
-            &index,
+            &scraper,
             &id,
             "steam",
             version,
@@ -544,16 +599,48 @@ mod tests {
         assert_eq!(disk["launch"]["custom"], true);
         assert_eq!(disk["steam"]["proton"]["env"]["VAR"], "1");
         assert_eq!(disk["steam"]["proton"]["custom"], "retain");
-        let index = index.read().unwrap();
-        assert_ne!(index.etag, etag);
-        assert_eq!(index.get_game(&id).unwrap().title, "Source title");
+        {
+            let published = index.read().unwrap();
+            assert_ne!(published.etag, etag);
+            let game = published.get_game(&id).unwrap();
+            assert_eq!(game.title, "Source title");
+            let stored = Db::open(&path).unwrap().list_games(Some("pc")).unwrap();
+            assert!(stored[0].metadata.has_metadata);
+            assert_eq!(stored[0].metadata, game.stored_metadata());
+            assert_eq!(
+                published.get_game(&id).unwrap().assets[&AssetSlot::CoverP],
+                assets.join("cover_p.jpg")
+            );
+            assert_eq!(
+                published.libraries[0].preview_covers,
+                [format!("/api/v1/games/{id}/assets/hero")]
+            );
+        }
+
+        scraper.db.delete_library("pc").unwrap();
+        let mut version = payload("3.0");
+        version.assets.clear();
+        assert!(merge_and_write_meta(
+            &scraper,
+            &id,
+            "steam",
+            version,
+            ScrapeMode::ReplaceAll,
+            &http
+        )
+        .await
+        .is_err());
+        let disk: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        assert_eq!(disk["version"], "3.0");
         assert_eq!(
-            index.get_game(&id).unwrap().assets[&AssetSlot::CoverP],
-            assets.join("cover_p.jpg")
-        );
-        assert_eq!(
-            index.libraries[0].preview_covers,
-            [format!("/api/v1/games/{id}/assets/hero")]
+            index
+                .read()
+                .unwrap()
+                .get_game(&id)
+                .unwrap()
+                .version
+                .as_deref(),
+            Some("2.0")
         );
     }
 }

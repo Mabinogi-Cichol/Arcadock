@@ -1,20 +1,20 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::catalog::format_utc;
+use crate::catalog::{format_utc, Catalog};
 use crate::config::{ScrapeMode, ScraperConfig};
+use crate::db::{Db, DbError, StoredJob, StoredJobItem, JOB_HISTORY_LIMIT};
 
 use super::{run_local, AutoScrapeStatus, ScraperManager};
 
 const CONCURRENCY: usize = 2;
-const HISTORY_LIMIT: usize = 20;
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScrapeJobStatus {
     Queued,
@@ -24,7 +24,7 @@ pub enum ScrapeJobStatus {
     Failed,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScrapeItemStatus {
     Succeeded,
@@ -36,6 +36,8 @@ pub enum ScrapeItemStatus {
 #[derive(Clone, Serialize)]
 pub struct ScrapeJobItem {
     pub item_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_title: Option<String>,
     pub status: ScrapeItemStatus,
     pub warnings: Vec<String>,
 }
@@ -58,7 +60,47 @@ pub struct ScrapeJobSnapshot {
 }
 
 #[derive(Debug)]
-pub struct LibraryJobConflict;
+pub enum JobStartError {
+    Conflict,
+    Storage(DbError),
+}
+
+impl ScrapeJobSnapshot {
+    pub fn with_item_titles(mut self, catalog: &Catalog) -> Self {
+        for item in &mut self.items {
+            item.item_title = Some(
+                catalog
+                    .get_game(&item.item_id)
+                    .map_or("已移除的游戏", |game| game.title.as_str())
+                    .to_owned(),
+            );
+        }
+        self
+    }
+}
+
+impl ScrapeJobStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl ScrapeItemStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Skipped => "skipped",
+            Self::Unmatched => "unmatched",
+            Self::Failed => "failed",
+        }
+    }
+}
 
 struct ActiveJob {
     snapshot: ScrapeJobSnapshot,
@@ -69,24 +111,61 @@ struct ActiveJob {
 struct Jobs {
     sequence: u64,
     active: BTreeMap<String, ActiveJob>,
-    history: VecDeque<ScrapeJobSnapshot>,
+    history: BTreeMap<String, ScrapeJobSnapshot>,
 }
 
 pub struct ScrapeJobManager {
+    db: Db,
     jobs: Mutex<Jobs>,
     permits: Semaphore,
 }
 
-impl Default for ScrapeJobManager {
-    fn default() -> Self {
-        Self {
-            jobs: Mutex::default(),
-            permits: Semaphore::new(CONCURRENCY),
-        }
-    }
-}
-
 impl ScrapeJobManager {
+    pub fn load(db: Db) -> Result<Self, DbError> {
+        db.fail_interrupted_jobs(&format_utc(SystemTime::now()))?;
+        db.prune_job_history()?;
+        let mut jobs = Jobs::default();
+        for row in db.recent_jobs(None, JOB_HISTORY_LIMIT)? {
+            if row.job_type != "scrape" {
+                continue;
+            }
+            if let Some(sequence) = row
+                .id
+                .strip_prefix("scrape-")
+                .and_then(|id| u64::from_str_radix(id, 16).ok())
+            {
+                jobs.sequence = jobs.sequence.max(sequence);
+            }
+            let items = db
+                .list_job_items(&row.id)?
+                .into_iter()
+                .map(|item| {
+                    Ok(ScrapeJobItem {
+                        item_id: item.item_id,
+                        item_title: None,
+                        status: Db::decode_job_status(&item.status)?,
+                        warnings: item.warnings,
+                    })
+                })
+                .collect::<Result<_, DbError>>()?;
+            let summary = ScrapeJobSummary {
+                id: row.id.clone(),
+                library_id: row.library_id,
+                status: Db::decode_job_status(&row.status)?,
+                created_at: row.created_at,
+                total: row.total as usize,
+                processed: row.processed as usize,
+            };
+            jobs.history
+                .insert(row.id, ScrapeJobSnapshot { summary, items });
+        }
+        Ok(Self {
+            db,
+            jobs: Mutex::new(jobs),
+            permits: Semaphore::new(CONCURRENCY),
+        })
+    }
+
     pub fn start_library_scrape_with_mode(
         self: &Arc<Self>,
         scraper: &Arc<ScraperManager>,
@@ -94,7 +173,7 @@ impl ScrapeJobManager {
         config: &ScraperConfig,
         mode: ScrapeMode,
         missing_only: bool,
-    ) -> Result<Option<ScrapeJobSnapshot>, LibraryJobConflict> {
+    ) -> Result<Option<ScrapeJobSnapshot>, JobStartError> {
         if !config.enabled {
             return Ok(None);
         }
@@ -134,16 +213,17 @@ impl ScrapeJobManager {
         library_id: &str,
         config: &ScraperConfig,
         missing_only: bool,
-    ) -> Option<ScrapeJobSnapshot> {
-        self.start_library_scrape_with_mode(
+    ) -> Result<(), DbError> {
+        match self.start_library_scrape_with_mode(
             scraper,
             library_id,
             config,
             ScrapeMode::FillMissing,
             missing_only,
-        )
-        .ok()
-        .flatten()
+        ) {
+            Ok(_) | Err(JobStartError::Conflict) => Ok(()),
+            Err(JobStartError::Storage(error)) => Err(error),
+        }
     }
 
     pub fn start_library_job(
@@ -153,7 +233,7 @@ impl ScrapeJobManager {
         item_ids: Vec<String>,
         config: ScraperConfig,
         mode: Option<ScrapeMode>,
-    ) -> Result<ScrapeJobSnapshot, LibraryJobConflict> {
+    ) -> Result<ScrapeJobSnapshot, JobStartError> {
         let (cancel, cancelled) = watch::channel(false);
         let snapshot = {
             let mut jobs = self.jobs.lock().expect("scrape jobs poisoned");
@@ -162,7 +242,7 @@ impl ScrapeJobManager {
                 .values()
                 .any(|job| job.snapshot.summary.library_id == library_id)
             {
-                return Err(LibraryJobConflict);
+                return Err(JobStartError::Conflict);
             }
             jobs.sequence += 1;
             let id = format!("scrape-{:016x}", jobs.sequence);
@@ -177,6 +257,18 @@ impl ScrapeJobManager {
                 },
                 items: Vec::new(),
             };
+            self.db
+                .create_job(&StoredJob {
+                    id: id.clone(),
+                    job_type: "scrape".into(),
+                    library_id: snapshot.summary.library_id.clone(),
+                    status: snapshot.summary.status.as_str().into(),
+                    total: snapshot.summary.total as u64,
+                    processed: 0,
+                    created_at: snapshot.summary.created_at.clone(),
+                    finished_at: None,
+                })
+                .map_err(JobStartError::Storage)?;
             jobs.active.insert(
                 id,
                 ActiveJob {
@@ -189,9 +281,19 @@ impl ScrapeJobManager {
         let manager = self.clone();
         let id = snapshot.summary.id.clone();
         tokio::spawn(async move {
-            manager
-                .run_job(id, scraper, item_ids, Arc::new(config), mode, cancelled)
-                .await;
+            if let Err(error) = manager
+                .run_job(
+                    id.clone(),
+                    scraper,
+                    item_ids,
+                    Arc::new(config),
+                    mode,
+                    cancelled,
+                )
+                .await
+            {
+                tracing::error!(job_id = %id, %error, "could not persist scrape job state");
+            }
         });
         Ok(snapshot)
     }
@@ -202,7 +304,7 @@ impl ScrapeJobManager {
             .active
             .values()
             .map(|job| &job.snapshot)
-            .chain(&jobs.history)
+            .chain(jobs.history.values())
             .map(|job| job.summary.clone())
             .collect();
         summaries.sort_unstable_by(|left, right| right.id.cmp(&left.id));
@@ -214,7 +316,7 @@ impl ScrapeJobManager {
         jobs.active
             .get(id)
             .map(|job| &job.snapshot)
-            .or_else(|| jobs.history.iter().find(|job| job.summary.id == id))
+            .or_else(|| jobs.history.get(id))
             .cloned()
     }
 
@@ -224,10 +326,7 @@ impl ScrapeJobManager {
             job.cancel.send_replace(true);
             return Some(job.snapshot.clone());
         }
-        jobs.history
-            .iter()
-            .find(|job| job.summary.id == id)
-            .cloned()
+        jobs.history.get(id).cloned()
     }
 
     async fn run_job(
@@ -238,16 +337,20 @@ impl ScrapeJobManager {
         config: Arc<ScraperConfig>,
         mode: Option<ScrapeMode>,
         cancelled: watch::Receiver<bool>,
-    ) {
-        self.jobs
-            .lock()
-            .expect("scrape jobs poisoned")
-            .active
-            .get_mut(&id)
-            .expect("active job exists")
-            .snapshot
-            .summary
-            .status = ScrapeJobStatus::Running;
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.persist(&id, |db, job| {
+            let status = ScrapeJobStatus::Running;
+            db.update_job(
+                &job.summary.id,
+                status.as_str(),
+                job.summary.total as u64,
+                0,
+                None,
+            )?;
+            job.summary.status = status;
+            Ok(())
+        })
+        .await?;
         let mut pending = item_ids.into_iter();
         let mut workers = JoinSet::new();
         let mut failed = false;
@@ -272,33 +375,78 @@ impl ScrapeJobManager {
             };
             match result {
                 Ok(Ok(Some(item))) => {
-                    let mut jobs = self.jobs.lock().expect("scrape jobs poisoned");
-                    let job = &mut jobs
-                        .active
-                        .get_mut(&id)
-                        .expect("active job exists")
-                        .snapshot;
-                    job.items.push(item);
-                    job.summary.processed = job.items.len();
+                    if let Err(error) = self
+                        .persist(&id, move |db, job| {
+                            db.record_job_item(
+                                &job.summary.id,
+                                &StoredJobItem {
+                                    item_id: item.item_id.clone(),
+                                    status: item.status.as_str().into(),
+                                    warnings: item.warnings.clone(),
+                                },
+                            )?;
+                            job.items.push(item);
+                            job.summary.processed = job.items.len();
+                            Ok(())
+                        })
+                        .await
+                    {
+                        tracing::error!(job_id = %id, %error, "could not persist scrape job item");
+                        failed = true;
+                    }
                 }
                 Ok(Ok(None)) => {}
                 Ok(Err(_)) | Err(_) => failed = true,
             }
         }
 
-        let mut jobs = self.jobs.lock().expect("scrape jobs poisoned");
-        let mut job = jobs.active.remove(&id).expect("active job exists").snapshot;
-        job.summary.status = if *cancelled.borrow() {
-            ScrapeJobStatus::Cancelled
-        } else if failed {
-            ScrapeJobStatus::Failed
-        } else {
-            ScrapeJobStatus::Completed
-        };
-        jobs.history.push_back(job);
-        if jobs.history.len() > HISTORY_LIMIT {
-            jobs.history.pop_front();
-        }
+        tokio::task::spawn_blocking(move || -> Result<(), DbError> {
+            let mut jobs = self.jobs.lock().expect("scrape jobs poisoned");
+            let status = if *cancelled.borrow() {
+                ScrapeJobStatus::Cancelled
+            } else if failed {
+                ScrapeJobStatus::Failed
+            } else {
+                ScrapeJobStatus::Completed
+            };
+            let summary = &jobs.active[&id].snapshot.summary;
+            let pruned = self.db.finish_job(
+                &id,
+                status.as_str(),
+                summary.total as u64,
+                summary.processed as u64,
+                &format_utc(SystemTime::now()),
+            )?;
+            let mut job = jobs.active.remove(&id).expect("active job exists").snapshot;
+            job.summary.status = status;
+            jobs.history.insert(id, job);
+            for id in pruned {
+                jobs.history.remove(&id);
+            }
+            Ok(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    async fn persist(
+        self: &Arc<Self>,
+        id: &str,
+        update: impl FnOnce(&Db, &mut ScrapeJobSnapshot) -> Result<(), DbError> + Send + 'static,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let manager = self.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut jobs = manager.jobs.lock().expect("scrape jobs poisoned");
+            let snapshot = &mut jobs
+                .active
+                .get_mut(&id)
+                .expect("active job exists")
+                .snapshot;
+            update(&manager.db, snapshot)
+        })
+        .await??;
+        Ok(())
     }
 }
 
@@ -315,6 +463,7 @@ async fn scrape_item(
     if scraper.game(&item_id).is_err() {
         return Some(ScrapeJobItem {
             item_id,
+            item_title: None,
             status: ScrapeItemStatus::Skipped,
             warnings: Vec::new(),
         });
@@ -350,6 +499,7 @@ async fn scrape_item(
         }
         let item = ScrapeJobItem {
             item_id: item_id.clone(),
+            item_title: None,
             status,
             warnings,
         };
@@ -389,12 +539,64 @@ mod tests {
         .expect("job reached expected state")
     }
 
+    #[test]
+    fn startup_fails_queued_and_running_jobs_and_loads_their_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("arcadock.db");
+        let db = Db::open(&path).unwrap();
+        for (index, status) in ["queued", "running"].into_iter().enumerate() {
+            let id = format!("scrape-{:016x}", index + 1);
+            db.create_job(&StoredJob {
+                id: id.clone(),
+                job_type: "scrape".into(),
+                library_id: "pc".into(),
+                status: status.into(),
+                total: 2,
+                processed: 0,
+                created_at: format_utc(SystemTime::now()),
+                finished_at: None,
+            })
+            .unwrap();
+            if status == "running" {
+                db.record_job_item(
+                    &id,
+                    &StoredJobItem {
+                        item_id: "game".into(),
+                        status: "succeeded".into(),
+                        warnings: vec!["warning".into()],
+                    },
+                )
+                .unwrap();
+            }
+        }
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        let jobs = ScrapeJobManager::load(db.clone()).unwrap();
+        let summaries = jobs.list_jobs();
+        assert_eq!(summaries.len(), 2);
+        for job in &summaries {
+            assert!(matches!(job.status, ScrapeJobStatus::Failed));
+            assert!(db.get_job(&job.id).unwrap().unwrap().finished_at.is_some());
+        }
+        let running = jobs.get_job(&summaries[0].id).unwrap();
+        assert_eq!(running.summary.processed, 1);
+        assert_eq!(running.items[0].item_id, "game");
+        assert_eq!(running.items[0].warnings, ["warning"]);
+    }
+
     #[tokio::test]
-    async fn retains_twenty_terminal_jobs_and_keeps_active_jobs() {
+    async fn retains_one_hundred_terminal_jobs_and_keeps_active_jobs() {
         let dir = tempfile::tempdir().unwrap();
         let catalog = Arc::new(RwLock::new(catalog::empty_from_config(&[], dir.path())));
-        let scraper = Arc::new(ScraperManager::new(dir.path().into(), catalog));
-        let jobs = Arc::new(ScrapeJobManager::default());
+        let db = Db::open(&dir.path().join("arcadock.db")).unwrap();
+        let scraper = Arc::new(ScraperManager::new(
+            dir.path().into(),
+            catalog,
+            db.clone(),
+            Default::default(),
+            Default::default(),
+        ));
+        let jobs = Arc::new(ScrapeJobManager::load(db.clone()).unwrap());
         let permits = jobs.permits.acquire_many(CONCURRENCY as u32).await.unwrap();
         let start = |library: &str, items| {
             jobs.start_library_job(
@@ -410,7 +612,7 @@ mod tests {
         };
         let active = start("active", vec!["pending".to_string()]);
         let mut history = Vec::new();
-        for _ in 0..=HISTORY_LIMIT {
+        for _ in 0..=JOB_HISTORY_LIMIT as usize {
             let id = start("finished", Vec::new());
             wait_until(&jobs, &id, |job| {
                 matches!(job.summary.status, ScrapeJobStatus::Completed)
@@ -420,16 +622,22 @@ mod tests {
         }
         assert!(jobs.get_job(&history[0]).is_none());
         assert!(jobs.get_job(&history[1]).is_some());
-        assert_eq!(jobs.list_jobs().len(), HISTORY_LIMIT + 1);
-        assert_eq!(jobs.list_jobs()[0].id, history[HISTORY_LIMIT]);
+        assert_eq!(jobs.list_jobs().len(), JOB_HISTORY_LIMIT as usize + 1);
+        assert_eq!(jobs.list_jobs()[0].id, history[JOB_HISTORY_LIMIT as usize]);
         assert!(jobs.list_jobs().iter().any(|job| job.id == active));
+        assert_eq!(
+            db.recent_jobs(None, JOB_HISTORY_LIMIT + 2).unwrap().len(),
+            JOB_HISTORY_LIMIT as usize + 1
+        );
         jobs.cancel_job(&active).unwrap();
-        let cancelled = wait_until(&jobs, &active, |job| {
-            matches!(job.summary.status, ScrapeJobStatus::Cancelled)
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while jobs.get_job(&active).is_some() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         })
-        .await;
-        assert!(cancelled.items.is_empty());
-        assert_eq!(jobs.list_jobs().len(), HISTORY_LIMIT);
+        .await
+        .unwrap();
+        assert_eq!(jobs.list_jobs().len(), JOB_HISTORY_LIMIT as usize);
         drop(permits);
     }
 
@@ -452,9 +660,17 @@ mod tests {
         };
         let catalog = catalog::scan(&[library], &data);
         let locked_item = catalog.games[0].id.clone();
-        let scraper = Arc::new(ScraperManager::new(data, Arc::new(RwLock::new(catalog))));
+        let path = data.join("arcadock.db");
+        let db = Db::open(&path).unwrap();
+        let scraper = Arc::new(ScraperManager::new(
+            data,
+            Arc::new(RwLock::new(catalog)),
+            db.clone(),
+            Default::default(),
+            Default::default(),
+        ));
         let item_guard = scraper.lock_item(&locked_item).await;
-        let jobs = Arc::new(ScrapeJobManager::default());
+        let jobs = Arc::new(ScrapeJobManager::load(db).unwrap());
         let permit = jobs.permits.acquire().await.unwrap();
         let job = jobs
             .start_library_job(
@@ -486,5 +702,14 @@ mod tests {
             .iter()
             .all(|item| !matches!(item.item_id.as_str(), "waiting" | "unscheduled")));
         drop(permit);
+        drop(jobs);
+        let reloaded = ScrapeJobManager::load(Db::open(&path).unwrap()).unwrap();
+        let persisted = reloaded.get_job(&id).unwrap();
+        assert!(matches!(
+            persisted.summary.status,
+            ScrapeJobStatus::Cancelled
+        ));
+        assert_eq!(persisted.summary.processed, persisted.items.len());
+        assert_eq!(persisted.items[0].item_id, "removed");
     }
 }
