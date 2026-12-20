@@ -421,7 +421,8 @@ return M
 | `POST /api/v1/admin/games/{id}/scrape/search` | 单游戏搜索候选 | 请求 `{ plugin_id?, query? }` → `200` 返回 `{ query, candidates, errors }`。候选沿用原字段并附带 `plugin_id`、`plugin_name`，聚合搜索的失败条目包含 `plugin_id`、`plugin_name`、`message`。 |
 | `POST /api/v1/admin/games/{id}/scrape/apply` | 应用用户选定的候选 | 请求 `{ plugin_id, external_id, mode?, want_artwork? }` → `200`: `{ game, updated_fields, updated_assets, warnings }` |
 | `POST /api/v1/admin/games/{id}/scrape/auto` | 按指定插件或库默认优先级自动匹配并落盘 | 请求 `{ plugin_id?, mode? }` → `200`: `{ status, plugin_id?, matched_id?, game?, warnings }` |
-| `POST /api/v1/admin/libraries/{id}/scrape` | 创建整库批量刮削异步任务 | 请求 `{ mode?, plugin_ids? }` → `202`: `{ job }`；同库已有任务返回 `409` |
+| `POST /api/v1/admin/libraries/{id}/rescan` | 单库扫描并按颗粒度自动联动刮削 | 可选请求 `{ mode?: "incremental" \| "fill_missing" \| "replace_all" }`（默认 `incremental` 仅补全未刮削游戏）；响应在原字段基础上新增 `scrape_job` 与 `scrape_conflict`（已有活跃任务时目录扫描仍返回 `200`） |
+| `POST /api/v1/admin/libraries/{id}/scrape` | 创建整库批量刮削异步任务（兼容保留） | 请求 `{ mode?, plugin_ids? }` → `202`: `{ job }`；同库已有任务返回 `409` |
 | `GET /api/v1/admin/scrape/jobs` | 列出活跃与最近完成的批量任务 | `200`: `{ jobs }` |
 | `GET /api/v1/admin/scrape/jobs/{job_id}` | 查询单个任务详情与每条游戏结果 | `200`: `{ job }`（含 `items` 明细） |
 | `POST /api/v1/admin/scrape/jobs/{job_id}/cancel` | 请求取消运行中的批量任务 | `200`: `{ job }` |
@@ -438,9 +439,10 @@ return M
    - **插件专属设置页（`/console/plugins/:id`，`PluginDetailView.vue`）**：承载该插件的基础信息、允许访问域名、参数表单（支持 `string`/`boolean`/`select`/`secret` 脱敏保留与清空）、保存、启停开关与连通性测试，并由 `router.ts` 的管理员权限守卫统一覆盖所有 `/console/*` 路由（拦截普通用户）。
 2. **游戏库编辑器（`LibraryEditorDialog.vue`）新增「元数据刮削」区块**：
    - 沿用现有可折叠配置区模式，提供：启用开关、插件优先级排序、默认策略（`仅补全缺失` / `全量覆盖`）、首选元数据语言。
-3. **批量刮削入口与任务面板归位（`ConsoleView.vue`、`LibraryScrapeDialog.vue`、`LibraryView.vue`）**：
-   - 在控制台「游戏库管理」页卡片与 `LibraryView.vue` 管理操作菜单中提供「刮削元数据」入口，点击弹出确认弹窗（选择 `仅补全缺失` 或 `全量覆盖`）。
-   - **批量刮削任务面板**归位至控制台「游戏库管理」（`/console?tab=libraries#scrape-jobs`）卡片网格下方，展示运行中/最近完成的任务进度条、统计计数（成功/跳过/未匹配/失败）、取消按钮及可展开的明细列表；`LibraryScrapeDialog.vue` 启动后或遇到 `409` 冲突提示时跳转目标同步指向该位置。
+3. **统一扫描游戏库入口与卡片内嵌进度（`ConsoleView.vue`、`LibraryScrapeDialog.vue`、`LibraryView.vue`）**：
+   - 参考 Jellyfin，游戏库管理卡片（主按钮与右上角菜单）及 `LibraryView.vue` 操作栏均统一为单一「扫描游戏库」/「扫描此库」入口，不再拆分“扫描”和“刮削”两个按钮。
+   - 点击弹出统一扫描弹窗（`LibraryScrapeDialog.vue`），提供三档颗粒度：`incremental`（增量扫描，扫描新增并补全未刮削游戏，默认）、`fill_missing`（补全缺失元数据，扫描目录并补全全库缺失项）、`replace_all`（全量刷新元数据，覆盖全库元数据与封面但保留本地 `launch`/`proton`）。未启用刮削时仍允许执行目录扫描并明确提示。
+   - **刮削进度直接内嵌在对应游戏库卡片上**：活跃任务在封面底部叠加细进度条、禁用该库重复触发按钮并显示实时计数；卡片内同步展示状态标题、进度条、统计计数（成功/跳过/未匹配/失败）、取消按钮及可折叠明细列表。
 4. **单游戏刮削弹窗（`GameScrapeDialog.vue`）**：
    - 从 `GameDetailView.vue` 与 `GameManageDrawer.vue` 均可一键打开「在线刮削」。
    - 加载库配置后自动聚合搜索。可修改游戏名或输入 Steam AppID、VNDB ID 重搜，使用「全部」和来源 Chip 即时筛选 Jellyfin 式 2:3 海报墙。
