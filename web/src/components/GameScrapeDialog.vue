@@ -170,6 +170,7 @@ async function apply(candidate?: ScrapeCandidate) {
         </ul>
       </div>
       <template v-if="searchResult">
+        <p class="muted small">检索词：{{ searchResult.query }}</p>
         <p v-if="searchResult.errors.length" class="notice scrape-source-notice small" role="status">
           {{ searchResult.errors.map(source => source.plugin_name).join('、') }} 暂不可用。
         </p>
@@ -188,6 +189,7 @@ async function apply(candidate?: ScrapeCandidate) {
                 <span class="scrape-source-badge">{{ candidate.plugin_name }}</span>
               </span>
               <span class="scrape-card-details">
+                <span v-if="candidate.is_current" class="scrape-current-badge">当前绑定</span>
                 <strong class="scrape-card-title">{{ candidate.title }}</strong>
                 <span v-if="candidate.year || candidate.subtitle" class="scrape-card-meta muted small">
                   {{ [candidate.year, candidate.subtitle].filter(Boolean).join(' · ') }}
@@ -315,6 +317,14 @@ async function apply(candidate?: ScrapeCandidate) {
   font-size: 12px;
 }
 .scrape-card-details { display: grid; gap: 4px; padding: 8px 10px 10px; }
+.scrape-current-badge {
+  justify-self: start;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--accent-subtle);
+  color: var(--text-primary);
+  font-size: 12px;
+}
 .scrape-card-title {
   display: -webkit-box;
   -webkit-box-orient: vertical;

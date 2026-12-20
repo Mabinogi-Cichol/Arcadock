@@ -158,6 +158,9 @@ export interface ScrapeCandidate {
   thumb_url: string | null
   year: string | null
   confidence: number | null
+  is_current?: boolean
+  developers?: string[]
+  publishers?: string[]
 }
 export interface ScrapeApplyResult {
   game: Detail
