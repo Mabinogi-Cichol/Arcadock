@@ -20,7 +20,24 @@
     3. 合并为单一完整迭代方案并落盘。
   - 从 `main` 切出特性分支 `feature/web-ux-and-routing-polish`，清理临时目录 `web/web/`，落盘 `design.md`、`progress.md` 并更新 `docs/features/README.md` 索引。
 - **待办里程碑**：
-  - [ ] **P1**：后端数据模型与 API（SQLite v2 迁移、用户偏好与语言继承、插件双语言回退、库 Slug、异步 `rescan`）
+  - [x] **P1**：后端数据模型与 API（SQLite v2 迁移、用户偏好与语言继承、插件双语言回退、库 Slug、异步 `rescan`）
   - [ ] **P2**：前端个人设置页（`/settings`）、双语言标准 `<select>` 与可读 Slug 路由重构
   - [ ] **P3**：异步扫描弹窗自动关闭、全局任务轮询、Banner 进度条、悬浮进度胶囊、控制台 Jellyfin 圆形角标进度与标签折叠筛选
   - [ ] **P4**：Fluent 控件统一（Toggle Switch / `<select>` / 弹窗规范）、视觉与响应式缺陷修复（搜索框、6245px 溢出、移动端布局等）及 `/web-ui-verify` 全量回归验收
+
+---
+
+## 2026-12-23：P1 后端数据模型与 API 完工
+
+- **Codex 会话**：`gpt-6.2-sol` / `thread_id: 01a29eda-564c-7342-8339-4cde1af99809`
+- **已完成**（12 个文件，均在 `core/src/` 与 `plugins/{steam,vndb}/main.lua` 边界内）：
+  - `db.rs`、`auth.rs`：SQLite `SCHEMA_VERSION` 升至 2，幂等迁移存量 v1 库（`users.preferences_json`、`libraries.slug` 及唯一索引），新增 `UserPreferences` 持久化与管理员偏好查询。
+  - `config.rs`、`catalog.rs`、`main.rs`：统一标准语言码归一化（兼容 `schinese`/`tchinese`/`english`/`japanese`/`koreana`），支持可继承双语言配置（库级 → 当前用户 → 首个启用管理员 → 系统兜底），实现库可读 `slug` 生成、校验与冲突后缀处理。
+  - `api.rs`、`plugin/jobs.rs`：新增 `PUT /api/v1/auth/preferences` 并在 auth 响应返回 `preferences`；单库查询与管理路由兼容 `slug` 与旧 `id`；`POST /api/v1/admin/libraries/{id}/rescan` 异步化立即返回 `202 Accepted`，同库并发重复触发返回 `409 Conflict`，库详情暴露 `scanning` 状态。
+  - `plugin/mod.rs`、`plugin/runtime.rs`、`plugin/writer.rs`、`plugins/steam/main.lua`、`plugins/vndb/main.lua`：`PluginContext` 保留 `language` 向后兼容并新增 `fallback_language`、`languages`；Steam 缺失字段按需补发第二语言请求补齐，VNDB 按 `ctx.languages` 顺序选标题。
+- **验证结果**：
+  - `cargo fmt --all -- --check`：通过
+  - `cargo clippy --all-targets -- -D warnings`：通过
+  - `cargo test`：**156 项通过，0 失败**
+  - 本机 HTTP 冒烟验证：偏好保存与重启恢复、按 `id` / `slug` 查询同一库、`rescan` 返回 `202` 与后台扫描落库重启可读均通过。
+- **前端联动待接续（P2/P3）**：`LibraryEditorDialog` 仍对可空 `language` 直接调用 `.trim()`，扫描弹窗仍按旧同步响应解析，将分别在 P2 与 P3 阶段完成适配。
