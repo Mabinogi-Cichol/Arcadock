@@ -1,8 +1,8 @@
 local M = {}
 local api = "https://api.vndb.org/kana/"
-local search_fields = "id,title,alttitle,released,titles{lang,title,official,main},image{url,sexual,violence}"
+local search_fields = "id,title,alttitle,released,titles{lang,title,official,main},image{url,sexual,violence},developers{name,original}"
 local detail_fields = search_fields
-  .. ",description,developers{name,original},tags{name,rating,spoiler},screenshots{url,sexual,violence,thumbnail,dims}"
+  .. ",description,tags{name,rating,spoiler},screenshots{url,sexual,violence,thumbnail,dims}"
 
 local function normalized_id(input)
   local digits = input and input:match("^v?(%d+)$")
@@ -23,6 +23,13 @@ end
 
 local function nonempty(value)
   if type(value) == "string" and value:match("%S") then return value end
+end
+
+local function add_name(names, seen, value)
+  if nonempty(value) and not seen[value] then
+    seen[value] = true
+    names[#names + 1] = value
+  end
 end
 
 local function localized_title(row, preferred)
@@ -54,21 +61,22 @@ function M.search(ctx, term)
     local released = nonempty(row.released)
     local year = released and released:match("^%d%d%d%d")
     local original = nonempty(row.alttitle) or row.title
+    local developers, seen_developers = {}, {}
+    for _, developer in ipairs(row.developers or {}) do
+      add_name(developers, seen_developers, developer.name)
+      add_name(developers, seen_developers, developer.original)
+    end
     local subtitle = {}
     if year then subtitle[#subtitle + 1] = year end
+    if developers[1] then subtitle[#subtitle + 1] = developers[1] end
     if original ~= title then subtitle[#subtitle + 1] = original end
     local aliases, seen = {}, {}
-    local function add_alias(value)
-      if nonempty(value) and not seen[value] then
-        seen[value] = true
-        aliases[#aliases + 1] = value
-      end
-    end
-    add_alias(row.title)
-    add_alias(row.alttitle)
-    for _, entry in ipairs(row.titles or {}) do add_alias(entry.title) end
+    add_name(aliases, seen, row.title)
+    add_name(aliases, seen, row.alttitle)
+    for _, entry in ipairs(row.titles or {}) do add_name(aliases, seen, entry.title) end
     results[#results + 1] = {
       id = row.id, title = title, aliases = aliases, year = year,
+      developers = #developers > 0 and developers or nil,
       subtitle = #subtitle > 0 and table.concat(subtitle, " · ") or nil,
       thumb_url = allowed_image(ctx, row.image) and row.image.url or nil,
       confidence = id and 1 or nil,

@@ -48,7 +48,10 @@ pub(super) fn title_letters(title: &str) -> usize {
         .count()
 }
 
-fn edge_block_end(mut chars: impl Iterator<Item = (usize, char)>, reverse: bool) -> Option<usize> {
+pub(super) fn edge_block_end(
+    mut chars: impl Iterator<Item = (usize, char)>,
+    reverse: bool,
+) -> Option<usize> {
     let brackets = |ch| match ch {
         '(' | ')' => Some(('(', ')')),
         '[' | ']' => Some(('[', ']')),
@@ -233,12 +236,22 @@ fn merge_meta(
         local.steam.tags = tags;
         updated.push("steam.tags".into());
     }
+    let id_count = local.external_ids.len();
+    if replace {
+        local.external_ids.retain(|key, _| key == external_id_key);
+    }
+    let removed_ids = local.external_ids.len() != id_count;
+    if removed_ids {
+        updated.push("external_ids".into());
+    }
     let id = local.external_ids.get(external_id_key);
     if (replace || id.is_none()) && id != Some(&external_id) {
         local
             .external_ids
             .insert(external_id_key.into(), external_id);
-        updated.push(format!("external_ids.{external_id_key}"));
+        if !removed_ids {
+            updated.push(format!("external_ids.{external_id_key}"));
+        }
     }
     local
 }
@@ -694,6 +707,9 @@ mod tests {
         assert_eq!(fill.game.version.as_deref(), Some("1.2"));
         assert_eq!(fill.game.steam.tags, ["Local tag"]);
         assert_eq!(fill.game.external_ids["steam"], "10");
+        assert_eq!(fill.game.external_ids["vndb"], "v17");
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        assert_eq!(disk["external_ids"], json!({"steam":"10","vndb":"v17"}));
         assert_eq!(fs::read(assets.join("cover_p.png")).unwrap(), b"old cover");
 
         let replace = merge_and_write_meta(
@@ -714,7 +730,10 @@ mod tests {
         assert_eq!(replace.game.launch, fill.game.launch);
         assert_eq!(replace.game.steam.proton, fill.game.steam.proton);
         assert_eq!(replace.game.external_ids["steam"], "20");
-        assert_eq!(replace.game.external_ids["vndb"], "v17");
+        assert!(!replace.game.external_ids.contains_key("vndb"));
+        assert!(replace.updated_fields.contains(&"external_ids".into()));
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        assert_eq!(disk["external_ids"], json!({"steam":"20"}));
         assert!(!assets.join("cover_p.png").exists());
         assert_eq!(
             fs::read(assets.join("cover_p.jpg")).unwrap(),

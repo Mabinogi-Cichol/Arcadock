@@ -65,6 +65,7 @@ pub struct AggregatedSearchCandidate {
     pub candidate: SearchCandidate,
     pub plugin_id: String,
     pub plugin_name: String,
+    pub is_current: bool,
 }
 
 #[derive(Serialize)]
@@ -105,14 +106,18 @@ impl LoadedPlugin {
     fn tag_candidates(
         &self,
         candidates: Vec<SearchCandidate>,
-    ) -> impl Iterator<Item = AggregatedSearchCandidate> + '_ {
+        game: &GameRecord,
+    ) -> Vec<AggregatedSearchCandidate> {
+        let current = game.external_ids.get(&self.manifest.external_id_key);
         candidates
             .into_iter()
             .map(|candidate| AggregatedSearchCandidate {
+                is_current: current == Some(&candidate.id),
                 candidate,
                 plugin_id: self.manifest.id.clone(),
                 plugin_name: self.manifest.name.clone(),
             })
+            .collect()
     }
 }
 
@@ -598,22 +603,11 @@ impl ScraperManager {
         query: Option<&str>,
     ) -> Result<AggregatedSearchResult, String> {
         let game = self.game(item_id)?;
-        let query = query
-            .map(str::trim)
-            .filter(|query| !query.is_empty())
-            .map_or_else(
-                || {
-                    build_search_queries(&game.folder_name)
-                        .into_iter()
-                        .next()
-                        .unwrap_or_default()
-                },
-                str::to_owned,
-            );
+        let query = interactive_query(&game, query);
+        let external_ids = interactive_external_ids(&game, &query);
         let registry = self.registry();
         let plugin = registry.plugin(id)?;
-        let (runtime, ctx) =
-            self.invocation(&registry, plugin, language, game.external_ids, true)?;
+        let (runtime, ctx) = self.invocation(&registry, plugin, language, external_ids, true)?;
         let candidates = if query.is_empty()
             && !ctx
                 .external_ids
@@ -625,7 +619,7 @@ impl ScraperManager {
         };
         Ok(AggregatedSearchResult {
             query,
-            candidates: plugin.tag_candidates(candidates).collect(),
+            candidates: plugin.tag_candidates(candidates, &game),
             errors: Vec::new(),
         })
     }
@@ -637,22 +631,9 @@ impl ScraperManager {
         query: Option<&str>,
     ) -> Result<AggregatedSearchResult, ScrapeError> {
         let game = self.game(item_id)?;
-        let query = query.map(str::trim).filter(|query| !query.is_empty());
-        // An explicit query takes precedence over a previously matched ID.
-        let external_ids = if query.is_some() {
-            BTreeMap::new()
-        } else {
-            game.external_ids
-        };
-        let query = query.map_or_else(
-            || {
-                build_search_queries(&game.folder_name)
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default()
-            },
-            str::to_owned,
-        );
+        let explicit_id = query.and_then(|term| query_id(term.trim())).is_some();
+        let query = interactive_query(&game, query);
+        let external_ids = interactive_external_ids(&game, &query);
         let registry = self.registry();
         let enabled = |plugin: &&Arc<LoadedPlugin>| {
             registry.settings.effective_plugin(&plugin.manifest).enabled
@@ -667,7 +648,7 @@ impl ScraperManager {
             plugins.extend(registry.plugins.values().filter(enabled));
         }
 
-        let result = tokio::task::LocalSet::new()
+        let mut result = tokio::task::LocalSet::new()
             .run_until(async {
                 let searches: Vec<_> = plugins
                     .into_iter()
@@ -704,9 +685,9 @@ impl ScraperManager {
                         .map_err(|error| error.to_string())
                         .and_then(|result| result)
                     {
-                        Ok(candidates) => {
-                            result.candidates.extend(plugin.tag_candidates(candidates))
-                        }
+                        Ok(candidates) => result
+                            .candidates
+                            .extend(plugin.tag_candidates(candidates, &game)),
                         Err(message) => result.errors.push(PluginSearchError {
                             plugin_id: plugin.manifest.id.clone(),
                             plugin_name: plugin.manifest.name.clone(),
@@ -717,6 +698,23 @@ impl ScraperManager {
                 result
             })
             .await;
+        if !explicit_id {
+            let mut scored: Vec<_> = result
+                .candidates
+                .into_iter()
+                .map(|candidate| {
+                    let (score, _) = effective_score(
+                        &result.query,
+                        &result.query,
+                        &game.category_path,
+                        &candidate.candidate,
+                    );
+                    (score, candidate)
+                })
+                .collect();
+            scored.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+            result.candidates = scored.into_iter().map(|(_, candidate)| candidate).collect();
+        }
         Ok(result)
     }
 
@@ -773,6 +771,7 @@ impl ScraperManager {
     ) -> Result<AutoScrapeResult, ScrapeError> {
         let _guard = self.lock_item(item_id).await;
         let mut game = self.game(item_id)?;
+        let prebound_ids = game.external_ids.clone();
         let queries = build_search_queries(&game.folder_name);
         let mode = mode.unwrap_or(config.default_mode);
         let providers: Vec<_> = plugin_id.map_or_else(
@@ -791,23 +790,34 @@ impl ScraperManager {
             }
             let applied = async {
                 let plugin = registry.plugin(id)?;
-                let (runtime, ctx) = self.invocation(
-                    &registry,
-                    plugin,
-                    &config.language,
-                    game.external_ids.clone(),
-                    true,
-                )?;
-                let matched = if let Some(id) = ctx
-                    .external_ids
+                let bound_id = prebound_ids
                     .get(&plugin.manifest.external_id_key)
-                    .filter(|id| !id.trim().is_empty())
-                {
+                    .filter(|id| !id.trim().is_empty());
+                let already_matched = result.status == AutoScrapeStatus::Succeeded;
+                if bound_id.is_none() && (already_matched || queries.is_empty()) {
+                    return Ok(None);
+                }
+                let mut external_ids = game.external_ids.clone();
+                if let Some(id) = bound_id {
+                    external_ids.insert(plugin.manifest.external_id_key.clone(), id.clone());
+                } else {
+                    external_ids.remove(&plugin.manifest.external_id_key);
+                }
+                let (runtime, ctx) =
+                    self.invocation(&registry, plugin, &config.language, external_ids, true)?;
+                let matched = if let Some(id) = bound_id {
                     id.clone()
                 } else {
                     let mut candidates = Vec::new();
-                    let matched =
-                        search_best(id, &runtime, &ctx, &queries, &mut candidates).await?;
+                    let matched = search_best(
+                        id,
+                        &runtime,
+                        &ctx,
+                        &queries,
+                        &game.category_path,
+                        &mut candidates,
+                    )
+                    .await?;
                     let Some(matched) = matched else {
                         if let Some(candidate) =
                             candidates.iter().max_by(|a, b| a.score.total_cmp(&b.score))
@@ -834,6 +844,12 @@ impl ScraperManager {
                         .map(|slot| slot.as_str().into())
                         .collect(),
                 };
+                // Subsequent providers can only fill slots left by the first match.
+                let mode = if already_matched {
+                    ScrapeMode::FillMissing
+                } else {
+                    mode
+                };
                 let applied = self
                     .apply(item_id, plugin, &runtime, &ctx, &request, mode)
                     .await?;
@@ -845,9 +861,6 @@ impl ScraperManager {
                     result.status = AutoScrapeStatus::Succeeded;
                     game = applied.game.clone();
                     result.applied.push((id.into(), matched, applied));
-                    if mode == ScrapeMode::ReplaceAll {
-                        break;
-                    }
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -873,6 +886,33 @@ struct ScoredCandidate {
     score: f64,
     accepted: bool,
     rejection: Option<&'static str>,
+}
+
+fn interactive_query(game: &GameRecord, query: Option<&str>) -> String {
+    query
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+        .map_or_else(
+            || {
+                build_search_queries(&game.folder_name)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            },
+            str::to_owned,
+        )
+}
+
+fn interactive_external_ids(game: &GameRecord, query: &str) -> BTreeMap<String, String> {
+    if query.is_empty() {
+        game.external_ids
+            .iter()
+            .filter(|(_, id)| !id.trim().is_empty())
+            .map(|(key, id)| (key.clone(), id.clone()))
+            .collect()
+    } else {
+        BTreeMap::new()
+    }
 }
 
 fn normalize_prefix_title(title: &str) -> String {
@@ -1016,23 +1056,86 @@ fn match_rejection(query: &str, score: f64) -> Option<&'static str> {
     }
 }
 
-fn explicit_id_matches(provider: &str, query: &str, id: &str) -> bool {
-    match provider {
-        "vndb" => {
-            query.eq_ignore_ascii_case(id)
-                && id
-                    .strip_prefix('v')
-                    .is_some_and(|digits| digits.bytes().all(|ch| ch.is_ascii_digit()))
-        }
-        "steam" => query
-            .split_once([':', '='])
-            .is_some_and(|(prefix, digits)| {
-                prefix.trim_end().eq_ignore_ascii_case("appid")
-                    && digits.trim() == id
-                    && id.bytes().all(|ch| ch.is_ascii_digit())
-            }),
-        _ => false,
+fn candidate_subtitle_prefix_score(query: &str, candidate_name: &str) -> Option<f64> {
+    let query = normalize_prefix_title(query);
+    let eligible = if query.is_ascii() {
+        query.bytes().filter(u8::is_ascii_alphanumeric).count() >= 5
+    } else {
+        title_letters(&query) >= 3
+    };
+    let candidate = normalize_prefix_title(candidate_name);
+    let tail = candidate.strip_prefix(&query)?.trim_start();
+    if !eligible || !tail.starts_with(['-', ':', '~', '—', '–', '(', '[', '【']) {
+        return None;
     }
+    let subtitle = tail.trim_start_matches(prefix_boundary);
+    (!subtitle.is_empty() && !starts_with_sequel_number(subtitle)).then_some(0.90)
+}
+
+fn creator_context_matches(category_path: &[String], candidate: &SearchCandidate) -> bool {
+    fn normalize(name: &str) -> String {
+        let name = normalize_prefix_title(name);
+        let mut inner = name.as_str();
+        while let Some(end) = writer::edge_block_end(inner.char_indices(), false) {
+            if end != inner.len() {
+                break;
+            }
+            let open = inner.chars().next().unwrap();
+            let close = inner.chars().next_back().unwrap();
+            inner = inner[open.len_utf8()..end - close.len_utf8()].trim();
+        }
+        inner.to_owned()
+    }
+
+    let creators: Vec<_> = candidate
+        .developers
+        .iter()
+        .chain(&candidate.publishers)
+        .map(|name| normalize(name))
+        .collect();
+    category_path.iter().any(|layer| {
+        let layer = normalize(layer);
+        layer
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .take(2)
+            .count()
+            == 2
+            && creators.contains(&layer)
+    })
+}
+
+fn effective_score(
+    query: &str,
+    primary_query: &str,
+    category_path: &[String],
+    candidate: &SearchCandidate,
+) -> (f64, bool) {
+    let title_score = std::iter::once(&candidate.title)
+        .chain(&candidate.aliases)
+        .map(|name| {
+            match_score(query, name)
+                .max(prefix_coverage_score(primary_query, name).unwrap_or(0.0))
+                .max(candidate_subtitle_prefix_score(query, name).unwrap_or(0.0))
+        })
+        .fold(0.0, f64::max);
+    let creator_match = title_score >= 0.65 && creator_context_matches(category_path, candidate);
+    (
+        title_score + if creator_match { 0.25 } else { 0.0 },
+        creator_match,
+    )
+}
+
+fn query_id(query: &str) -> Option<(&'static str, &str)> {
+    let is_digits =
+        |digits: &str| !digits.is_empty() && digits.bytes().all(|ch| ch.is_ascii_digit());
+    if query.strip_prefix(['v', 'V']).is_some_and(is_digits) {
+        return Some(("vndb", query));
+    }
+    let (prefix, digits) = query.split_once([':', '='])?;
+    let digits = digits.trim();
+    (prefix.trim_end().eq_ignore_ascii_case("appid") && is_digits(digits))
+        .then_some(("steam", digits))
 }
 
 async fn search_best(
@@ -1040,6 +1143,7 @@ async fn search_best(
     runtime: &PluginRuntime,
     ctx: &PluginContext,
     queries: &[String],
+    category_path: &[String],
     scored: &mut Vec<ScoredCandidate>,
 ) -> Result<Option<usize>, String> {
     let Some(primary_query) = queries.first() else {
@@ -1048,29 +1152,19 @@ async fn search_best(
     for query in queries {
         let start = scored.len();
         for candidate in runtime.call_search(ctx, query).await? {
-            let similarity = std::iter::once(candidate.title.as_str())
-                .chain(candidate.aliases.iter().map(String::as_str))
-                .map(|name| {
-                    match_score(query, name)
-                        .max(prefix_coverage_score(primary_query, name).unwrap_or(0.0))
-                })
-                .fold(0.0, f64::max);
-            let explicit = explicit_id_matches(provider, query, &candidate.id);
-            let mut rejection = match_rejection(query, similarity);
-            let trusted_confidence = candidate
-                .confidence
-                .filter(|confidence| *confidence >= 0.99);
-            let score = if explicit {
-                rejection = None;
-                1.0
-            } else if let Some(confidence) =
-                trusted_confidence.filter(|_| rejection != Some("short_query"))
-            {
-                rejection = None;
-                similarity.max(confidence.min(1.0))
+            let (mut score, creator_match) =
+                effective_score(query, primary_query, category_path, &candidate);
+            let explicit = query_id(query).is_some_and(|(source, id)| {
+                source == provider && id.eq_ignore_ascii_case(&candidate.id)
+            });
+            let mut rejection = if explicit || creator_match {
+                None
             } else {
-                similarity
+                match_rejection(query, score)
             };
+            if explicit {
+                score = score.max(1.0);
+            }
             if candidate.id.trim().is_empty() || candidate.title.trim().is_empty() {
                 rejection = Some("invalid_candidate");
             }
@@ -1198,7 +1292,7 @@ async fn rejects_short_fuzzy_matches_and_scores_fallback_with_primary_query() {
         &manifest,
         r#"return {search = function(_, query)
             if query == "UKIE" then
-                return {{id = "v1", title = "Yukie", confidence = 1}}
+                return {{id = "v1", title = "Yukie", confidence = 1, developers = {"Studio"}}}
             end
             if query == "妻蜜ねぶり" then
                 return {{id = "v2", title = "Localized title", aliases = {"妻蜜ねぶり～蒸れた柔肌に恋して…～"}}}
@@ -1212,15 +1306,35 @@ async fn rejects_short_fuzzy_matches_and_scores_fallback_with_primary_query() {
     let mut candidates = Vec::new();
     let ctx = PluginContext::default();
     assert_eq!(
-        search_best("vndb", &runtime, &ctx, &["UKIE".into()], &mut candidates)
-            .await
-            .unwrap(),
+        search_best(
+            "vndb",
+            &runtime,
+            &ctx,
+            &["UKIE".into()],
+            &[],
+            &mut candidates
+        )
+        .await
+        .unwrap(),
         None
     );
     assert_eq!(candidates[0].score, 0.8);
     assert_eq!(candidates[0].rejection, Some("short_query"));
+    let matched = search_best(
+        "vndb",
+        &runtime,
+        &ctx,
+        &["UKIE".into()],
+        &["Studio".into()],
+        &mut candidates,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(candidates[matched].score, 1.05);
+    assert!(candidates[matched].accepted);
     let queries = build_search_queries("妻蜜ねぶり～蒸れた柔肌に恋して…～ 任意后缀");
-    let matched = search_best("vndb", &runtime, &ctx, &queries, &mut candidates)
+    let matched = search_best("vndb", &runtime, &ctx, &queries, &[], &mut candidates)
         .await
         .unwrap()
         .unwrap();
@@ -1283,7 +1397,16 @@ pub async fn inspect_scrape(
             for (id, invocation) in &providers {
                 match invocation {
                     Ok((runtime, ctx)) => {
-                        match search_best(id, runtime, ctx, &queries, &mut candidates).await {
+                        match search_best(
+                            id,
+                            runtime,
+                            ctx,
+                            &queries,
+                            &item.category_path,
+                            &mut candidates,
+                        )
+                        .await
+                        {
                             Ok(found) => matched = matched.or(found),
                             Err(error) => errors.push(error),
                         }
@@ -1373,6 +1496,260 @@ mod tests {
             &[],
             Path::new("."),
         )))
+    }
+
+    #[test]
+    fn subtitle_prefix_requires_a_delimiter_a_full_title_and_a_non_sequel() {
+        for name in [
+            "Discipline -The Record of a Crusade-",
+            "ＤＩＳＣＩＰＬＩＮＥ：The Record of a Crusade",
+            "Discipline【The Record of a Crusade】",
+        ] {
+            assert_eq!(
+                candidate_subtitle_prefix_score("Discipline", name),
+                Some(0.90)
+            );
+        }
+        for (query, name) in [
+            ("Discipline", "Discipline LS"),
+            ("Discipline", "Disciplines - A Story"),
+            ("Long Game", "Long Game 2"),
+            ("Long Game", "Long Game II"),
+            ("Long Game", "Long Game - 2"),
+            ("Long Game", "Long Game: (II)"),
+            ("Game", "Game 2"),
+            ("Game", "Game II"),
+            ("Game", "Game: A Story"),
+            ("物語", "物語：異聞"),
+        ] {
+            assert_eq!(candidate_subtitle_prefix_score(query, name), None, "{name}");
+        }
+        assert_eq!(
+            candidate_subtitle_prefix_score("幻想録", "幻想録 ～異聞～"),
+            Some(0.90)
+        );
+    }
+
+    #[test]
+    fn creator_context_normalizes_both_sides_and_requires_a_full_name() {
+        let candidate: SearchCandidate = serde_json::from_value(json!({
+            "id":"v1", "title":"Yukie",
+            "developers":["Empress", "A", "B C"],
+            "publishers":["【 Ｓｏｍｅ　　Ｐｕｂｌｉｓｈｅｒ 】", "（ｅｍｐｒｅｓｓ）"]
+        }))
+        .unwrap();
+        for layer in ["Empress", "［（ｅｍｐｒｅｓｓ）］", "sOmE   pUbLiShEr"] {
+            assert!(creator_context_matches(
+                &["Other".into(), layer.into()],
+                &candidate
+            ));
+        }
+        for layer in ["A", "(Ａ)", "B", "B   ", "Empress Works", "(Empress]"] {
+            assert!(!creator_context_matches(&[layer.into()], &candidate));
+        }
+        assert_eq!(
+            effective_score("UKIE", "UKIE", &["Empress".into()], &candidate),
+            (1.05, true)
+        );
+        assert_eq!(
+            effective_score("Unrelated", "Unrelated", &["Empress".into()], &candidate),
+            (match_score("Unrelated", "Yukie"), false)
+        );
+    }
+
+    async fn context_matching_library(
+        dir: &Path,
+        folder: &str,
+        external_ids: Value,
+    ) -> (ScraperManager, ScraperConfig, String) {
+        use crate::config::{ScanConfig, ScanMode};
+
+        let repo = dir.join("repo");
+        let root = repo.join("Empress").join(folder);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("game.exe"), b"game").unwrap();
+        let data = dir.join("data");
+        let id = crate::catalog::compute_item_id("pc", &root);
+        let meta = data.join("meta").join(&id);
+        fs::create_dir_all(&meta).unwrap();
+        fs::write(
+            meta.join("meta.json"),
+            json!({"schema_version":1,"external_ids":external_ids}).to_string(),
+        )
+        .unwrap();
+        let config = ScraperConfig {
+            providers: vec!["vndb".into(), "steam".into()],
+            ..Default::default()
+        };
+        let library = LibraryConfig {
+            id: "pc".into(),
+            name: "PC".into(),
+            paths: vec![repo],
+            scan: ScanConfig {
+                mode: ScanMode::FixedDepth,
+                depth: Some(2),
+                ..Default::default()
+            },
+            scraper: config.clone(),
+        };
+        let catalog = Arc::new(RwLock::new(crate::catalog::scan(
+            std::slice::from_ref(&library),
+            &data,
+        )));
+        let manager = ScraperManager::load(data, catalog).await.unwrap();
+        manager.seed_test_library(&library);
+        assert_eq!(manager.game(&id).unwrap().category_path, ["Empress"]);
+        (manager, config, id)
+    }
+
+    fn discipline_vndb_mock(options: HttpOptions) -> HttpResponse {
+        let request: Value = serde_json::from_str(&options.body.unwrap()).unwrap();
+        let rows = [
+            json!({"id":"v31935","title":"Discipline","developers":[{"name":"Other"}]}),
+            json!({"id":"v1793","title":"Discipline LS","developers":[{"name":"Empress"}]}),
+            json!({"id":"v114","title":"Discipline -The Record of a Crusade-","developers":[{"name":"Empress"}]}),
+        ];
+        let filters = &request["filters"];
+        let results = if filters[0] == "search" {
+            assert_eq!(filters, &json!(["search", "=", "DISCIPLINE"]));
+            rows.to_vec()
+        } else {
+            assert_eq!(filters[0], "id");
+            vec![rows
+                .into_iter()
+                .find(|row| row["id"] == filters[2])
+                .unwrap()]
+        };
+        response(json!({"results":results}))
+    }
+
+    #[tokio::test]
+    async fn interactive_search_ranks_with_context_and_keeps_current_bindings_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, config, id) = context_matching_library(
+            dir.path(),
+            "DISCIPLINE",
+            json!({"vndb":"v31935","steam":"9"}),
+        )
+        .await;
+        *manager.mock.lock().unwrap() = Some(|_, url, options| {
+            if url == "https://api.vndb.org/kana/vn" {
+                return Ok(discipline_vndb_mock(options));
+            }
+            assert!(url.ends_with("/storesearch/"));
+            assert_eq!(options.query["term"], "DISCIPLINE");
+            Ok(response(json!({"items":[
+                {"type":"app","id":9,"name":"Discipline"},
+                {"type":"app","id":8,"name":"Discipline"}
+            ]})))
+        });
+        let result = manager.search_game_all(&id, &config, None).await.unwrap();
+        assert!(result.errors.is_empty());
+        assert_eq!(result.query, "DISCIPLINE");
+        assert_eq!(
+            result
+                .candidates
+                .iter()
+                .map(|entry| (entry.candidate.id.as_str(), entry.is_current))
+                .collect::<Vec<_>>(),
+            [
+                ("v114", false),
+                ("v1793", false),
+                ("v31935", true),
+                ("9", true),
+                ("8", false)
+            ]
+        );
+        for (entry, expected) in result
+            .candidates
+            .iter()
+            .zip([1.15, 1.0833333333333333, 1.0])
+        {
+            let (score, _) = effective_score(
+                "DISCIPLINE",
+                "DISCIPLINE",
+                &["Empress".into()],
+                &entry.candidate,
+            );
+            assert!((score - expected).abs() < 1e-9);
+        }
+        let single = manager
+            .search_game(&id, "vndb", &config.language, None)
+            .await
+            .unwrap();
+        assert_eq!(single.candidates.len(), 3);
+        assert!(single.candidates[0].is_current);
+        let explicit = manager
+            .search_game(&id, "vndb", &config.language, Some(" V114 "))
+            .await
+            .unwrap();
+        assert_eq!(explicit.candidates.len(), 1);
+        assert_eq!(explicit.candidates[0].candidate.id, "v114");
+        assert!(!explicit.candidates[0].is_current);
+
+        let hash = tempfile::tempdir().unwrap();
+        let (manager, config, id) = context_matching_library(
+            hash.path(),
+            "abcdef0123456789abcdef0123456789",
+            json!({"vndb":"v114","steam":" "}),
+        )
+        .await;
+        *manager.mock.lock().unwrap() = Some(|_, url, options| {
+            assert_eq!(url, "https://api.vndb.org/kana/vn");
+            Ok(discipline_vndb_mock(options))
+        });
+        let result = manager.search_game_all(&id, &config, None).await.unwrap();
+        assert!(result.errors.is_empty());
+        assert!(result.query.is_empty());
+        assert_eq!(result.candidates.len(), 1);
+        assert!(result.candidates[0].is_current);
+    }
+
+    #[tokio::test]
+    async fn auto_scrape_only_uses_prebound_providers_after_a_match() {
+        for (ids, mode, count) in [
+            (json!({}), ScrapeMode::FillMissing, 1),
+            (json!({"steam":" "}), ScrapeMode::FillMissing, 1),
+            (json!({"steam":"9"}), ScrapeMode::FillMissing, 2),
+            (json!({"steam":"9"}), ScrapeMode::ReplaceAll, 2),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (manager, config, id) =
+                context_matching_library(dir.path(), "DISCIPLINE", ids).await;
+            *manager.mock.lock().unwrap() = Some(|_, url, options| {
+                if url == "https://api.vndb.org/kana/vn" {
+                    return Ok(discipline_vndb_mock(options));
+                }
+                if url.ends_with("/appdetails") {
+                    assert_eq!(options.query["appids"], "9");
+                    return Ok(response(json!({"9":{"success":true,"data":{
+                        "name":"Other title","short_description":"Supplemental summary"
+                    }}})));
+                }
+                assert!(url.starts_with("https://shared.akamai.steamstatic.com/"));
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: Default::default(),
+                    body: b"\xff\xd8\xff\xe0JPEG".to_vec(),
+                })
+            });
+            let result = manager
+                .auto_scrape_game(&id, &config, None, Some(mode))
+                .await
+                .unwrap();
+            assert_eq!(result.status, AutoScrapeStatus::Succeeded);
+            assert!(result.warnings.is_empty());
+            assert_eq!(result.applied.len(), count);
+            assert_eq!(result.applied[0].1, "v114");
+            let game = manager.game(&id).unwrap();
+            assert_eq!(game.title, "Discipline -The Record of a Crusade-");
+            assert_eq!(game.external_ids["vndb"], "v114");
+            if count == 2 {
+                assert_eq!(result.applied[1].1, "9");
+                assert_eq!(game.external_ids["steam"], "9");
+                assert_eq!(game.summary.as_deref(), Some("Supplemental summary"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -1480,7 +1857,10 @@ mod tests {
                 end
             }
         "#).unwrap();
-        let config = ScraperConfig::default();
+        let config = ScraperConfig {
+            providers: vec!["steam".into()],
+            ..Default::default()
+        };
         let library = LibraryConfig {
             id: "pc".into(),
             name: "PC".into(),
@@ -1777,6 +2157,10 @@ mod tests {
             ));
             assert_eq!(request["sort"], "searchrank");
             assert_eq!(request["results"], 10);
+            assert!(request["fields"]
+                .as_str()
+                .unwrap()
+                .contains("developers{name,original}"));
         } else {
             assert_eq!(request["filters"], json!(["id", "=", "v17"]));
             assert_eq!(request["results"], 1);
@@ -1787,6 +2171,7 @@ mod tests {
                 {"lang":"ja", "title":"エバーセブンティーン", "main":true},
                 {"lang":"zh-Hant", "title":"非官方"},
                 {"lang":"zh-Hant", "title":"時空輪迴", "official":true}],
+            "developers":[{"name":"KID","original":"キッド"},{"name":"KID","original":" "},{"original":"MAGES."}],
             "image":{"url":"https://t.vndb.org/cover","sexual":1,"violence":0}
         });
         if request["fields"].as_str().unwrap().contains("description") {
@@ -1829,13 +2214,15 @@ mod tests {
         let found = runtime.call_search(&ctx, "Ever17").await.unwrap();
         assert_eq!(found[0].id, "v17");
         assert_eq!(found[0].title, "時空輪迴");
+        assert_eq!(found[0].developers, ["KID", "キッド", "MAGES."]);
+        assert!(found[0].publishers.is_empty());
         assert_eq!(
             found[0].aliases,
             ["Ever17", "エバーセブンティーン", "非官方", "時空輪迴"]
         );
         assert_eq!(
             found[0].subtitle.as_deref(),
-            Some("2002 · エバーセブンティーン")
+            Some("2002 · KID · エバーセブンティーン")
         );
         assert!(found[0].thumb_url.is_none());
         let numeric = runtime.call_search(&ctx, "011603").await.unwrap();
