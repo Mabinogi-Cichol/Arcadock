@@ -84,6 +84,33 @@ impl LibraryAccess {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserPreferences {
+    pub theme: Theme,
+    pub metadata_language: String,
+    pub metadata_fallback_language: String,
+}
+
+impl Default for UserPreferences {
+    fn default() -> Self {
+        Self {
+            theme: Theme::System,
+            metadata_language: crate::config::DEFAULT_METADATA_LANGUAGE.into(),
+            metadata_fallback_language: crate::config::DEFAULT_METADATA_FALLBACK_LANGUAGE.into(),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRecord {
     pub id: String,
@@ -94,6 +121,8 @@ pub struct UserRecord {
     pub disabled: bool,
     pub password_hash: String,
     pub library_access: LibraryAccess,
+    #[serde(default)]
+    pub preferences: UserPreferences,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -122,6 +151,7 @@ pub struct UserDto {
     pub role: UserRole,
     pub disabled: bool,
     pub library_access: LibraryAccess,
+    pub preferences: UserPreferences,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -135,6 +165,7 @@ impl From<&UserRecord> for UserDto {
             role: user.role,
             disabled: user.disabled,
             library_access: user.library_access.clone(),
+            preferences: user.preferences.clone(),
             created_at: user.created_at.clone(),
             updated_at: user.updated_at.clone(),
         }
@@ -149,6 +180,7 @@ pub struct AdminUserDto {
     pub role: UserRole,
     pub disabled: bool,
     pub library_access: LibraryAccess,
+    pub preferences: UserPreferences,
     pub created_at: String,
     pub updated_at: String,
     pub active_session_count: usize,
@@ -163,6 +195,7 @@ impl AdminUserDto {
             role: user.role,
             disabled: user.disabled,
             library_access: user.library_access.clone(),
+            preferences: user.preferences.clone(),
             created_at: user.created_at.clone(),
             updated_at: user.updated_at.clone(),
             active_session_count,
@@ -407,6 +440,42 @@ impl AuthStore {
         !guard.users.is_empty()
     }
 
+    pub fn primary_admin_preferences(&self) -> Option<UserPreferences> {
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .users
+            .iter()
+            .find(|user| user.role == UserRole::Admin && !user.disabled)
+            .map(|user| user.preferences.clone())
+    }
+
+    pub async fn update_preferences(
+        &self,
+        id: &str,
+        preferences: UserPreferences,
+    ) -> Result<UserDto, AuthError> {
+        let write_guard = self.write_lock.clone().lock_owned().await;
+        let mut users = self
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .users
+            .clone();
+        let user = users
+            .iter_mut()
+            .find(|user| user.id == id)
+            .ok_or(AuthError::UserNotFound)?;
+        if user.disabled {
+            return Err(AuthError::UserDisabled);
+        }
+        user.preferences = preferences;
+        user.updated_at = format_utc(SystemTime::now());
+        let updated = UserDto::from(&*user);
+        self.persist(write_guard, Some(users), None).await?;
+        Ok(updated)
+    }
+
     pub async fn setup_first_admin(
         &self,
         username: &str,
@@ -437,6 +506,7 @@ impl AuthStore {
             disabled: false,
             password_hash,
             library_access: LibraryAccess::all(),
+            preferences: UserPreferences::default(),
             created_at: now.clone(),
             updated_at: now.clone(),
         };
@@ -753,6 +823,7 @@ impl AuthStore {
             disabled: input.disabled,
             password_hash,
             library_access,
+            preferences: UserPreferences::default(),
             created_at: now.clone(),
             updated_at: now,
         };

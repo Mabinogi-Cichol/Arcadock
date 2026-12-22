@@ -86,7 +86,7 @@ impl LoadedPlugin {
     fn invocation(
         &self,
         settings: &PluginSettings,
-        language: &str,
+        config: &ScraperConfig,
         external_ids: BTreeMap<String, String>,
         require_enabled: bool,
     ) -> Result<(PluginRuntime, PluginContext), String> {
@@ -95,8 +95,11 @@ impl LoadedPlugin {
             return Err(format!("plugin {:?} is disabled", self.manifest.id));
         }
         let runtime = PluginRuntime::new(&self.manifest, self.script.clone(), settings.network())?;
+        let languages = config.languages();
         let ctx = PluginContext {
-            language: language.into(),
+            language: languages[0].clone(),
+            fallback_language: languages.get(1).cloned(),
+            languages,
             settings: entry.values,
             external_ids,
         };
@@ -549,12 +552,12 @@ impl ScraperManager {
         &self,
         registry: &PluginRegistry,
         plugin: &LoadedPlugin,
-        language: &str,
+        config: &ScraperConfig,
         external_ids: BTreeMap<String, String>,
         require_enabled: bool,
     ) -> Result<(PluginRuntime, PluginContext), String> {
         let (runtime, ctx) =
-            plugin.invocation(&registry.settings, language, external_ids, require_enabled)?;
+            plugin.invocation(&registry.settings, config, external_ids, require_enabled)?;
         #[cfg(test)]
         let runtime = {
             let mut runtime = runtime;
@@ -580,12 +583,16 @@ impl ScraperManager {
         lock.lock_owned().await
     }
 
-    pub async fn test_plugin(&self, id: &str, language: &str) -> Result<PluginTestResult, String> {
+    pub async fn test_plugin(
+        &self,
+        id: &str,
+        config: &ScraperConfig,
+    ) -> Result<PluginTestResult, String> {
         let registry = self.registry();
         let (runtime, ctx) = self.invocation(
             &registry,
             registry.plugin(id)?,
-            language,
+            config,
             BTreeMap::new(),
             false,
         )?;
@@ -599,7 +606,7 @@ impl ScraperManager {
         &self,
         item_id: &str,
         id: &str,
-        language: &str,
+        config: &ScraperConfig,
         query: Option<&str>,
     ) -> Result<AggregatedSearchResult, String> {
         let game = self.game(item_id)?;
@@ -607,7 +614,7 @@ impl ScraperManager {
         let external_ids = interactive_external_ids(&game, &query);
         let registry = self.registry();
         let plugin = registry.plugin(id)?;
-        let (runtime, ctx) = self.invocation(&registry, plugin, language, external_ids, true)?;
+        let (runtime, ctx) = self.invocation(&registry, plugin, config, external_ids, true)?;
         let candidates = if query.is_empty()
             && !ctx
                 .external_ids
@@ -653,13 +660,8 @@ impl ScraperManager {
                 let searches: Vec<_> = plugins
                     .into_iter()
                     .map(|plugin| {
-                        let invocation = self.invocation(
-                            &registry,
-                            plugin,
-                            &config.language,
-                            external_ids.clone(),
-                            true,
-                        );
+                        let invocation =
+                            self.invocation(&registry, plugin, config, external_ids.clone(), true);
                         let query = query.clone();
                         let external_id_key = plugin.manifest.external_id_key.clone();
                         let task = tokio::task::spawn_local(async move {
@@ -722,7 +724,7 @@ impl ScraperManager {
         &self,
         item_id: &str,
         id: &str,
-        language: &str,
+        config: &ScraperConfig,
         request: &FetchRequest,
         mode: ScrapeMode,
     ) -> Result<ApplyResult, String> {
@@ -730,8 +732,7 @@ impl ScraperManager {
         let game = self.game(item_id)?;
         let registry = self.registry();
         let plugin = registry.plugin(id)?;
-        let (runtime, ctx) =
-            self.invocation(&registry, plugin, language, game.external_ids, true)?;
+        let (runtime, ctx) = self.invocation(&registry, plugin, config, game.external_ids, true)?;
         self.apply(item_id, plugin, &runtime, &ctx, request, mode)
             .await
             .map_err(|error| error.message)
@@ -804,7 +805,7 @@ impl ScraperManager {
                     external_ids.remove(&plugin.manifest.external_id_key);
                 }
                 let (runtime, ctx) =
-                    self.invocation(&registry, plugin, &config.language, external_ids, true)?;
+                    self.invocation(&registry, plugin, config, external_ids, true)?;
                 let matched = if let Some(id) = bound_id {
                     id.clone()
                 } else {
@@ -1364,12 +1365,7 @@ pub async fn inspect_scrape(
         .await?;
         for id in &library.scraper.providers {
             let invocation = registry.plugin(id).and_then(|plugin| {
-                plugin.invocation(
-                    &registry.settings,
-                    &library.scraper.language,
-                    BTreeMap::new(),
-                    true,
-                )
+                plugin.invocation(&registry.settings, &library.scraper, BTreeMap::new(), true)
             });
             providers.push((id, invocation));
         }
@@ -1582,6 +1578,7 @@ mod tests {
             ..Default::default()
         };
         let library = LibraryConfig {
+            slug: None,
             id: "pc".into(),
             name: "PC".into(),
             paths: vec![repo],
@@ -1674,13 +1671,13 @@ mod tests {
             assert!((score - expected).abs() < 1e-9);
         }
         let single = manager
-            .search_game(&id, "vndb", &config.language, None)
+            .search_game(&id, "vndb", &config, None)
             .await
             .unwrap();
         assert_eq!(single.candidates.len(), 3);
         assert!(single.candidates[0].is_current);
         let explicit = manager
-            .search_game(&id, "vndb", &config.language, Some(" V114 "))
+            .search_game(&id, "vndb", &config, Some(" V114 "))
             .await
             .unwrap();
         assert_eq!(explicit.candidates.len(), 1);
@@ -1862,6 +1859,7 @@ mod tests {
             ..Default::default()
         };
         let library = LibraryConfig {
+            slug: None,
             id: "pc".into(),
             name: "PC".into(),
             paths: vec![repo],
@@ -2067,7 +2065,7 @@ mod tests {
             .invocation(
                 &registry,
                 registry.plugin("steam").unwrap(),
-                "schinese",
+                &ScraperConfig::default(),
                 BTreeMap::new(),
                 true,
             )
@@ -2138,6 +2136,81 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn steam_requests_fallback_only_for_missing_localized_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ScraperManager::load(dir.path().into(), manager_catalog())
+            .await
+            .unwrap();
+        let registry = manager.registry();
+        let mut config = ScraperConfig {
+            language: Some("tchinese".into()),
+            fallback_language: Some("english".into()),
+            ..Default::default()
+        };
+        let invoke = |config: &ScraperConfig| {
+            manager
+                .invocation(
+                    &registry,
+                    registry.plugin("steam").unwrap(),
+                    config,
+                    BTreeMap::new(),
+                    true,
+                )
+                .unwrap()
+        };
+        let (mut runtime, ctx) = invoke(&config);
+        assert_eq!(ctx.language, "zh-Hant");
+        assert_eq!(ctx.fallback_language.as_deref(), Some("en"));
+        assert_eq!(ctx.languages, ["zh-Hant", "en"]);
+        runtime.http.mock = Some(|method, url, options| {
+            assert_eq!(method, "GET");
+            assert!(url.ends_with("/appdetails"));
+            let id = options.query["appids"].as_str().unwrap();
+            let language = options.query["l"].as_str().unwrap();
+            let data = match (id, language) {
+                ("20", "tchinese") => {
+                    json!({"name":"中文標題", "genres":[{"description":"Primary"}]})
+                }
+                ("20", "english") => {
+                    json!({"name":"English title","short_description":"Fallback summary","genres":[{"description":"Fallback"}]})
+                }
+                ("21", "tchinese") => json!({"name":" ", "about_the_game":"原文簡介"}),
+                ("21", "english") => {
+                    json!({"name":"Fallback title","short_description":"English summary"})
+                }
+                ("22", "tchinese") => {
+                    json!({"name":"完整","about_the_game":"原文","short_description":"簡介"})
+                }
+                _ => panic!("unexpected Steam request appid={id} l={language}"),
+            };
+            Ok(response(json!({ (id): {"success":true,"data":data} })))
+        });
+        let fetch = |id: &str| FetchRequest {
+            id: id.into(),
+            want_artwork: false,
+            slots: vec![],
+        };
+        let payload = runtime.call_fetch(&ctx, &fetch("20")).await.unwrap();
+        assert_eq!(payload.metadata.title.as_deref(), Some("中文標題"));
+        assert_eq!(
+            payload.metadata.summary.as_deref(),
+            Some("Fallback summary")
+        );
+        assert_eq!(payload.metadata.tags, ["Primary"]);
+        let payload = runtime.call_fetch(&ctx, &fetch("21")).await.unwrap();
+        assert_eq!(payload.metadata.title.as_deref(), Some("Fallback title"));
+        assert_eq!(payload.metadata.summary.as_deref(), Some("原文簡介"));
+        let payload = runtime.call_fetch(&ctx, &fetch("22")).await.unwrap();
+        assert_eq!(payload.metadata.summary.as_deref(), Some("簡介"));
+
+        config.fallback_language = Some("".into());
+        let (_, ctx) = invoke(&config);
+        let payload = runtime.call_fetch(&ctx, &fetch("21")).await.unwrap();
+        assert_eq!(payload.metadata.title, None);
+        assert_eq!(payload.metadata.summary.as_deref(), Some("原文簡介"));
+    }
+
     fn vndb_mock(
         method: &str,
         url: &str,
@@ -2203,7 +2276,7 @@ mod tests {
             .invocation(
                 &registry,
                 registry.plugin("vndb").unwrap(),
-                "schinese",
+                &ScraperConfig::default(),
                 BTreeMap::new(),
                 true,
             )
@@ -2211,6 +2284,11 @@ mod tests {
         runtime.http.mock = Some(vndb_mock);
         assert_eq!(ctx.settings["max_sexual_level"], json!("2"));
         ctx.settings.insert("max_sexual_level".into(), json!("0"));
+        assert_eq!(
+            runtime.call_search(&ctx, "Ever17").await.unwrap()[0].title,
+            "Ever17"
+        );
+        ctx.languages = vec!["zh-Hans".into(), "zh-Hant".into(), "en".into()];
         let found = runtime.call_search(&ctx, "Ever17").await.unwrap();
         assert_eq!(found[0].id, "v17");
         assert_eq!(found[0].title, "時空輪迴");
@@ -2228,6 +2306,12 @@ mod tests {
         let numeric = runtime.call_search(&ctx, "011603").await.unwrap();
         assert_eq!(numeric[0].confidence, None);
         ctx.settings.insert("title_lang".into(), json!("en"));
+        ctx.languages = vec!["ko".into(), "ja".into(), "en".into()];
+        assert_eq!(
+            runtime.call_search(&ctx, "v17").await.unwrap()[0].title,
+            "エバーセブンティーン"
+        );
+        ctx.languages = vec!["ko".into(), "en".into()];
         assert_eq!(
             runtime.call_search(&ctx, "v17").await.unwrap()[0].title,
             "Ever17"
@@ -2295,6 +2379,7 @@ async fn scrape_inspection_uses_search_only_without_a_database() {
     )
     .unwrap();
     let library = LibraryConfig {
+        slug: None,
         id: "pc".into(),
         name: "PC".into(),
         paths: vec![repo.clone()],

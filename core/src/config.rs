@@ -7,7 +7,7 @@ use std::net::{AddrParseError, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Parser, Default)]
 pub struct CliArgs {
@@ -148,12 +148,40 @@ struct FileConfig {
 #[serde(deny_unknown_fields)]
 pub struct LibraryConfig {
     pub id: String,
+    pub slug: Option<String>,
     pub name: String,
     pub paths: Vec<PathBuf>,
     #[serde(default)]
     pub scan: ScanConfig,
     #[serde(default)]
     pub scraper: ScraperConfig,
+}
+
+impl LibraryConfig {
+    pub fn slug(&self) -> &str {
+        self.slug
+            .as_deref()
+            .filter(|slug| !slug.is_empty())
+            .unwrap_or(&self.id)
+    }
+
+    pub fn matches_key(&self, key: &str) -> bool {
+        self.id == key || self.slug() == key
+    }
+}
+
+pub const DEFAULT_METADATA_LANGUAGE: &str = "zh-Hans";
+pub const DEFAULT_METADATA_FALLBACK_LANGUAGE: &str = "en";
+
+pub fn normalize_language(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "zh-hans" | "schinese" => Some("zh-Hans"),
+        "zh-hant" | "tchinese" => Some("zh-Hant"),
+        "en" | "english" => Some("en"),
+        "ja" | "japanese" => Some("ja"),
+        "ko" | "koreana" => Some("ko"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -170,7 +198,17 @@ pub struct ScraperConfig {
     pub enabled: bool,
     pub providers: Vec<String>,
     pub default_mode: ScrapeMode,
-    pub language: String,
+    #[serde(deserialize_with = "deserialize_metadata_language")]
+    pub language: Option<String>,
+    #[serde(deserialize_with = "deserialize_metadata_language")]
+    pub fallback_language: Option<String>,
+}
+
+fn deserialize_metadata_language<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .map(|value| normalize_language(&value).map_or(value, str::to_owned)))
 }
 
 impl Default for ScraperConfig {
@@ -179,8 +217,35 @@ impl Default for ScraperConfig {
             enabled: true,
             providers: vec!["steam".into(), "vndb".into()],
             default_mode: ScrapeMode::FillMissing,
-            language: "schinese".into(),
+            language: None,
+            fallback_language: None,
         }
+    }
+}
+
+impl ScraperConfig {
+    pub fn inherit_languages(&mut self, language: &str, fallback: &str) {
+        self.language.get_or_insert_with(|| language.into());
+        self.fallback_language
+            .get_or_insert_with(|| fallback.into());
+    }
+
+    pub fn languages(&self) -> Vec<String> {
+        let primary = self
+            .language
+            .as_deref()
+            .unwrap_or(DEFAULT_METADATA_LANGUAGE);
+        let primary = normalize_language(primary).unwrap_or(primary);
+        let fallback = self
+            .fallback_language
+            .as_deref()
+            .unwrap_or(DEFAULT_METADATA_FALLBACK_LANGUAGE);
+        let mut languages = vec![primary.to_owned()];
+        if let Some(fallback) = normalize_language(fallback).filter(|fallback| *fallback != primary)
+        {
+            languages.push(fallback.to_owned());
+        }
+        languages
     }
 }
 
@@ -263,6 +328,7 @@ pub enum ConfigError {
     MissingLibraries,
     InvalidLibraryId(String),
     DuplicateLibraryId(String),
+    InvalidLibrarySlug(String),
     EmptyLibraryName(String),
     EmptyLibraryPaths(String),
     BlankLibraryPath(String),
@@ -288,6 +354,9 @@ impl fmt::Display for ConfigError {
             Self::MissingLibraries => write!(f, "at least one library is required"),
             Self::InvalidLibraryId(id) => write!(f, "invalid library ID {id:?}"),
             Self::DuplicateLibraryId(id) => write!(f, "duplicate library ID {id:?}"),
+            Self::InvalidLibrarySlug(slug) => {
+                write!(f, "invalid or conflicting library slug {slug:?}")
+            }
             Self::EmptyLibraryName(id) => write!(f, "library {id:?} has a blank name"),
             Self::EmptyLibraryPaths(id) => write!(f, "library {id:?} has no paths"),
             Self::BlankLibraryPath(id) => write!(f, "library {id:?} has a blank path"),
@@ -396,6 +465,7 @@ impl AppConfig {
 
     pub fn prepare_libraries(&self, libraries: &mut [LibraryConfig]) -> Result<(), ConfigError> {
         validate_libraries(libraries)?;
+        assign_library_slugs(libraries)?;
         for library in libraries {
             for path in &mut library.paths {
                 *path = self.resolve_library_path(path);
@@ -408,6 +478,7 @@ impl AppConfig {
 
 pub(crate) fn single_library(path: &Path) -> LibraryConfig {
     LibraryConfig {
+        slug: None,
         id: "default".into(),
         name: "游戏库".into(),
         paths: vec![path.to_path_buf()],
@@ -452,6 +523,61 @@ pub(crate) fn valid_config_id(value: &str) -> bool {
         && bytes.all(|b| alphanumeric(b) || matches!(b, b'_' | b'-'))
 }
 
+// This static admin route takes precedence over a library path parameter.
+const SCAN_PREVIEW_SLUG: &str = "scan-preview";
+
+pub fn generate_library_slug(name: &str, id: &str, reserved: &HashSet<String>) -> String {
+    let mut base = String::new();
+    let mut separator = false;
+    for ch in name.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            if separator && !base.is_empty() {
+                base.push('-');
+            }
+            base.push(ch);
+            separator = false;
+        } else {
+            separator = true;
+        }
+    }
+    if base.is_empty() {
+        return id.to_owned();
+    }
+    if base != SCAN_PREVIEW_SLUG && (base == id || !reserved.contains(&base)) {
+        return base;
+    }
+    (2..)
+        .map(|suffix| format!("{base}-{suffix}"))
+        .find(|slug| slug == id || !reserved.contains(slug))
+        .expect("finite set of reserved library keys")
+}
+
+pub fn assign_library_slugs(libraries: &mut [LibraryConfig]) -> Result<(), ConfigError> {
+    let mut reserved: HashSet<_> = libraries.iter().map(|library| library.id.clone()).collect();
+    for library in libraries.iter() {
+        if let Some(slug) = library.slug.as_deref() {
+            if (slug == SCAN_PREVIEW_SLUG && slug != library.id)
+                || !slug.starts_with(char::is_alphanumeric)
+                || !slug
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+                || (slug != library.id && !reserved.insert(slug.to_owned()))
+            {
+                return Err(ConfigError::InvalidLibrarySlug(slug.to_owned()));
+            }
+        }
+    }
+    for library in libraries
+        .iter_mut()
+        .filter(|library| library.slug.is_none())
+    {
+        let slug = generate_library_slug(&library.name, &library.id, &reserved);
+        reserved.insert(slug.clone());
+        library.slug = Some(slug);
+    }
+    Ok(())
+}
+
 fn validate_libraries(libraries: &mut [LibraryConfig]) -> Result<(), ConfigError> {
     if libraries.is_empty() {
         return Err(ConfigError::MissingLibraries);
@@ -492,12 +618,22 @@ pub(crate) fn validate_scraper_config(
     if let Some(id) = scraper.providers.iter().find(|id| !valid_config_id(id)) {
         return Err(invalid(format!("invalid provider ID {id:?}")));
     }
-    let language = scraper.language.trim();
-    if language.is_empty() {
-        return Err(invalid("language must not be blank".into()));
+    if let Some(language) = &mut scraper.language {
+        let value = language.trim();
+        if value.is_empty() {
+            return Err(invalid("language must not be blank".into()));
+        }
+        *language = normalize_language(value).unwrap_or(value).into();
     }
-    if language.len() != scraper.language.len() {
-        scraper.language = language.into();
+    if let Some(fallback) = &mut scraper.fallback_language {
+        let value = fallback.trim();
+        if !value.is_empty() {
+            *fallback = normalize_language(value)
+                .ok_or_else(|| invalid("unsupported fallback_language".into()))?
+                .into();
+        } else {
+            fallback.clear();
+        }
     }
     let mut seen = HashSet::new();
     scraper.providers.retain(|id| seen.insert(id.clone()));
@@ -593,7 +729,8 @@ paths = ["games", "other", "games"]
         assert!(scraper.enabled);
         assert_eq!(scraper.providers, ["steam", "vndb"]);
         assert_eq!(scraper.default_mode, ScrapeMode::FillMissing);
-        assert_eq!(scraper.language, "schinese");
+        assert_eq!(scraper.language, None);
+        assert_eq!(scraper.languages(), ["zh-Hans", "en"]);
 
         let contents = format!(
             "{LIBRARY}\n[libraries.scraper]\nenabled = false\nproviders = [\"vndb\", \"steam\"]\n\
@@ -605,7 +742,7 @@ paths = ["games", "other", "games"]
         assert!(!scraper.enabled);
         assert_eq!(scraper.default_mode, ScrapeMode::ReplaceAll);
         assert_eq!(scraper.providers, ["vndb", "steam"]);
-        assert_eq!(scraper.language, "japanese");
+        assert_eq!(scraper.language.as_deref(), Some("ja"));
         let serialized = toml::to_string(&file).unwrap();
         let round_trip: FileConfig = toml::from_str(&serialized).unwrap();
         assert_eq!(round_trip.libraries, file.libraries);
@@ -638,7 +775,26 @@ paths = ["games", "other", "games"]
         let libraries = config.seed_libraries().unwrap();
         let scraper = &libraries[0].scraper;
         assert_eq!(scraper.providers, ["vndb", "steam-1"]);
-        assert_eq!(scraper.language, "english");
+        assert_eq!(scraper.language.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn normalizes_standard_and_legacy_metadata_languages() {
+        for (standard, legacy) in [
+            ("zh-Hans", "SCHINESE"),
+            ("zh-Hant", "tchinese"),
+            ("en", "english"),
+            ("ja", "japanese"),
+            ("ko", "KOREANA"),
+        ] {
+            assert_eq!(
+                normalize_language(&standard.to_ascii_lowercase()),
+                Some(standard)
+            );
+            assert_eq!(normalize_language(legacy), Some(standard));
+        }
+        assert_eq!(normalize_language(""), None);
+        assert_eq!(normalize_language("xx"), None);
     }
 
     #[test]
@@ -878,6 +1034,7 @@ paths = ["indie"]
         assert_eq!(
             config.seed_libraries().unwrap(),
             [LibraryConfig {
+                slug: Some("游戏库".into()),
                 id: "default".into(),
                 name: "游戏库".into(),
                 paths: vec![path],

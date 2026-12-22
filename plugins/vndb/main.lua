@@ -32,8 +32,13 @@ local function add_name(names, seen, value)
   end
 end
 
-local function localized_title(row, preferred)
-  for _, lang in ipairs({ preferred, "zh-Hans", "zh-Hant", "ja", "en" }) do
+local function localized_title(row, ctx)
+  local languages, seen = {}, {}
+  for _, lang in ipairs(ctx.languages or {}) do add_name(languages, seen, lang) end
+  for _, lang in ipairs({ "zh-Hans", "zh-Hant", "ja", "en", "ko" }) do
+    add_name(languages, seen, lang)
+  end
+  for _, lang in ipairs(languages) do
     local best, score
     for _, title in ipairs(row.titles or {}) do
       if title.lang == lang and nonempty(title.title) then
@@ -57,7 +62,7 @@ function M.search(ctx, term)
   local filter = id and { "id", "=", id } or { "search", "=", term }
   local results = {}
   for _, row in ipairs(query(filter, search_fields, id and 1 or 10)) do
-    local title = localized_title(row, ctx.settings.title_lang)
+    local title = localized_title(row, ctx)
     local released = nonempty(row.released)
     local year = released and released:match("^%d%d%d%d")
     local original = nonempty(row.alttitle) or row.title
@@ -149,7 +154,7 @@ function M.fetch(ctx, req)
   return {
     external_id = row.id,
     metadata = {
-      title = localized_title(row, ctx.settings.title_lang),
+      title = localized_title(row, ctx),
       summary = clean_summary(row.description),
       tags = filtered_tags(ctx, row),
     },

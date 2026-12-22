@@ -649,6 +649,7 @@ mod tests {
         let assets = dir.join("assets");
         let meta = dir.join("meta.json");
         let library = LibraryConfig {
+            slug: None,
             id: "pc".into(),
             name: "PC".into(),
             paths: vec![repo],

@@ -25,6 +25,13 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    pub fn get_library(&self, key: &str) -> Option<&LibrarySnapshot> {
+        self.libraries
+            .iter()
+            .find(|library| library.id == key)
+            .or_else(|| self.libraries.iter().find(|library| library.slug == key))
+    }
+
     pub fn get_game(&self, id: &str) -> Option<&GameRecord> {
         self.games_by_id.get(id).map(|&index| &self.games[index])
     }
@@ -157,6 +164,7 @@ impl Catalog {
         }
         if let Some(existing) = self.libraries.iter_mut().find(|lib| lib.id == snapshot.id) {
             existing.name = snapshot.name;
+            existing.slug = snapshot.slug;
             existing.path_count = snapshot.path_count;
         } else {
             self.libraries.push(snapshot);
@@ -256,6 +264,7 @@ impl Catalog {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LibrarySnapshot {
     pub id: String,
+    pub slug: String,
     pub name: String,
     pub game_count: usize,
     pub path_count: usize,
@@ -273,6 +282,7 @@ impl LibrarySnapshot {
         let (cover_path, cover_digest) = read_library_cover(data_dir, &library.id);
         Self {
             id: library.id.clone(),
+            slug: library.slug().to_owned(),
             name: library.name.clone(),
             game_count: 0,
             path_count: library.paths.len(),
@@ -1624,6 +1634,7 @@ mod tests {
 
     fn library(id: &str, paths: &[&Path]) -> LibraryConfig {
         LibraryConfig {
+            slug: None,
             id: id.into(),
             name: format!("库 {id}"),
             paths: paths.iter().map(|path| path.to_path_buf()).collect(),
@@ -2055,6 +2066,7 @@ mod tests {
             [
                 LibrarySnapshot {
                     id: "pc".into(),
+                    slug: "pc".into(),
                     name: "库 pc".into(),
                     game_count: 2,
                     path_count: 3,
@@ -2066,6 +2078,7 @@ mod tests {
                 },
                 LibrarySnapshot {
                     id: "indie".into(),
+                    slug: "indie".into(),
                     name: "库 indie".into(),
                     game_count: 1,
                     path_count: 1,

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::fs;
@@ -12,10 +12,10 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::auth::{SessionRecord, UserRecord, UserRole};
 use crate::catalog::{LaunchConfig, ScanError, SourceKind, SteamConfig};
-use crate::config::LibraryConfig;
+use crate::config::{generate_library_slug, LibraryConfig};
 use crate::plugin::settings::{NetworkSettings, PluginSettingsEntry};
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 const LIBRARIES_SEEDED: &str = "libraries_seeded";
 pub const JOB_HISTORY_LIMIT: u32 = 100;
 
@@ -273,7 +273,7 @@ impl Db {
             let mut connection = Connection::open(path)?;
             connection.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")?;
             let version: i32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-            if version != 0 && version != SCHEMA_VERSION {
+            if !(0..=SCHEMA_VERSION).contains(&version) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unsupported schema version {version}, expected {SCHEMA_VERSION}"),
@@ -293,7 +293,8 @@ impl Db {
 
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(SCHEMA)?;
-            if version == 0 {
+            if version < SCHEMA_VERSION {
+                migrate_v2(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             tx.commit()?;
@@ -383,7 +384,7 @@ impl Db {
     ) -> Result<bool, DbError> {
         Ok(self.lock()?.execute(
             "UPDATE libraries SET name = ?2, paths_json = ?3, scan_config_json = ?4,
-                 scraper_config_json = ?5, updated_at = ?6,
+                 scraper_config_json = ?5, updated_at = ?6, slug = ?8,
                  last_scanned_at = CASE WHEN ?7 THEN NULL ELSE last_scanned_at END,
                  last_duration_ms = CASE WHEN ?7 THEN 0 ELSE last_duration_ms END WHERE id = ?1",
             params![
@@ -393,7 +394,8 @@ impl Db {
                 encode_json(&config.scan)?,
                 encode_json(&config.scraper)?,
                 updated_at,
-                needs_scan
+                needs_scan,
+                config.slug,
             ],
         )? != 0)
     }
@@ -931,6 +933,55 @@ fn sync_auth_rows<T: PartialEq>(
     Ok(())
 }
 
+fn migrate_v2(connection: &Connection) -> Result<(), DbError> {
+    let users = query_all(connection, "PRAGMA table_info(users)", [], |row| {
+        row.get::<_, String>(1)
+    })?;
+    if !users.iter().any(|column| column == "preferences_json") {
+        connection.execute(
+            "ALTER TABLE users ADD COLUMN preferences_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        )?;
+    }
+    let libraries = query_all(connection, "PRAGMA table_info(libraries)", [], |row| {
+        row.get::<_, String>(1)
+    })?;
+    if !libraries.iter().any(|column| column == "slug") {
+        connection.execute("ALTER TABLE libraries ADD COLUMN slug TEXT", [])?;
+    }
+    let libraries = query_all(
+        connection,
+        "SELECT id, name, slug FROM libraries ORDER BY rowid",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        },
+    )?;
+    let mut reserved: HashSet<_> = libraries
+        .iter()
+        .flat_map(|(id, _, slug)| std::iter::once(id.clone()).chain(slug.iter().cloned()))
+        .collect();
+    for (id, name, slug) in libraries {
+        if slug.is_none_or(|slug| slug.is_empty()) {
+            let slug = generate_library_slug(&name, &id, &reserved);
+            connection.execute(
+                "UPDATE libraries SET slug = ?2 WHERE id = ?1",
+                params![id, slug],
+            )?;
+            reserved.insert(slug);
+        }
+    }
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_libraries_slug ON libraries(slug)",
+        [],
+    )?;
+    Ok(())
+}
+
 fn upsert_user(connection: &Connection, user: &UserRecord) -> Result<(), DbError> {
     let role = match user.role {
         UserRole::Admin => "admin",
@@ -938,12 +989,14 @@ fn upsert_user(connection: &Connection, user: &UserRecord) -> Result<(), DbError
     };
     connection.execute(
         "INSERT INTO users (id, username, display_name, role, disabled, password_hash,
-             library_access_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             library_access_json, created_at, updated_at, preferences_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT (id) DO UPDATE SET username = excluded.username, display_name = excluded.display_name,
              role = excluded.role, disabled = excluded.disabled, password_hash = excluded.password_hash,
-             library_access_json = excluded.library_access_json, updated_at = excluded.updated_at",
+             library_access_json = excluded.library_access_json, updated_at = excluded.updated_at,
+             preferences_json = excluded.preferences_json",
         params![user.id, user.username, user.display_name, role, user.disabled, user.password_hash,
-            encode_json(&user.library_access)?, user.created_at, user.updated_at],
+            encode_json(&user.library_access)?, user.created_at, user.updated_at,
+            encode_json(&user.preferences)?],
     )?;
     Ok(())
 }
@@ -967,10 +1020,10 @@ fn insert_library_row(
     updated_at: &str,
 ) -> rusqlite::Result<()> {
     connection.execute(
-        "INSERT INTO libraries (id, name, paths_json, scan_config_json, scraper_config_json, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO libraries (id, name, paths_json, scan_config_json, scraper_config_json, updated_at, slug)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![config.id, config.name, encode_json(&config.paths)?, encode_json(&config.scan)?,
-            encode_json(&config.scraper)?, updated_at],
+            encode_json(&config.scraper)?, updated_at, config.slug],
     )?;
     Ok(())
 }
@@ -1020,6 +1073,7 @@ fn read_library(row: &Row<'_>) -> rusqlite::Result<StoredLibrary> {
             paths: decode_json(row, 2)?,
             scan: decode_json(row, 3)?,
             scraper: decode_json(row, 4)?,
+            slug: row.get("slug")?,
         },
         scan: LibraryScanStats {
             game_count: row.get(5)?,
@@ -1086,6 +1140,7 @@ fn read_user(row: &Row<'_>) -> rusqlite::Result<UserRecord> {
         library_access: decode_json(row, 6)?,
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
+        preferences: decode_json(row, row.as_ref().column_index("preferences_json")?)?,
     })
 }
 
@@ -1156,6 +1211,7 @@ mod tests {
 
     fn library(id: &str) -> LibraryConfig {
         LibraryConfig {
+            slug: None,
             id: id.into(),
             name: format!("Library {id}"),
             paths: vec![PathBuf::from("/nas/游戏")],
@@ -1251,7 +1307,7 @@ mod tests {
                 .pragma_query_value(None, pragma, |row| row.get::<_, i32>(0))
                 .unwrap()
         };
-        assert_eq!(pragma_number("user_version"), 1);
+        assert_eq!(pragma_number("user_version"), 2);
         assert_eq!(pragma_number("synchronous"), 1);
         assert_eq!(pragma_number("foreign_keys"), 1);
         assert_eq!(pragma_number("busy_timeout"), 5000);
@@ -1278,6 +1334,7 @@ mod tests {
                 "idx_games_sort_title",
                 "idx_job_items_job_id",
                 "idx_jobs_library_created",
+                "idx_libraries_slug",
                 "idx_scan_errors_library_id",
                 "idx_sessions_user_id",
                 "job_items",
@@ -1290,6 +1347,80 @@ mod tests {
                 "users"
             ]
         );
+    }
+
+    #[test]
+    fn migrates_existing_v1_users_sessions_and_library_slugs_idempotently() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("arcadock.db");
+        let connection = Connection::open(&path).unwrap();
+        connection.execute_batch(SCHEMA).unwrap();
+        connection.pragma_update(None, "user_version", 1).unwrap();
+        for (id, name) in [
+            ("lib_1", "独立游戏"),
+            ("lib_2", "PC / Indie"),
+            ("lib_3", "PC -- Indie"),
+            ("pc-indie", "Other"),
+            ("lib_4", "!!!"),
+            ("lib_5", "PC Indie"),
+        ] {
+            connection.execute(
+                r#"INSERT INTO libraries (id, name, paths_json, scan_config_json, scraper_config_json, updated_at)
+                   VALUES (?1, ?2, '["repo"]', '{}', '{"language":"schinese"}', ?3)"#,
+                [id, name, CREATED],
+            ).unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO users VALUES ('u1', 'admin', 'Admin', 'admin', 0, 'hash', ?1, ?2, ?2)",
+                params![encode_json(&LibraryAccess::all()).unwrap(), CREATED],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO sessions (id, token_hash, user_id, created_at, last_used_at)
+             VALUES ('s1', 'token', 'u1', ?1, ?1)",
+                [CREATED],
+            )
+            .unwrap();
+        drop(connection);
+
+        let expected = [
+            "独立游戏",
+            "pc-indie-2",
+            "pc-indie-3",
+            "other",
+            "lib_4",
+            "pc-indie-4",
+        ];
+        for attempt in 0..3 {
+            let db = Db::open(&path).unwrap();
+            let libraries = db.list_libraries().unwrap();
+            assert_eq!(
+                libraries
+                    .iter()
+                    .map(|library| library.config.slug())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(libraries[0].config.scraper.languages(), ["zh-Hans", "en"]);
+            assert_eq!(
+                db.get_user("u1").unwrap().unwrap().preferences,
+                Default::default()
+            );
+            assert_eq!(db.list_sessions().unwrap()[0].user_id, "u1");
+            let connection = db.lock().unwrap();
+            assert!(connection
+                .execute(
+                    "UPDATE libraries SET slug = '独立游戏' WHERE id = 'lib_2'",
+                    []
+                )
+                .is_err());
+            if attempt == 1 {
+                // Exercise a v1 marker with both columns and the index already present.
+                connection.pragma_update(None, "user_version", 1).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -1384,7 +1515,7 @@ mod tests {
         assert_eq!(stored.config, library_a);
 
         library_a.scan.use_standard_package_layout = true;
-        library_a.scraper.language = "en".into();
+        library_a.scraper.language = Some("en".into());
         library_a.paths.push(PathBuf::from("/nas/other"));
         assert!(db
             .update_library_config(&library_a, false, UPDATED)
@@ -1476,6 +1607,7 @@ mod tests {
             disabled: false,
             password_hash: "fixture-password-hash".into(),
             library_access: LibraryAccess::all(),
+            preferences: Default::default(),
             created_at: CREATED.into(),
             updated_at: CREATED.into(),
         };
@@ -1712,14 +1844,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("arcadock.db");
         let connection = Connection::open(&path).unwrap();
-        connection.pragma_update(None, "user_version", 2).unwrap();
+        connection.pragma_update(None, "user_version", 3).unwrap();
         drop(connection);
         let original = fs::read(&path).unwrap();
 
         let error = Db::open(&path)
             .err()
             .expect("expected an unsupported version error");
-        assert!(error.to_string().contains("unsupported schema version 2"));
+        assert!(error.to_string().contains("unsupported schema version 3"));
         assert_eq!(fs::read(path).unwrap(), original);
     }
 }

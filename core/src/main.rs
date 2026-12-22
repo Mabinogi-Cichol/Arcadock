@@ -7,6 +7,7 @@ mod distribution;
 mod embed;
 mod plugin;
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -49,7 +50,20 @@ fn load_index(
                 library.config.paths = vec![path.clone()];
                 db.update_library_config(&library.config, true, &now)?;
             }
-            None => db.insert_library(&config::single_library(path), &now)?,
+            None => {
+                let reserved: HashSet<_> = db
+                    .list_libraries()?
+                    .into_iter()
+                    .flat_map(|library| [library.config.slug().to_owned(), library.config.id])
+                    .collect();
+                let mut library = config::single_library(path);
+                library.slug = Some(config::generate_library_slug(
+                    &library.name,
+                    &library.id,
+                    &reserved,
+                ));
+                db.insert_library(&library, &now)?;
+            }
             Some(_) => {}
         }
     }

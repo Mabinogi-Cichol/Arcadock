@@ -207,25 +207,6 @@ impl ScrapeJobManager {
         .map(Some)
     }
 
-    pub fn start_auto_scrape_if_needed(
-        self: &Arc<Self>,
-        scraper: &Arc<ScraperManager>,
-        library_id: &str,
-        config: &ScraperConfig,
-        missing_only: bool,
-    ) -> Result<(), DbError> {
-        match self.start_library_scrape_with_mode(
-            scraper,
-            library_id,
-            config,
-            ScrapeMode::FillMissing,
-            missing_only,
-        ) {
-            Ok(_) | Err(JobStartError::Conflict) => Ok(()),
-            Err(JobStartError::Storage(error)) => Err(error),
-        }
-    }
-
     pub fn start_library_job(
         self: &Arc<Self>,
         scraper: Arc<ScraperManager>,
@@ -632,6 +613,7 @@ mod tests {
         std::fs::create_dir_all(sources.join("Locked")).unwrap();
         let data = dir.path().join("data");
         let library = LibraryConfig {
+            slug: None,
             id: "library".into(),
             name: "Library".into(),
             paths: vec![sources],

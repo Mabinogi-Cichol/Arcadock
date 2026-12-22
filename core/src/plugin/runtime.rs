@@ -18,6 +18,9 @@ const TIMEOUT_MESSAGE: &str = "plugin hook timed out";
 #[derive(Default, Deserialize, Serialize)]
 pub struct PluginContext {
     pub language: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_language: Option<String>,
+    pub languages: Vec<String>,
     #[serde(default)]
     pub settings: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
@@ -671,7 +674,8 @@ return { test = function() return { ok = true, message = "sandbox" } end }
 return {
     search = function(ctx, query)
         local obj = arcadock.json.decode(arcadock.json.encode({ id = query }))
-        assert(ctx.language == "schinese")
+        assert(ctx.language == "zh-Hans" and ctx.fallback_language == "en")
+        assert(#ctx.languages == 2 and ctx.languages[1] == "zh-Hans" and ctx.languages[2] == "en")
         return {{ id = obj.id, title = "Game", confidence = 0.9 }}
     end,
     fetch = function(_, req)
@@ -687,7 +691,9 @@ return {
 "#,
         );
         let ctx = PluginContext {
-            language: "schinese".into(),
+            language: "zh-Hans".into(),
+            fallback_language: Some("en".into()),
+            languages: vec!["zh-Hans".into(), "en".into()],
             ..PluginContext::default()
         };
         let candidates = runtime.call_search(&ctx, "42").await.unwrap();

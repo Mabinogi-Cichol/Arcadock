@@ -2,9 +2,14 @@ local M = {}
 local store = "https://store.steampowered.com/api/"
 local sgdb = "https://www.steamgriddb.com/api/v2/"
 
-local function store_request(ctx, endpoint, query, timeout)
-  query.l, query.cc = ctx.language, ctx.settings.region
-  return arcadock.http.get(store .. endpoint, { query = query, timeout_secs = timeout })
+local store_languages = {
+  ["zh-Hans"] = "schinese", ["zh-Hant"] = "tchinese", en = "english", ja = "japanese", ko = "koreana",
+}
+
+local function store_request(ctx, endpoint, query, timeout, language, allow_error)
+  language = language or ctx.language
+  query.l, query.cc = store_languages[language] or language, ctx.settings.region
+  return arcadock.http.get(store .. endpoint, { query = query, timeout_secs = timeout, allow_error = allow_error })
 end
 
 local function store_json(response)
@@ -14,11 +19,39 @@ local function store_json(response)
   return arcadock.json.decode(response.body)
 end
 
-local function appdetails(ctx, id, timeout)
-  local entry = store_json(store_request(ctx, "appdetails", { appids = id }, timeout))[id]
+local function appdetails(ctx, id, timeout, language)
+  local response = store_request(ctx, "appdetails", { appids = id }, timeout, language, language ~= nil)
+  local result
+  if language then
+    if response.status ~= 200 then return end
+    result = arcadock.json.decode(response.body, true)
+  else
+    result = store_json(response)
+  end
+  local entry = type(result) == "table" and result[id]
   if type(entry) == "table" and entry.success == true and type(entry.data) == "table" then
     return entry.data
   end
+end
+
+local function nonempty(value)
+  return type(value) == "string" and value:match("%S") and value or nil
+end
+
+local function localized_details(ctx, id, timeout, want_summary)
+  local data = appdetails(ctx, id, timeout and ctx.fallback_language and 18 or timeout)
+  local summary = data and (nonempty(data.short_description) or nonempty(data.about_the_game))
+  if ctx.fallback_language and (not data or not nonempty(data.name)
+      or (want_summary and (not nonempty(data.short_description) or not nonempty(data.about_the_game)))) then
+    local fallback = appdetails(ctx, id, timeout and 6 or nil, ctx.fallback_language)
+    if fallback then
+      data = data or {}
+      for _, field in ipairs({ "name", "short_description", "about_the_game" }) do
+        if not nonempty(data[field]) then data[field] = nonempty(fallback[field]) end
+      end
+    end
+  end
+  return data, summary or (data and (nonempty(data.short_description) or nonempty(data.about_the_game)))
 end
 
 local function keyword_search(ctx, query)
@@ -32,8 +65,8 @@ end
 function M.search(ctx, query)
   local id = query:lower():match("^appid%s*[:=]%s*(%d+)$") or ctx.external_ids.steam
   if id then
-    local data = appdetails(ctx, id)
-    return data and {{ id = id, title = data.name, thumb_url = search_poster(id), confidence = 1 }} or {}
+    local data = localized_details(ctx, id)
+    return data and nonempty(data.name) and {{ id = id, title = data.name, thumb_url = search_poster(id), confidence = 1 }} or {}
   end
   local results = {}
   local items = store_json(keyword_search(ctx, query)).items
@@ -124,7 +157,7 @@ function M.fetch(ctx, req)
   if not req.id:match("^%d+$") then error("无效的 Steam AppID") end
   local key = req.want_artwork and grid_key(ctx)
   -- Reserve time for the six optional requests within the host's hook deadline.
-  local data = appdetails(ctx, req.id, key and 24 or nil)
+  local data, summary = localized_details(ctx, req.id, key and 24 or nil, true)
   if not data then error("Steam Store 未找到该 AppID") end
   local tags, seen = {}, {}
   for _, field in ipairs({ "genres", "categories" }) do
@@ -137,10 +170,8 @@ function M.fetch(ctx, req)
       end
     end
   end
-  local summary = data.short_description
-  if type(summary) ~= "string" or summary:match("^%s*$") then summary = data.about_the_game end
-  if type(summary) == "string" then summary = arcadock.html.strip_tags(summary) else summary = nil end
-  local result = { external_id = req.id, metadata = { title = data.name, summary = summary, tags = tags } }
+  if summary then summary = arcadock.html.strip_tags(summary) end
+  local result = { external_id = req.id, metadata = { title = nonempty(data.name), summary = summary, tags = tags } }
   if req.want_artwork then
     local slots, assets = {}, steam_artwork(data, req.id)
     for _, slot in ipairs(req.slots) do slots[slot] = true end
