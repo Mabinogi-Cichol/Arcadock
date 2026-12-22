@@ -21,7 +21,7 @@
   - 从 `main` 切出特性分支 `feature/web-ux-and-routing-polish`，清理临时目录 `web/web/`，落盘 `design.md`、`progress.md` 并更新 `docs/features/README.md` 索引。
 - **待办里程碑**：
   - [x] **P1**：后端数据模型与 API（SQLite v2 迁移、用户偏好与语言继承、插件双语言回退、库 Slug、异步 `rescan`）
-  - [ ] **P2**：前端个人设置页（`/settings`）、双语言标准 `<select>` 与可读 Slug 路由重构
+  - [x] **P2**：前端个人设置页（`/settings`）、双语言标准 `<select>` 与可读 Slug 路由重构
   - [ ] **P3**：异步扫描弹窗自动关闭、全局任务轮询、Banner 进度条、悬浮进度胶囊、控制台 Jellyfin 圆形角标进度与标签折叠筛选
   - [ ] **P4**：Fluent 控件统一（Toggle Switch / `<select>` / 弹窗规范）、视觉与响应式缺陷修复（搜索框、6245px 溢出、移动端布局等）及 `/web-ui-verify` 全量回归验收
 
@@ -41,3 +41,18 @@
   - `cargo test`：**156 项通过，0 失败**
   - 本机 HTTP 冒烟验证：偏好保存与重启恢复、按 `id` / `slug` 查询同一库、`rescan` 返回 `202` 与后台扫描落库重启可读均通过。
 - **前端联动待接续（P2/P3）**：`LibraryEditorDialog` 仍对可空 `language` 直接调用 `.trim()`，扫描弹窗仍按旧同步响应解析，将分别在 P2 与 P3 阶段完成适配。
+
+---
+
+## 2026-12-23：P2 前端个人设置页、双语言 `<select>` 与可读 Slug 路由完工
+
+- **Codex 会话**：`gpt-6.2-sol` / `thread_id: 01a29ee9-9bd0-7bd1-89b5-b8e9218467f3`
+- **已完成**（14 个文件：11 改 + 3 新增，均在授权边界内）：
+  - `web/src/api.ts`、`web/src/state/auth.ts`、`web/src/utils/theme.ts`：接入 `PUT /api/v1/auth/preferences`，同步 `slug`、`scanning` 与可空双语言类型，登录或恢复会话时自动应用用户主题。
+  - `web/src/views/SettingsView.vue`（新建）、`web/src/router.ts`、`web/src/components/AppShell.vue`：新增需登录的 `/settings` 页面与头像下拉菜单入口，支持三种主题实时预览持久化及五种标准语言（回退可禁用且不与首选重复）。
+  - `web/src/components/LibraryEditorDialog.vue`、`web/src/utils/language.ts`（新建）：移除 `<input list>` / `<datalist>`，改用标准 `<select>` 并动态展示用户继承语言，区分 `null` 继承与 `""` 禁用回退，新增 `slug` 查看/编辑项并修复可空 `language.trim()` 问题。
+  - `web/src/utils/slug.ts`（新建）、`web/src/views/HomeView.vue`、`web/src/views/LibraryView.vue`、`web/src/components/GameCard.vue`、`web/src/views/GameDetailView.vue`、`web/src/views/ConsoleView.vue`：统一生成 `/libraries/:slug` 与 `/games/:slug~:id` 规范链接，旧 `id` 与过期 `slug` 自动 `router.replace`，返回上下文迁至 `history.state`，移除控制台库卡片摘要行 `lib_xxx` 前缀。
+- **验证结果**：
+  - `pnpm --dir web typecheck`：通过（Codex 沙箱与本地均通过）
+  - `pnpm --dir web build`：本地通过（Codex 沙箱内 `esbuild spawn EPERM` 受限，已在本地补跑通过，1.69s）
+  - Codex Node 进程内模拟验证：覆盖登录拦截、偏好保存、主题预览撤回、库别名与双语言载荷、旧链接规范化与返回上下文。
