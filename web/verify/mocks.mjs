@@ -1,0 +1,438 @@
+export const presets = ['default', 'empty', 'overflow', 'uninitialized', 'guest']
+
+const apiPrefix = '/api/v1'
+const timestamp = '2026-01-15T08:30:00Z'
+const slots = ['cover_p', 'cover_wide', 'hero', 'logo', 'icon']
+const ok = { ok: true }
+const config = { config_mode: 'file', config_writable: true }
+const defaultScraper = {
+  enabled: true, providers: ['steam', 'vndb'], default_mode: 'fill_missing', language: 'schinese',
+}
+const libraryCover = id => apiPrefix + '/libraries/' + encodeURIComponent(id) + '/cover'
+const gameUrl = id => apiPrefix + '/games/' + encodeURIComponent(id)
+const gameAsset = (id, slot) => gameUrl(id) + '/assets/' + slot
+
+function makeUser(id, username, role, display_name = username) {
+  return {
+    id, username, display_name, role, disabled: false,
+    library_access: { mode: 'all', library_ids: [] },
+    created_at: timestamp, updated_at: timestamp,
+  }
+}
+
+function makeGame(id, library_id, title, overflow) {
+  const tags = overflow
+    ? Array.from({ length: 24 }, (_, i) => '长标签分类 ' + (i + 1))
+    : ['冒险', '单人', '独立游戏']
+  const size_bytes = overflow ? 987_654_321_098_765 : 2_684_354_560
+  const file_count = overflow ? 987_654_321 : 128
+  return {
+    id, library_id, title, sort_title: title, folder_name: title, version: '1.2.0',
+    source_kind: 'directory', size_bytes, file_count, has_metadata: true,
+    category_path: ['冒险', '剧情'],
+    assets: Object.fromEntries(slots.filter(slot => !overflow || slot !== 'logo')
+      .map(slot => [slot, gameAsset(id, slot)])),
+    summary: '沿着海岸探索一座废弃的观测站，找回散落的航海日志。',
+    download_url: gameUrl(id) + '/download',
+    components: [
+      { name: 'base', kind: 'base', size_bytes: size_bytes - 8192, file_count: file_count - 2 },
+      { name: 'extras', kind: 'extras', size_bytes: 8192, file_count: 2 },
+    ],
+    launch: { exe: 'bin/game.exe', working_dir: 'bin', args: '' },
+    steam: { tags, proton: { tool: null, env: {}, launch_options: '' } },
+    external_ids: { steam: '1000' },
+  }
+}
+
+function makePlugin(id, name, allowed_hosts, settings, values) {
+  return {
+    manifest: {
+      api_version: 1, id, name, version: '1.0.0', description: name + ' 游戏元数据',
+      author: 'Arcadock', capabilities: ['metadata', 'artwork'], external_id_key: id,
+      allowed_hosts, settings,
+    },
+    source: 'builtin',
+    settings: { enabled: true, values },
+  }
+}
+
+function svgPlaceholder(path) {
+  const slot = path.split('/').at(-1)
+  let width = 640
+  let height = 360
+  if (slot === 'cover_p') [width, height] = [240, 360]
+  if (slot === 'icon') [width, height] = [80, 80]
+  if (slot === 'logo') [width, height] = [400, 96]
+  const hue = [...path].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 360
+  const fill = slot === 'logo' ? 'fill="none"' : 'fill="hsl(' + hue + ', 38%, 30%)"'
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="' + width + '" height="' + height
+    + '" viewBox="0 0 100 100" preserveAspectRatio="none"><rect width="100" height="100" '
+    + fill + '/><path d="M0 100V82L33 42 50 65 66 51 100 90V100Z" fill="#fff" opacity=".22"/>'
+    + '<circle cx="76" cy="28" r="8" fill="#fff" opacity=".5"/></svg>'
+}
+
+const image = (route, path) => route.fulfill({
+  contentType: 'image/svg+xml', body: svgPlaceholder(path),
+})
+const error = (route, status, code, message) => route.fulfill({
+  status, json: { error: { code, message } },
+})
+const notFound = (route, message) => error(route, 404, 'NOT_FOUND', message)
+const eligibleImages = /\.(?:avif|gif|ico|jpe?g|png|svg|webp)$/i
+
+export async function installMocks(page, preset, baseUrl) {
+  const origin = new URL(baseUrl).origin
+  const overflow = preset === 'overflow'
+  const empty = preset === 'empty'
+  const root = overflow ? 'D:/Arcadock/' + 'ExtraordinarilyLongDirectoryName/'.repeat(8) : 'D:/Games'
+  const games = new Map()
+  const libraries = new Map()
+  const jobs = new Map()
+  const users = new Map()
+  const plugins = [
+    makePlugin('steam', 'Steam', ['store.steampowered.com', 'www.steamgriddb.com'], [
+      {
+        key: 'region', label: '商店区域', type: 'select', default: 'cn', description: null,
+        options: [
+          { value: 'cn', label: '中国区 (cn)' }, { value: 'hk', label: '港区 (hk)' },
+          { value: 'us', label: '美区 (us)' }, { value: 'jp', label: '日区 (jp)' },
+        ],
+      },
+      {
+        key: 'steamgriddb_api_key', label: 'SteamGridDB API Key', type: 'secret', default: '',
+        description: '用于获取社区高清艺术图', options: [],
+      },
+    ], { region: 'cn', steamgriddb_api_key: { has_value: false } }),
+    makePlugin('vndb', 'VNDB', ['api.vndb.org', 't.vndb.org'], [
+      {
+        key: 'title_lang', label: '展示标题语言', type: 'select', default: 'zh-Hans', description: null,
+        options: [
+          { value: 'zh-Hans', label: '简体中文' }, { value: 'zh-Hant', label: '繁體中文' },
+          { value: 'ja', label: '日本語' }, { value: 'en', label: 'English' },
+        ],
+      },
+    ], { title_lang: 'zh-Hans' }),
+  ]
+  let network = { proxy_url: '', request_timeout_secs: 30 }
+  let initialized = preset !== 'uninitialized'
+  let user = initialized
+    ? preset === 'guest' ? makeUser('user-2', 'player', 'user', '普通玩家') : makeUser('user-1', 'admin', 'admin', '管理员')
+    : null
+  let nextLibrary = 3
+  let nextUser = 3
+  let nextJob = 1
+
+  if (initialized) {
+    users.set('user-1', makeUser('user-1', 'admin', 'admin', '管理员'))
+    users.set('user-2', makeUser('user-2', 'player', 'user', '普通玩家'))
+  }
+
+  function libraryRecord(id, { name, paths, scan, scraper }, existing) {
+    return {
+      id, name, scan: scan ?? existing?.scan ?? { mode: 'auto' },
+      scraper: scraper ?? existing?.scraper ?? defaultScraper,
+      paths: paths.map(raw => ({ raw, resolved: raw, exists: true, is_dir: true, readable: true })),
+      cover_url: existing?.cover_url ?? null,
+    }
+  }
+
+  function gameList(libraryId) {
+    return [...games.values()].filter(game => !libraryId || game.library_id === libraryId)
+  }
+
+  function publicLibrary(library) {
+    const contents = gameList(library.id)
+    return {
+      id: library.id, name: library.name, path_count: library.paths.length,
+      game_count: contents.length, error_count: 0,
+      total_size_bytes: contents.reduce((sum, game) => sum + game.size_bytes, 0),
+      cover_url: library.cover_url, preview_covers: contents.map(game => game.assets.cover_p).filter(Boolean).slice(0, 3),
+      scanning: false,
+    }
+  }
+
+  function adminLibraries() {
+    return {
+      ...config,
+      libraries: [...libraries.values()].map(library => ({
+        ...publicLibrary(library), ...library,
+      })),
+    }
+  }
+
+  function scanSummary() {
+    return {
+      library_count: libraries.size, game_count: games.size, scanned_at: timestamp,
+      duration_ms: 24, etag: '"verify-catalog"', scan_errors: [],
+    }
+  }
+
+  function makeJob(libraryId) {
+    const items = gameList(libraryId).map(game => ({
+      item_id: game.id, item_title: game.title, status: 'succeeded', warnings: [],
+    }))
+    const job = {
+      id: 'job-' + nextJob++, library_id: libraryId, status: 'completed',
+      created_at: timestamp, total: items.length, processed: items.length, items,
+    }
+    jobs.set(job.id, job)
+    return job
+  }
+
+  function adminUser(account) {
+    return { ...account, active_session_count: account.id === user?.id ? 1 : 0 }
+  }
+
+  if (!empty) {
+    libraries.set('lib-1', libraryRecord('lib-1', { name: '独立游戏', paths: [root + '/Indie'] }))
+    libraries.set('lib-2', libraryRecord('lib-2', { name: '经典收藏', paths: [root + '/Classics'] }))
+    libraries.get('lib-2').cover_url = libraryCover('lib-2')
+    games.set('game-1', makeGame(
+      'game-1', 'lib-1',
+      overflow ? 'TheExtraordinarilyLongVoyageAcrossAnUnchartedOcean'.repeat(5) : '潮汐观测站', overflow,
+    ))
+    games.set('game-2', makeGame('game-2', 'lib-1', '雾中航线', overflow))
+    games.set('game-3', makeGame('game-3', 'lib-2', '夜行列车', overflow))
+    makeJob('lib-1')
+  }
+
+  await page.route(url => url.pathname.startsWith(apiPrefix + '/')
+    || eligibleImages.test(url.pathname) || url.origin !== origin, async route => {
+    const request = route.request()
+    const url = new URL(request.url())
+    const path = url.pathname.slice(apiPrefix.length)
+    const method = request.method()
+    const send = (json, status = 200) => route.fulfill({ status, json })
+    const body = () => request.postDataJSON()
+    if (url.origin !== origin || !url.pathname.startsWith(apiPrefix + '/')) {
+      if (request.resourceType() === 'image' || eligibleImages.test(url.pathname)) {
+        return image(route, url.pathname)
+      }
+      if (!url.pathname.startsWith(apiPrefix + '/')) return route.fallback()
+      return notFound(route, 'Mock API is only available on the app origin')
+    }
+
+    switch (method + ' ' + path) {
+      case 'GET /auth/status':
+        return send({ initialized, authenticated: user !== null, user })
+      case 'POST /auth/setup': {
+        const { username, display_name } = body()
+        user = makeUser('user-1', username, 'admin', display_name)
+        users.set(user.id, user)
+        initialized = true
+        return send({ user }, 201)
+      }
+      case 'POST /auth/login': {
+        const { username } = body()
+        user = [...users.values()].find(account => account.username === username && !account.disabled)
+        if (!user) {
+          user = null
+          return error(route, 401, 'INVALID_CREDENTIALS', 'invalid username or password')
+        }
+        return send({ user })
+      }
+      case 'POST /auth/logout':
+        user = null
+        return send(ok)
+    }
+
+    if (!user) return error(route, 401, 'UNAUTHORIZED', 'authentication required')
+    if (path.startsWith('/admin/') && user.role !== 'admin') {
+      return error(route, 403, 'FORBIDDEN', 'administrator required')
+    }
+
+    switch (method + ' ' + path) {
+      case 'GET /auth/me': return send({ user })
+      case 'PUT /auth/password': return send(ok)
+      case 'GET /libraries':
+        return send({ libraries: [...libraries.values()].map(publicLibrary) })
+      case 'GET /games': {
+        const libraryId = url.searchParams.get('library')
+        if (libraryId && !libraries.has(libraryId)) return notFound(route, 'library not found')
+        const category = (url.searchParams.get('category') ?? '').toLowerCase().split('/').filter(Boolean)
+        const filtered = gameList(libraryId).filter(game =>
+          category.every((segment, index) => game.category_path[index]?.toLowerCase() === segment))
+        return send({ games: filtered.map(game => {
+          const { id, library_id, folder_name, title, version, size_bytes, file_count, has_metadata, assets, category_path } = game
+          return { id, library_id, folder_name, title, version, size_bytes, file_count, has_metadata, assets, category_path, tags: game.steam.tags }
+        }) })
+      }
+      case 'GET /admin/overview': {
+        const { duration_ms, ...summary } = scanSummary()
+        return send({ ...summary, ...config, data_dir: root, legacy_token_configured: false })
+      }
+      case 'POST /admin/rescan': return send(scanSummary())
+      case 'GET /admin/libraries': return send(adminLibraries())
+      case 'POST /admin/libraries': {
+        const payload = body()
+        const id = payload.id || 'lib-' + nextLibrary++
+        libraries.set(id, libraryRecord(id, payload))
+        return send({ ...adminLibraries(), ...scanSummary() }, 201)
+      }
+      case 'POST /admin/libraries/scan-preview': {
+        const { paths } = body()
+        const items = paths.length ? gameList().map(game => ({
+          relative_path: [...game.category_path, game.folder_name].join('/'),
+          folder_name: game.folder_name, category_path: game.category_path, matched_by: 'component_dir:base',
+        })) : []
+        return send({ items, total_games: items.length, ignored_count: 0, truncated: false, duration_ms: 12, errors: [] })
+      }
+      case 'GET /admin/fs/dirs': {
+        const current = url.searchParams.get('path') || null
+        const parent = current && current.includes('/') ? current.slice(0, current.lastIndexOf('/')) : null
+        const paths = current ? [current + '/Indie', current + '/Classics'] : [root]
+        return send({
+          current, parent,
+          entries: paths.map(path => ({ name: path.split('/').filter(Boolean).at(-1), path, readable: true })),
+        })
+      }
+      case 'GET /admin/users':
+        return send({ users: [...users.values()].map(adminUser) })
+      case 'POST /admin/users': {
+        const { username, role, display_name, disabled = false, library_access } = body()
+        const account = { ...makeUser('user-' + nextUser++, username, role, display_name), disabled, library_access }
+        users.set(account.id, account)
+        return send({ user: adminUser(account) }, 201)
+      }
+      case 'GET /admin/plugins': return send({ plugins, errors: [], network })
+      case 'POST /admin/plugins/reload': return send({ plugins, errors: [] })
+      case 'PUT /admin/plugins/settings':
+        network = body()
+        return send({ network })
+      case 'GET /admin/scrape/jobs':
+        return send({ jobs: [...jobs.values()].map(({ items, ...job }) => job).reverse() })
+    }
+
+    const member = path.match(/^\/(games|libraries|admin\/(?:games|libraries|plugins|users|scrape\/jobs))\/([^/]+)(\/.*)?$/)
+    if (!member) return notFound(route, 'Unmocked API: ' + method + ' ' + path)
+    const [, collection, rawId, action = ''] = member
+    const id = decodeURIComponent(rawId)
+    const game = games.get(id)
+    const library = libraries.get(id)
+    const assetSlot = action.startsWith('/assets/') ? action.slice('/assets/'.length) : null
+
+    switch (collection) {
+      case 'games':
+        if (!game) return notFound(route, 'game not found')
+        if (method === 'GET' && !action) return send(game)
+        if (method === 'GET' && assetSlot && Object.hasOwn(game.assets, assetSlot)) return image(route, path)
+        if (method === 'GET' && action === '/download') {
+          const zip = Buffer.alloc(22)
+          zip.writeUInt32LE(0x06054b50)
+          return route.fulfill({
+            contentType: 'application/zip', headers: { 'content-disposition': 'attachment; filename="game.zip"' }, body: zip,
+          })
+        }
+        break
+      case 'libraries':
+        if (method === 'GET' && action === '/cover' && library?.cover_url) return image(route, path)
+        break
+      case 'admin/libraries':
+        if (!library) return notFound(route, 'library not found')
+        if (method === 'PUT' && !action) {
+          libraries.set(id, libraryRecord(id, body(), library))
+          return send({ ...adminLibraries(), ...scanSummary() })
+        }
+        if (method === 'DELETE' && !action) {
+          libraries.delete(id)
+          for (const game of gameList(id)) games.delete(game.id)
+          return send({ ...adminLibraries(), ...scanSummary() })
+        }
+        if (action === '/cover' && (method === 'PUT' || method === 'DELETE')) {
+          library.cover_url = method === 'PUT' ? libraryCover(id) : null
+          return send({ cover_url: library.cover_url })
+        }
+        if (method === 'POST' && action === '/rescan') {
+          const scrape_job = library.scraper.enabled && gameList(id).length ? makeJob(id) : null
+          return send({ ...scanSummary(), library: publicLibrary(library), scrape_job, scrape_conflict: false })
+        }
+        if (method === 'POST' && action === '/scrape') return send({ job: makeJob(id) })
+        break
+      case 'admin/users': {
+        const account = users.get(id)
+        if (!account) return error(route, 404, 'USER_NOT_FOUND', 'user not found')
+        if (method === 'PUT' && !action) {
+          const updated = { ...account, ...body() }
+          users.set(id, updated)
+          if (user.id === id) user = updated
+          return send({ user: adminUser(updated) })
+        }
+        if (method === 'DELETE' && !action) {
+          users.delete(id)
+          return send(ok)
+        }
+        if (method === 'POST' && action === '/reset-password') return send(ok)
+        break
+      }
+      case 'admin/plugins': {
+        const plugin = plugins.find(plugin => plugin.manifest.id === id)
+        if (!plugin) return notFound(route, 'plugin not found')
+        if (method === 'PUT' && !action) {
+          const { enabled = plugin.settings.enabled, values = {} } = body()
+          const publicValues = Object.fromEntries(Object.entries(values).map(([key, value]) => [
+            key, plugin.manifest.settings.some(field => field.key === key && field.type === 'secret')
+              ? { has_value: Boolean(value) } : value,
+          ]))
+          plugin.settings = { enabled, values: { ...plugin.settings.values, ...publicValues } }
+          return send({ settings: plugin.settings })
+        }
+        if (method === 'POST' && action === '/test') return send({ ok: true, message: '连接成功', duration_ms: 42 })
+        break
+      }
+      case 'admin/scrape/jobs': {
+        const job = jobs.get(id)
+        if (!job) return notFound(route, 'scrape job not found')
+        if (method === 'GET' && !action) return send({ job })
+        if (method === 'POST' && action === '/cancel') {
+          job.status = 'cancelled'
+          return send({ job })
+        }
+        break
+      }
+      case 'admin/games':
+        if (!game) return notFound(route, 'game not found')
+        if (method === 'GET' && action === '/executables') {
+          return send({ executables: [{ path: 'bin/game.exe', working_dir: 'bin' }] })
+        }
+        if (method === 'PUT' && action === '/meta') {
+          const meta = body()
+          Object.assign(game, meta, {
+            title: meta.title ?? game.folder_name, sort_title: meta.sort_title ?? meta.title ?? game.folder_name,
+          })
+          return send(game)
+        }
+        if (assetSlot && slots.includes(assetSlot) && (method === 'PUT' || method === 'DELETE')) {
+          if (method === 'PUT') game.assets[assetSlot] = gameAsset(id, assetSlot)
+          else delete game.assets[assetSlot]
+          return send({ assets: game.assets })
+        }
+        if (method === 'POST' && action === '/scrape/search') {
+          const { query = game.title, plugin_id = 'steam' } = body()
+          const plugin = plugins.find(plugin => plugin.manifest.id === plugin_id)
+          if (!plugin) return notFound(route, 'plugin not found')
+          const candidateId = plugin_id === 'vndb' ? 'v1000' : '1000'
+          return send({
+            query,
+            candidates: [{
+              id: candidateId, title: game.title, plugin_id, plugin_name: plugin.manifest.name,
+              subtitle: '示例搜索结果', thumb_url: game.assets.cover_p ?? null, year: '2025',
+              confidence: 0.95, is_current: game.external_ids[plugin.manifest.external_id_key] === candidateId,
+            }],
+            errors: [],
+          })
+        }
+        if (method === 'POST' && (action === '/scrape/apply' || action === '/scrape/auto')) {
+          const { plugin_id = 'steam', external_id = plugin_id === 'vndb' ? 'v1000' : '1000' } = body()
+          const plugin = plugins.find(plugin => plugin.manifest.id === plugin_id)
+          if (!plugin) return notFound(route, 'plugin not found')
+          game.external_ids[plugin.manifest.external_id_key] = external_id
+          if (action === '/scrape/apply') {
+            return send({ game, updated_fields: ['external_ids'], updated_assets: [], warnings: [] })
+          }
+          return send({ status: 'succeeded', plugin_id, matched_id: external_id, game, warnings: [] })
+        }
+        break
+    }
+    return notFound(route, 'Unmocked API: ' + method + ' ' + path)
+  })
+}
