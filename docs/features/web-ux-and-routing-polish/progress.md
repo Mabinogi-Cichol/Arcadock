@@ -22,7 +22,7 @@
 - **待办里程碑**：
   - [x] **P1**：后端数据模型与 API（SQLite v2 迁移、用户偏好与语言继承、插件双语言回退、库 Slug、异步 `rescan`）
   - [x] **P2**：前端个人设置页（`/settings`）、双语言标准 `<select>` 与可读 Slug 路由重构
-  - [ ] **P3**：异步扫描弹窗自动关闭、全局任务轮询、Banner 进度条、悬浮进度胶囊、控制台 Jellyfin 圆形角标进度与标签折叠筛选
+  - [x] **P3**：异步扫描弹窗自动关闭、全局任务轮询、Banner 进度条、悬浮进度胶囊、控制台 Jellyfin 圆形角标进度与标签折叠筛选
   - [ ] **P4**：Fluent 控件统一（Toggle Switch / `<select>` / 弹窗规范）、视觉与响应式缺陷修复（搜索框、6245px 溢出、移动端布局等）及 `/web-ui-verify` 全量回归验收
 
 ---
@@ -56,3 +56,19 @@
   - `pnpm --dir web typecheck`：通过（Codex 沙箱与本地均通过）
   - `pnpm --dir web build`：本地通过（Codex 沙箱内 `esbuild spawn EPERM` 受限，已在本地补跑通过，1.69s）
   - Codex Node 进程内模拟验证：覆盖登录拦截、偏好保存、主题预览撤回、库别名与双语言载荷、旧链接规范化与返回上下文。
+
+---
+
+## 2026-12-23：P3 全局进度体系、控制台圆形角标与标签折叠筛选完工
+
+- **Codex 会话**：`gpt-6.2-sol` / `thread_id: 01a29ef1-d2fa-7b20-89a9-df5c8fb6be05`
+- **已完成**（12 个文件：9 改 + 3 新增，均在授权边界内）：
+  - `web/src/api.ts`、`web/src/state/catalog.ts`：适配 `202 Accepted` 异步扫描响应；将管理员 `scrapeJobs`、扫描状态感知、取消任务与 2 秒自动轮询（空闲 0 请求、活跃转完成自动 `refreshCatalog()`）提升至全局 `catalog.ts`。
+  - `web/src/components/LibraryScrapeDialog.vue`、`web/src/views/HomeView.vue`：提交成功即自动关闭弹窗并弹出 Toast 提示，移除跳转复选框，统一主页/游戏库/控制台三处扫描入口。
+  - `web/src/components/ProgressRing.vue`（新建）、`web/src/components/TaskFloatWidget.vue`（新建）、`web/src/components/AppShell.vue`：挂载全站右下角悬浮进度胶囊（活跃浮现、点击展开亚克力浮层、全部结束后保持 5 秒完成提示态）。
+  - `web/src/views/ConsoleView.vue`、`web/src/components/LibraryJobDialog.vue`（新建）、`web/src/styles/fluent.css`：移除控制台卡片底部大块 `.library-scrape-status` 与重复按钮（收口至 `⋯` 菜单），封面右下角叠加 44×44px 圆形进度角标，点击圆环或菜单弹出独立刮削明细弹窗。
+  - `web/src/views/LibraryView.vue`、`web/src/views/GameDetailView.vue`：Banner 底部内嵌扫描/刮削进度条；库标签按命中降序默认展示前 10 个（选中置顶、展开 > 20 显示迷你筛选框）；`tag`/`meta`/`q`/`category` 统一 `router.replace` 同步 URL；详情页标签默认展示 8 个支持 `+N` 展开收起。
+- **验证结果**：
+  - `pnpm --dir web typecheck`：通过（Codex 沙箱与本地均通过）
+  - `pnpm --dir web build`：本地通过（Codex 沙箱内 `esbuild spawn EPERM` 受限，已在本地补跑通过，1.74s）
+  - Codex 内联 Node 验证：9 个 Vue 组件编译通过，模拟覆盖 `202` 自动关闭与 Toast、空闲停轮询、5 秒完成态、标签折叠与筛选持久化。
