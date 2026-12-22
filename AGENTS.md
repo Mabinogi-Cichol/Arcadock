@@ -24,4 +24,5 @@
 ## 验证门禁
 
 - **定向校验**：改 `core/` 须通过 `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings` 与受影响测试；改 `web/` 须通过类型检查与构建（仅改文档不跑无关构建）。
+- **Web UI 验收**：修改 Web 视图、组件、样式、路由或交互时，按 [web-ui-verify Skill](.agents/skills/web-ui-verify/SKILL.md) 核对验收报告与截图。
 - **端到端闭环自验**：涉及运行态、数据处理或界面交互的改动，交付前须在真实或贴近真实的环境中走通核心路径并核验实际产出（CLI/接口/浏览器），缺少观测手段时优先补齐最小只读诊断；实际验证命令与结果记入 `progress.md`（小修复记入提交说明）。
