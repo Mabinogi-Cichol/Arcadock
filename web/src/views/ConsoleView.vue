@@ -146,11 +146,26 @@ function togglePlugin(plugin: PluginInfo, event: Event) {
 
 const libraryCards = computed(() => libraries.value.map(lib => {
   const summary = catalog.libraries.find(library => library.id === lib.id)
+  const liveLib: AdminLibrary = summary
+    ? {
+        ...lib,
+        game_count: summary.game_count,
+        total_size_bytes: summary.total_size_bytes,
+        cover_url: summary.cover_url,
+        preview_covers: summary.preview_covers,
+        scanning: summary.scanning,
+        scan_progress: summary.scan_progress,
+      }
+    : lib
+  const scanning = Boolean(summary?.scanning)
+  const job = activeScrapeJobs.value.find(job => job.library_id === lib.id)
+  const progressPercent = scanning ? scanPercent(liveLib) : (job ? jobPercent(job) : undefined)
   return {
-    lib,
-    scanning: Boolean(summary?.scanning),
-    job: activeScrapeJobs.value.find(job => job.library_id === lib.id),
-    previewCovers: summary?.preview_covers ?? lib.preview_covers,
+    lib: liveLib,
+    scanning,
+    job,
+    progressPercent,
+    previewCovers: liveLib.preview_covers,
   }
 }))
 
@@ -647,7 +662,7 @@ async function removeUser() {
 
       <div class="library-card-grid">
         <article
-          v-for="{ lib, scanning, job, previewCovers } in libraryCards"
+          v-for="{ lib, scanning, job, progressPercent, previewCovers } in libraryCards"
           :key="lib.id"
           class="surface library-manage-card"
           :class="{ 'is-menu-open': openMenuId === lib.id }"
@@ -666,13 +681,13 @@ async function removeUser() {
               type="button"
               class="modal-surface library-job-badge"
               :aria-label="scanning
-                ? (scanPercent(lib) !== undefined
-                  ? `「${lib.name}」扫描 ${scanPercent(lib)}%，查看明细`
+                ? (progressPercent !== undefined
+                  ? `「${lib.name}」扫描 ${progressPercent}%，查看明细`
                   : `「${lib.name}」正在扫描，查看明细`)
-                : job && `「${lib.name}」刮削 ${jobPercent(job)}%，查看明细`"
+                : job && `「${lib.name}」刮削 ${progressPercent}%，查看明细`"
               @click.stop="openJobLibrary(lib)"
             >
-              <ProgressRing :percent="scanning ? scanPercent(lib) : (job ? jobPercent(job) : undefined)" />
+              <ProgressRing :percent="progressPercent" />
             </button>
 
             <span

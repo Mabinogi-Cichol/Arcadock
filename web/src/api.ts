@@ -268,6 +268,7 @@ export interface AdminLibrary {
   cover_url: string | null
   preview_covers: string[]
   scanning?: boolean
+  scan_progress?: ScanProgress | null
   paths: AdminLibraryPath[]
   scan?: ScanConfig
   scraper: ScraperConfig
