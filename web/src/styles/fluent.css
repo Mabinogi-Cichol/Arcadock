@@ -2554,10 +2554,13 @@ button, .button { border-color: var(--control-border); background: var(--control
 
 .library-card-grid:not(:has(.library-card-paths)) { grid-auto-rows: 1fr; }
 
-.library-card-media > .library-job-badge {
+.library-card-media > .library-job-badge,
+.home-library-media > .library-job-badge {
   position: absolute;
   right: 10px;
   bottom: 10px;
+  display: grid;
+  place-items: center;
   width: 44px;
   height: 44px;
   padding: 0;

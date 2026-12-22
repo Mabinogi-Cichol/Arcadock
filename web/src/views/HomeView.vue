@@ -3,14 +3,16 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, type AdminLibrary, type Game, type Library } from '../api'
 import { isAdmin } from '../state/auth'
-import { activeScrapeJobs, catalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
+import { activeScrapeJobs, catalog, errorMessage, jobPercent, refreshCatalog, scanPercent, toast } from '../state/catalog'
 import { formatSize } from '../utils/format'
 import { libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
 import GameCard from '../components/GameCard.vue'
 import LibraryCover from '../components/LibraryCover.vue'
 import LibraryImageDialog from '../components/LibraryImageDialog.vue'
+import LibraryJobDialog from '../components/LibraryJobDialog.vue'
 import LibraryScrapeDialog from '../components/LibraryScrapeDialog.vue'
+import ProgressRing from '../components/ProgressRing.vue'
 
 const SHELF_LIMIT = 12
 
@@ -24,6 +26,11 @@ const loadingScanLibrary = ref(false)
 const scrapingLibrary = ref<AdminLibrary | null>(null)
 const scanningAll = ref(false)
 const imageEditing = ref<Library | null>(null)
+const jobLibrary = ref<Library | null>(null)
+
+function activeJobFor(id: string) {
+  return activeScrapeJobs.value.find(job => job.library_id === id)
+}
 
 const trackRefs = new Map<string, HTMLElement>()
 const scrollState = ref<Record<string, { left: boolean; right: boolean }>>({})
@@ -266,8 +273,31 @@ onUnmounted(() => {
               :cover-url="lib.cover_url"
               :key="JSON.stringify(lib.preview_covers)"
               :preview-covers="lib.preview_covers"
-              :loading="isScanning(lib.id)"
             />
+
+            <button
+              v-if="isAdmin && (isScanning(lib.id) || activeJobFor(lib.id))"
+              type="button"
+              class="modal-surface library-job-badge"
+              :aria-label="isScanning(lib.id)
+                ? (scanPercent(lib) !== undefined
+                  ? `「${lib.name}」扫描 ${scanPercent(lib)}%，查看明细`
+                  : `「${lib.name}」正在扫描，查看明细`)
+                : `「${lib.name}」刮削 ${jobPercent(activeJobFor(lib.id)!)}%，查看明细`"
+              @click.stop="jobLibrary = lib"
+            >
+              <ProgressRing :percent="isScanning(lib.id) ? scanPercent(lib) : jobPercent(activeJobFor(lib.id)!)" />
+            </button>
+            <div
+              v-else-if="isScanning(lib.id) || activeJobFor(lib.id)"
+              class="modal-surface library-job-badge"
+              role="status"
+              :aria-label="isScanning(lib.id)
+                ? (scanPercent(lib) !== undefined ? `「${lib.name}」扫描 ${scanPercent(lib)}%` : `「${lib.name}」正在扫描`)
+                : `「${lib.name}」刮削 ${jobPercent(activeJobFor(lib.id)!)}%`"
+            >
+              <ProgressRing :percent="isScanning(lib.id) ? scanPercent(lib) : jobPercent(activeJobFor(lib.id)!)" />
+            </div>
 
             <div
               v-if="isAdmin"
@@ -437,6 +467,12 @@ onUnmounted(() => {
       v-if="isAdmin && scrapingLibrary"
       :library="scrapingLibrary"
       @close="scrapingLibrary = null"
+    />
+
+    <LibraryJobDialog
+      v-if="isAdmin && jobLibrary"
+      :library="jobLibrary"
+      @close="jobLibrary = null"
     />
 
     <LibraryImageDialog
