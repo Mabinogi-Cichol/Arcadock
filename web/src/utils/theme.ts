@@ -1,26 +1,36 @@
 import { ref } from 'vue'
+import type { UserPreferences } from '../api'
 
 const THEME_KEY = 'arcadock.theme'
+const systemLight = window.matchMedia('(prefers-color-scheme: light)')
+const saved = localStorage.getItem(THEME_KEY)
+let savedTheme: UserPreferences['theme'] = saved === 'dark' || saved === 'light' ? saved : 'system'
 
-function resolveInitialTheme(): boolean {
-  const saved = localStorage.getItem(THEME_KEY)
-  if (saved === 'dark') return true
-  if (saved === 'light') return false
-  return !window.matchMedia('(prefers-color-scheme: light)').matches
+export const themePreference = ref(savedTheme)
+export const isDarkTheme = ref(false)
+
+function renderTheme() {
+  const theme = themePreference.value
+  isDarkTheme.value = theme === 'system' ? !systemLight.matches : theme === 'dark'
+  document.documentElement.dataset.theme = isDarkTheme.value ? 'dark' : 'light'
 }
 
-export const isDarkTheme = ref(resolveInitialTheme())
+export function applyTheme(theme: UserPreferences['theme'], persist = true) {
+  themePreference.value = theme
+  renderTheme()
+  if (persist) {
+    savedTheme = theme
+    localStorage.setItem(THEME_KEY, theme)
+  }
+}
 
-export function applyTheme(dark = isDarkTheme.value) {
-  isDarkTheme.value = dark
-  const value = dark ? 'dark' : 'light'
-  document.documentElement.dataset.theme = value
-  localStorage.setItem(THEME_KEY, value)
+export function restoreTheme() {
+  applyTheme(savedTheme, false)
 }
 
 export function toggleTheme() {
-  applyTheme(!isDarkTheme.value)
+  applyTheme(isDarkTheme.value ? 'light' : 'dark')
 }
 
-// 启动时立即应用一次主题，避免首屏闪烁
-applyTheme(isDarkTheme.value)
+systemLight.addEventListener('change', renderTheme)
+renderTheme()

@@ -6,6 +6,7 @@ import ChangePasswordDialog from './ChangePasswordDialog.vue'
 import { auth, isAdmin, logout } from '../state/auth'
 import { catalog, clearCatalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
 import { isDarkTheme, toggleTheme } from '../utils/theme'
+import { libraryPath } from '../utils/slug'
 
 const route = useRoute()
 const router = useRouter()
@@ -177,8 +178,8 @@ onUnmounted(() => {
           <RouterLink
             v-for="lib in catalog.libraries"
             :key="lib.id"
-            :to="`/libraries/${encodeURIComponent(lib.id)}`"
-            :class="{ selected: route.path === `/libraries/${encodeURIComponent(lib.id)}` || route.params.id === lib.id }"
+            :to="libraryPath(lib)"
+            :class="{ selected: route.name === 'library' && (route.params.slug === lib.slug || route.params.slug === lib.id) }"
           >
             <span>
               <FluentIcon name="library" />
@@ -234,6 +235,13 @@ onUnmounted(() => {
               </div>
 
               <div class="dropdown-divider"></div>
+
+              <RouterLink to="/settings" class="button dropdown-item" role="menuitem" @click="closeMenu">
+                <span class="dropdown-item-label">
+                  <FluentIcon name="settings" />
+                  <span>个人设置</span>
+                </span>
+              </RouterLink>
 
               <button
                 v-if="isAdmin && !isConsole"

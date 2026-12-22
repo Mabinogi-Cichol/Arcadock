@@ -1,21 +1,24 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { api, type Detail } from '../api'
 import { isAdmin } from '../state/auth'
 import { catalog, errorMessage } from '../state/catalog'
 import { formatNumber, formatSize } from '../utils/format'
+import { gamePath, libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
 import GameScrapeDialog from '../components/GameScrapeDialog.vue'
 import GameManageDrawer from '../components/GameManageDrawer.vue'
 
 const route = useRoute()
+const router = useRouter()
+const gameId = computed(() => route.params.gameId as string | undefined)
 const game = ref<Detail | null>(null)
 const loading = ref(true)
 const error = ref('')
 const drawer = ref(false)
 const scraping = ref(false)
-watch(() => route.params.id, () => { scraping.value = false })
+watch(gameId, () => { scraping.value = false })
 const hint = ref(false)
 const logoFailed = ref(false)
 const coverFailed = ref(false)
@@ -35,25 +38,42 @@ const componentLabels: Record<string, string> = {
   soundtrack: '原声音乐',
   ost: '原声音乐',
 }
-const libraryPath = computed(() => `/libraries/${encodeURIComponent(game.value!.library_id)}`)
+function pathForLibrary(id: string) {
+  return libraryPath(catalog.libraries.find(library => library.id === id) ?? { id })
+}
+
 const libraryName = computed(() => {
   const id = game.value?.library_id
   return catalog.libraries.find(library => library.id === id)?.name ?? id
 })
 
+let requestId = 0
 async function load() {
+  const id = gameId.value
+  if (!id) return
+  const current = ++requestId
   loading.value = true
   error.value = ''
   try {
-    game.value = await api.game(String(route.params.id))
+    const detail = await api.game(id)
+    if (current === requestId && id === gameId.value) game.value = detail
   } catch (e) {
-    error.value = errorMessage(e)
+    if (current === requestId) error.value = errorMessage(e)
   } finally {
-    loading.value = false
+    if (current === requestId) loading.value = false
   }
 }
 
-watch(() => route.params.id, load, { immediate: true })
+watch(gameId, load, { immediate: true })
+
+watch([game, () => route.fullPath], ([detail]) => {
+  if (!detail || detail.id !== gameId.value) return
+  const path = gamePath(detail)
+  const { from, fromLibrary, ...query } = route.query
+  if (route.path !== path || from !== undefined || fromLibrary !== undefined) {
+    router.replace({ path, query, hash: route.hash })
+  }
+})
 
 watch(
   () => [route.query.manage, isAdmin.value] as const,
@@ -79,24 +99,22 @@ function image(url?: string) {
   return url ? `${url}?v=${stamp.value}` : undefined
 }
 
+const returnState = computed(() => {
+  const history = router.options.history
+  return history.location === route.fullPath ? history.state : {}
+})
+
 const backTarget = computed(() => {
-  const fromLibrary = typeof route.query.fromLibrary === 'string' ? route.query.fromLibrary : ''
-  if (fromLibrary) {
-    return `/libraries/${encodeURIComponent(fromLibrary)}`
-  }
-  const from = typeof route.query.from === 'string' ? route.query.from : ''
+  const { fromLibrary, from } = returnState.value
+  if (typeof fromLibrary === 'string' && fromLibrary) return pathForLibrary(fromLibrary)
   if (from === 'all') return '/all'
   if (from === 'home') return '/'
-  if (game.value?.library_id) {
-    return `/libraries/${encodeURIComponent(game.value.library_id)}`
-  }
-  return '/'
+  return game.value?.library_id ? pathForLibrary(game.value.library_id) : '/'
 })
 
 const backLabel = computed(() => {
-  const fromLibrary = typeof route.query.fromLibrary === 'string' ? route.query.fromLibrary : ''
+  const { fromLibrary, from } = returnState.value
   if (fromLibrary) return '返回游戏库'
-  const from = typeof route.query.from === 'string' ? route.query.from : ''
   if (from === 'all') return '返回全部游戏'
   if (from === 'home') return '返回主页'
   return '返回游戏库'
@@ -155,10 +173,10 @@ const backLabel = computed(() => {
             <h1 v-else>{{ game.title }}</h1>
 
             <nav v-if="game.category_path.length" class="category-breadcrumb small" aria-label="目录分类路径">
-              <RouterLink :to="libraryPath">{{ libraryName }}</RouterLink>
+              <RouterLink :to="pathForLibrary(game.library_id)">{{ libraryName }}</RouterLink>
               <template v-for="(segment, index) in game.category_path" :key="index">
                 <span aria-hidden="true">/</span>
-                <RouterLink :to="{ path: libraryPath, query: { category: game.category_path.slice(0, index + 1).join('/') } }">
+                <RouterLink :to="{ path: pathForLibrary(game.library_id), query: { category: game.category_path.slice(0, index + 1).join('/') } }">
                   {{ segment }}
                 </RouterLink>
               </template>

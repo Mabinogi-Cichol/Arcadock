@@ -5,6 +5,7 @@ import { api, type Game, type Library } from '../api'
 import { isAdmin } from '../state/auth'
 import { catalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
 import { formatSize } from '../utils/format'
+import { libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
 import GameCard from '../components/GameCard.vue'
 import LibraryCover from '../components/LibraryCover.vue'
@@ -153,7 +154,7 @@ function onDocumentKeyDown(event: KeyboardEvent) {
 }
 
 function goLibrary(lib: Library) {
-  router.push(`/libraries/${encodeURIComponent(lib.id)}`)
+  router.push(libraryPath(lib))
 }
 
 function goConsoleLibraries() {
@@ -389,7 +390,7 @@ onUnmounted(() => {
             <span class="count">{{ shelf.total }}</span>
           </div>
           <RouterLink
-            :to="`/libraries/${encodeURIComponent(shelf.library.id)}`"
+            :to="libraryPath(shelf.library)"
             class="shelf-more-link"
           >
             <span>查看全部</span>

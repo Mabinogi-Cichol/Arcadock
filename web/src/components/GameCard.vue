@@ -1,10 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
 import type { Game } from '../api'
 import { formatSize } from '../utils/format'
-
-const route = useRoute()
+import { gamePath } from '../utils/slug'
 
 const props = withDefaults(
   defineProps<{
@@ -34,28 +32,10 @@ const imageSrc = computed(() => {
   return assets.cover_p || ''
 })
 
-const detailTo = computed(() => {
-  const query: Record<string, string> = {}
-  const libId =
-    props.fromLibrary ||
-    (typeof route.params.id === 'string' && route.params.id ? route.params.id : '') ||
-    (typeof route.query.library === 'string' && route.query.library ? route.query.library : '')
-
-  if (libId) {
-    query.fromLibrary = libId
-  } else if (props.from) {
-    query.from = props.from
-  } else if (route.path === '/all') {
-    query.from = 'all'
-  } else if (route.path === '/') {
-    query.from = 'home'
-  }
-
-  return {
-    path: `/games/${encodeURIComponent(props.game.id)}`,
-    query,
-  }
-})
+const detailTo = computed(() => ({
+  path: gamePath(props.game),
+  state: { fromLibrary: props.fromLibrary, from: props.from },
+}))
 
 const compactTags = computed(() => props.game.tags.slice(0, 3))
 

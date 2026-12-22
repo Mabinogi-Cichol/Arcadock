@@ -8,6 +8,7 @@ import {
 import { auth } from '../state/auth'
 import { catalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
 import { formatSize, formatTime } from '../utils/format'
+import { gamePath, libraryPath } from '../utils/slug'
 import LibraryCover from '../components/LibraryCover.vue'
 import LibraryScrapeDialog from '../components/LibraryScrapeDialog.vue'
 import LibraryEditorDialog from '../components/LibraryEditorDialog.vue'
@@ -495,7 +496,7 @@ function openDeleteLibrary(lib: AdminLibrary) {
 
 function browseLibrary(lib: AdminLibrary) {
   closeCardMenu()
-  router.push(`/libraries/${encodeURIComponent(lib.id)}`)
+  router.push(libraryPath(lib))
 }
 
 async function coverUpdated(coverUrl: string | null) {
@@ -683,8 +684,8 @@ async function removeUser() {
                     v-for="lib in catalog.libraries"
                     :key="lib.id"
                     tabindex="0"
-                    @click="$router.push(`/libraries/${encodeURIComponent(lib.id)}`)"
-                    @keydown.enter="$router.push(`/libraries/${encodeURIComponent(lib.id)}`)"
+                    @click="$router.push(libraryPath(lib))"
+                    @keydown.enter="$router.push(libraryPath(lib))"
                   >
                     <td>{{ lib.name }}</td>
                     <td>{{ lib.id }}</td>
@@ -728,7 +729,7 @@ async function removeUser() {
             <RouterLink
               v-if="item.item_id"
               class="text-button"
-              :to="{ path: `/games/${item.item_id}`, query: { manage: '1' } }"
+              :to="{ path: gamePath({ id: item.item_id, title: item.item_title }), query: { manage: '1' } }"
             >
               前往修正 →
             </RouterLink>
@@ -888,8 +889,6 @@ async function removeUser() {
             </div>
 
             <p class="library-card-meta muted small">
-              <span>{{ lib.id }}</span>
-              <span>·</span>
               <span>{{ lib.game_count }} 款</span>
               <span>·</span>
               <span>{{ formatSize(lib.total_size_bytes) }}</span>
@@ -957,7 +956,7 @@ async function removeUser() {
                     <summary>明细</summary>
                     <ul v-if="libJob.detail.items.length" class="scrape-items">
                       <li v-for="item in libJob.detail.items" :key="item.item_id">
-                        <RouterLink :to="`/games/${encodeURIComponent(item.item_id)}`">{{ item.item_title || '已移除的游戏' }}</RouterLink>
+                        <RouterLink :to="gamePath({ id: item.item_id, title: item.item_title })">{{ item.item_title || '已移除的游戏' }}</RouterLink>
                         · {{ itemStatuses[item.status] }}
                         <div v-for="(warning, index) in item.warnings" :key="index" class="muted small">{{ warning }}</div>
                       </li>

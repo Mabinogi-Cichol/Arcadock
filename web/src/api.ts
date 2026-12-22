@@ -8,6 +8,12 @@ export interface LibraryAccess {
   library_ids: string[]
 }
 
+export interface UserPreferences {
+  theme: 'system' | 'dark' | 'light'
+  metadata_language: string
+  metadata_fallback_language: string
+}
+
 export interface AuthUser {
   id: string
   username: string
@@ -15,6 +21,7 @@ export interface AuthUser {
   role: UserRole
   disabled: boolean
   library_access: LibraryAccess
+  preferences: UserPreferences
   created_at: string
   updated_at: string
 }
@@ -64,6 +71,7 @@ export interface UpdateUserPayload {
 
 export interface Library {
   id: string
+  slug?: string
   name: string
   game_count: number
   path_count: number
@@ -92,14 +100,14 @@ export interface ScraperConfig {
   enabled: boolean
   providers: string[]
   default_mode: ScrapeMode
-  language: string
+  language?: string | null
+  fallback_language?: string | null
 }
 
 export const defaultScraperConfig: ScraperConfig = {
   enabled: true,
   providers: ['steam', 'vndb'],
   default_mode: 'fill_missing',
-  language: 'schinese',
 }
 
 export interface PluginNetworkSettings {
@@ -245,6 +253,7 @@ export interface AdminLibraryPath {
 
 export interface AdminLibrary {
   id: string
+  slug?: string
   name: string
   game_count: number
   error_count: number
@@ -305,6 +314,7 @@ export interface DirListing {
 
 export interface LibraryPayload {
   name: string
+  slug?: string
   paths: string[]
   scan?: ScanConfig
   scraper?: ScraperConfig
@@ -484,6 +494,8 @@ export const api = {
   logout: () =>
     request<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
   authMe: () => request<{ user: AuthUser }>('/auth/me'),
+  updatePreferences: (payload: UserPreferences) =>
+    sendJson<{ user: AuthUser }>('/auth/preferences', 'PUT', payload),
   changePassword: (payload: ChangePasswordPayload) =>
     request<{ ok: boolean }>('/auth/password', {
       method: 'PUT',

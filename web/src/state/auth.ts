@@ -5,7 +5,9 @@ import {
   type ChangePasswordPayload,
   type LoginPayload,
   type SetupPayload,
+  type UserPreferences,
 } from '../api'
+import { applyTheme } from '../utils/theme'
 
 export const auth = reactive<{
   checked: boolean
@@ -22,6 +24,11 @@ export const auth = reactive<{
 export const isAuthenticated = computed(() => auth.user !== null)
 export const isAdmin = computed(() => auth.user?.role === 'admin')
 
+function setUser(user: AuthUser | null) {
+  auth.user = user
+  if (user?.preferences) applyTheme(user.preferences.theme)
+}
+
 export function clearAuth() {
   auth.user = null
 }
@@ -30,7 +37,7 @@ export async function checkAuthStatus(): Promise<void> {
   try {
     const status = await api.authStatus()
     auth.initialized = status.initialized
-    auth.user = status.authenticated ? status.user : null
+    setUser(status.authenticated ? status.user : null)
     auth.bootError = ''
   } catch (error) {
     auth.bootError = error instanceof Error ? error.message : '无法连接服务端'
@@ -43,7 +50,7 @@ export async function checkAuthStatus(): Promise<void> {
 export async function setup(payload: SetupPayload): Promise<AuthUser> {
   const result = await api.setup(payload)
   auth.initialized = true
-  auth.user = result.user
+  setUser(result.user)
   auth.checked = true
   auth.bootError = ''
   return result.user
@@ -52,7 +59,7 @@ export async function setup(payload: SetupPayload): Promise<AuthUser> {
 export async function login(payload: LoginPayload): Promise<AuthUser> {
   const result = await api.login(payload)
   auth.initialized = true
-  auth.user = result.user
+  setUser(result.user)
   auth.checked = true
   auth.bootError = ''
   return result.user
@@ -68,4 +75,10 @@ export async function logout(): Promise<void> {
 
 export async function changePassword(payload: ChangePasswordPayload): Promise<void> {
   await api.changePassword(payload)
+}
+
+export async function updatePreferences(payload: UserPreferences): Promise<void> {
+  const user = auth.user
+  const result = await api.updatePreferences(payload)
+  if (auth.user === user) setUser(result.user)
 }

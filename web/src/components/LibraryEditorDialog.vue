@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { api, defaultScraperConfig, scrapeModeLabels, type PluginInfo, type AdminLibrary, type AdminLibraryPath, type ScanConfig, type ScanMode, type ScanPreviewResult } from '../api'
+import { auth } from '../state/auth'
 import { errorMessage } from '../state/catalog'
+import { metadataLanguages, metadataLanguageName } from '../utils/language'
 import DirPickerDialog from './DirPickerDialog.vue'
 import FluentIcon from './FluentIcon.vue'
 
@@ -13,14 +15,21 @@ const emit = defineEmits<{
 }>()
 
 const name = ref(props.library?.name || '')
+const slug = ref(props.library?.slug ?? '')
 const paths = ref(props.library?.paths.map(p => p.raw) || [''])
 const picker = ref<number | null>(null)
 const busy = ref(false)
 const error = ref('')
 const initialScan: ScanConfig = props.library?.scan ?? { mode: 'auto' }
 const showScanRules = ref(false)
-const initialScraper = props.library?.scraper ?? { ...defaultScraperConfig, providers: ['steam', 'vndb'] }
-const scraper = ref({ ...initialScraper, providers: [...initialScraper.providers] })
+const initialScraper = props.library?.scraper ?? defaultScraperConfig
+const scraper = ref({
+  ...initialScraper,
+  providers: [...initialScraper.providers],
+  language: initialScraper.language ?? null,
+  fallback_language: initialScraper.fallback_language ?? null,
+})
+const preferences = computed(() => auth.user?.preferences)
 const showScraper = ref(false)
 const availablePlugins = ref<PluginInfo[] | null>(null)
 const loadingPlugins = ref(false)
@@ -165,8 +174,8 @@ async function save() {
     showScanRules.value = true
     return
   }
-  if (!scraper.value.providers.length || !scraper.value.language.trim()) {
-    error.value = '请至少选择一个插件并填写元数据语言。'
+  if (!scraper.value.providers.length) {
+    error.value = '请至少选择一个插件。'
     showScraper.value = true
     return
   }
@@ -175,9 +184,10 @@ async function save() {
   try {
     const payload = {
       name: name.value.trim(),
+      slug: slug.value.trim() || undefined,
       paths: paths.value.map(p => p.trim()),
       scan: props.library && scan.value === initialScan ? props.library.scan : scan.value,
-      scraper: { ...scraper.value, language: scraper.value.language.trim() },
+      scraper: scraper.value,
     }
     if (props.library) {
       await api.updateLibrary(props.library.id, payload)
@@ -224,6 +234,10 @@ async function save() {
           <label>
             名称
             <input v-model="name" :disabled="busy" required placeholder="例如：独立游戏">
+          </label>
+          <label>
+            库 URL 别名
+            <input v-model="slug" :disabled="busy" placeholder="留空时根据名称自动生成">
           </label>
         </section>
 
@@ -388,13 +402,19 @@ async function save() {
             </label>
             <label>
               首选元数据语言
-              <input v-model="scraper.language" list="scraper-languages" :disabled="busy">
-              <datalist id="scraper-languages">
-                <option value="schinese">简体中文</option>
-                <option value="tchinese">繁体中文</option>
-                <option value="english">英语</option>
-                <option value="japanese">日语</option>
-              </datalist>
+              <select v-model="scraper.language" :disabled="busy">
+                <option :value="null">默认（跟随用户设置{{ preferences ? `：${metadataLanguageName(preferences.metadata_language)}` : '' }}）</option>
+                <option v-if="scraper.language && !Object.hasOwn(metadataLanguages, scraper.language)" :value="scraper.language">{{ scraper.language }}</option>
+                <option v-for="(label, code) in metadataLanguages" :key="code" :value="code">{{ label }}</option>
+              </select>
+            </label>
+            <label>
+              第二语言（回退）
+              <select v-model="scraper.fallback_language" :disabled="busy">
+                <option :value="null">默认（跟随用户设置{{ preferences ? `：${metadataLanguageName(preferences.metadata_fallback_language)}` : '' }}）</option>
+                <option value="">不回退（仅使用首选语言）</option>
+                <option v-for="(label, code) in metadataLanguages" :key="code" :value="code">{{ label }}</option>
+              </select>
             </label>
           </template>
         </section>

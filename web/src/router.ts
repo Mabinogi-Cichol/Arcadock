@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { auth, checkAuthStatus, isAdmin, isAuthenticated } from './state/auth'
 import { toast } from './state/catalog'
+import { libraryPath } from './utils/slug'
 import HomeView from './views/HomeView.vue'
 import LibraryView from './views/LibraryView.vue'
 import GameDetailView from './views/GameDetailView.vue'
@@ -8,6 +9,7 @@ import ConsoleView from './views/ConsoleView.vue'
 import PluginDetailView from './views/PluginDetailView.vue'
 import SetupView from './views/SetupView.vue'
 import LoginView from './views/LoginView.vue'
+import SettingsView from './views/SettingsView.vue'
 import NotFoundView from './views/NotFoundView.vue'
 
 function safeRedirect(target: unknown): string {
@@ -24,8 +26,10 @@ const router = createRouter({
     { path: '/login', component: LoginView, meta: { bare: true } },
     { path: '/', component: HomeView },
     { path: '/all', component: LibraryView },
-    { path: '/libraries/:id', component: LibraryView },
-    { path: '/games/:id', component: GameDetailView },
+    { path: '/libraries/:slug', name: 'library', component: LibraryView },
+    { path: '/games/:slug~:gameId', component: GameDetailView },
+    { path: '/games/:gameId', component: GameDetailView },
+    { path: '/settings', component: SettingsView },
     { path: '/console', component: ConsoleView },
     { path: '/console/plugins/:id', component: PluginDetailView },
     { path: '/ops', redirect: '/console' },
@@ -68,9 +72,9 @@ router.beforeEach(async to => {
     return { path: safeRedirect(to.query.redirect), replace: true }
   }
 
-  // 兼容旧链接 /?library=<id> 自动重定向至 /libraries/:id
+  // 兼容旧链接 /?library=<id>
   if (to.path === '/' && typeof to.query.library === 'string' && to.query.library) {
-    return { path: `/libraries/${encodeURIComponent(to.query.library)}`, replace: true }
+    return { path: libraryPath({ id: to.query.library }), replace: true }
   }
 
   // 普通用户拦截控制台访问

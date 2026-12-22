@@ -5,6 +5,7 @@ import { api, type AdminLibrary, type Game } from '../api'
 import { isAdmin } from '../state/auth'
 import { catalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
 import { formatSize } from '../utils/format'
+import { libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
 import GameCard from '../components/GameCard.vue'
 import LibraryCover from '../components/LibraryCover.vue'
@@ -86,19 +87,19 @@ async function onLibraryScanned() {
   }
 }
 
-const libraryId = computed(() => {
-  if (typeof route.params.id === 'string' && route.params.id) {
-    return route.params.id
-  }
-  if (typeof route.query.library === 'string' && route.query.library) {
-    return route.query.library
-  }
-  return ''
-})
+const librarySlug = computed(() => route.name === 'library' ? route.params.slug as string : '')
+const libraryKey = computed(() => librarySlug.value || (typeof route.query.library === 'string' ? route.query.library : ''))
 
 const currentLibrary = computed(() =>
-  libraryId.value ? catalog.libraries.find(l => l.id === libraryId.value) || null : null
+  catalog.libraries.find(l => l.id === libraryKey.value || l.slug === libraryKey.value)
 )
+const libraryId = computed(() => currentLibrary.value?.id ?? libraryKey.value)
+
+watch([currentLibrary, librarySlug], ([library, slug]) => {
+  if (library?.slug && slug === library.id && slug !== library.slug) {
+    router.replace({ path: libraryPath(library), query: route.query, hash: route.hash })
+  }
+}, { immediate: true })
 
 const missingLibrary = computed(
   () => !!libraryId.value && catalog.revision > 0 && !currentLibrary.value
@@ -283,10 +284,18 @@ function openImageFromEditor() {
 }
 
 async function onLibrarySaved() {
+  const id = managingLibrary.value?.id
+  const viewingEditedLibrary = id === currentLibrary.value?.id
+  const path = route.path
   showEditor.value = false
   managingLibrary.value = null
   try {
     await refreshCatalog()
+    const library = catalog.libraries.find(lib => lib.id === id)
+    if (library && viewingEditedLibrary && librarySlug.value && route.path === path) {
+      const nextPath = libraryPath(library)
+      if (nextPath !== path) await router.replace({ path: nextPath, query: route.query, hash: route.hash })
+    }
     toast('游戏库设置已保存')
   } catch (e) {
     toast(`刷新失败：${errorMessage(e)}`)
