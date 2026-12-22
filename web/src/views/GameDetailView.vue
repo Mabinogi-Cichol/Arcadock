@@ -18,7 +18,15 @@ const loading = ref(true)
 const error = ref('')
 const drawer = ref(false)
 const scraping = ref(false)
-watch(gameId, () => { scraping.value = false })
+const tagsExpanded = ref(false)
+const visibleTags = computed(() => {
+  const tags = game.value?.steam?.tags ?? []
+  return tagsExpanded.value ? tags : tags.slice(0, 8)
+})
+watch(gameId, () => {
+  scraping.value = false
+  tagsExpanded.value = false
+})
 const hint = ref(false)
 const logoFailed = ref(false)
 const coverFailed = ref(false)
@@ -105,11 +113,16 @@ const returnState = computed(() => {
 })
 
 const backTarget = computed(() => {
-  const { fromLibrary, from } = returnState.value
-  if (typeof fromLibrary === 'string' && fromLibrary) return pathForLibrary(fromLibrary)
-  if (from === 'all') return '/all'
+  const { back, fromLibrary, from } = returnState.value
   if (from === 'home') return '/'
-  return game.value?.library_id ? pathForLibrary(game.value.library_id) : '/'
+  const libraryId = typeof fromLibrary === 'string' ? fromLibrary : game.value?.library_id
+  const path = from === 'all' ? '/all' : libraryId ? pathForLibrary(libraryId) : '/'
+  if (typeof back === 'string' && (fromLibrary || from === 'all')) {
+    const previous = router.resolve(back)
+    if (previous.path === path || (fromLibrary && previous.path === '/all'
+      && typeof previous.query.library === 'string')) return previous.fullPath
+  }
+  return path
 })
 
 const backLabel = computed(() => {
@@ -198,7 +211,15 @@ const backLabel = computed(() => {
             </div>
 
             <div class="detail-tags">
-              <span v-for="t in game.steam.tags" :key="t" class="chip">{{ t }}</span>
+              <span v-for="t in visibleTags" :key="t" class="chip">{{ t }}</span>
+              <button
+                v-if="game.steam.tags.length > 8"
+                type="button"
+                class="chip"
+                :aria-expanded="tagsExpanded"
+                :aria-label="tagsExpanded ? '收起标签' : `展开其余 ${game.steam.tags.length - 8} 个标签`"
+                @click="tagsExpanded = !tagsExpanded"
+              >{{ tagsExpanded ? '收起' : `+${game.steam.tags.length - 8}` }}</button>
             </div>
 
             <div class="actions">

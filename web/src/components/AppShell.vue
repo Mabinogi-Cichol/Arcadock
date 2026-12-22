@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import FluentIcon from './FluentIcon.vue'
 import ChangePasswordDialog from './ChangePasswordDialog.vue'
+import TaskFloatWidget from './TaskFloatWidget.vue'
 import { auth, isAdmin, logout } from '../state/auth'
 import { catalog, clearCatalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
 import { isDarkTheme, toggleTheme } from '../utils/theme'
@@ -296,5 +297,6 @@ onUnmounted(() => {
     </main>
 
     <ChangePasswordDialog v-if="showChangePassword" @close="showChangePassword = false" />
+    <TaskFloatWidget v-if="auth.user" />
   </div>
 </template>

@@ -1,15 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { api, type Game, type Library } from '../api'
+import { api, type AdminLibrary, type Game, type Library } from '../api'
 import { isAdmin } from '../state/auth'
-import { catalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
+import { activeScrapeJobs, catalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
 import { formatSize } from '../utils/format'
 import { libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
 import GameCard from '../components/GameCard.vue'
 import LibraryCover from '../components/LibraryCover.vue'
 import LibraryImageDialog from '../components/LibraryImageDialog.vue'
+import LibraryScrapeDialog from '../components/LibraryScrapeDialog.vue'
 
 const SHELF_LIMIT = 12
 
@@ -19,7 +20,8 @@ const games = ref<Game[]>([])
 const hasLoaded = ref(false)
 const error = ref('')
 const openMenuId = ref<string | null>(null)
-const scanningIds = ref<Set<string>>(new Set())
+const loadingScanLibrary = ref(false)
+const scrapingLibrary = ref<AdminLibrary | null>(null)
 const scanningAll = ref(false)
 const imageEditing = ref<Library | null>(null)
 
@@ -128,7 +130,6 @@ watch(shelves, async () => {
 })
 
 function isScanning(id: string) {
-  if (scanningIds.value.has(id)) return true
   return Boolean(catalog.libraries.find(lib => lib.id === id)?.scanning)
 }
 
@@ -167,24 +168,18 @@ function openImageDialog(lib: Library) {
   imageEditing.value = lib
 }
 
-async function rescanSingleLibrary(lib: Library) {
+async function openScanLibrary(lib: Library) {
   closeCardMenu()
-  if (scanningIds.value.has(lib.id)) return
-  const next = new Set(scanningIds.value)
-  next.add(lib.id)
-  scanningIds.value = next
+  if (loadingScanLibrary.value) return
+  loadingScanLibrary.value = true
   try {
-    const data = await api.rescanLibrary(lib.id)
-    await refreshCatalog()
-    toast(
-      `「${lib.name}」扫描完成：耗时 ${data.duration_ms} ms · ${data.scan_errors.length} 条异常`
-    )
+    const { libraries } = await api.adminLibraries()
+    scrapingLibrary.value = libraries.find(library => library.id === lib.id) ?? null
+    if (!scrapingLibrary.value) toast('未找到该游戏库的配置信息')
   } catch (e) {
-    toast(`「${lib.name}」扫描失败：${errorMessage(e)}`)
+    toast(`读取游戏库配置失败：${errorMessage(e)}`)
   } finally {
-    const done = new Set(scanningIds.value)
-    done.delete(lib.id)
-    scanningIds.value = done
+    loadingScanLibrary.value = false
   }
 }
 
@@ -269,6 +264,7 @@ onUnmounted(() => {
               :library-id="lib.id"
               :name="lib.name"
               :cover-url="lib.cover_url"
+              :key="JSON.stringify(lib.preview_covers)"
               :preview-covers="lib.preview_covers"
               :loading="isScanning(lib.id)"
             />
@@ -300,8 +296,8 @@ onUnmounted(() => {
                     type="button"
                     class="dropdown-item"
                     role="menuitem"
-                    :disabled="isScanning(lib.id)"
-                    @click="rescanSingleLibrary(lib)"
+                    :disabled="loadingScanLibrary || isScanning(lib.id) || activeScrapeJobs.some(job => job.library_id === lib.id)"
+                    @click="openScanLibrary(lib)"
                   >
                     <span class="dropdown-item-label">
                       <FluentIcon name="refresh" :class="{ spinning: isScanning(lib.id) }" />
@@ -436,6 +432,12 @@ onUnmounted(() => {
         </div>
       </section>
     </template>
+
+    <LibraryScrapeDialog
+      v-if="isAdmin && scrapingLibrary"
+      :library="scrapingLibrary"
+      @close="scrapingLibrary = null"
+    />
 
     <LibraryImageDialog
       v-if="imageEditing"

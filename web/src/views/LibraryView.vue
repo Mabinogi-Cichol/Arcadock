@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 import { api, type AdminLibrary, type Game } from '../api'
 import { isAdmin } from '../state/auth'
-import { catalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
+import { activeScrapeJobs, cancelScrapeJob, catalog, errorMessage, jobPercent, refreshCatalog, toast } from '../state/catalog'
 import { formatSize } from '../utils/format'
 import { libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
@@ -11,6 +11,7 @@ import GameCard from '../components/GameCard.vue'
 import LibraryCover from '../components/LibraryCover.vue'
 import LibraryEditorDialog from '../components/LibraryEditorDialog.vue'
 import LibraryScrapeDialog from '../components/LibraryScrapeDialog.vue'
+import LibraryJobDialog from '../components/LibraryJobDialog.vue'
 import LibraryImageDialog from '../components/LibraryImageDialog.vue'
 
 type ViewMode = 'poster' | 'wide' | 'list'
@@ -48,10 +49,32 @@ const router = useRouter()
 const games = ref<Game[]>([]),
   hasLoaded = ref(false),
   fetching = ref(false),
-  error = ref(''),
-  search = ref(''),
-  tag = ref(''),
-  metaFilter = ref<MetaFilter>('all')
+  error = ref('')
+
+function queryValue(key: string) {
+  const value = route.query[key]
+  return typeof value === 'string' ? value : ''
+}
+
+function replaceFilters(query: LocationQueryRaw) {
+  return router.replace({ query: { ...route.query, ...query }, hash: route.hash })
+}
+
+const search = computed({
+  get: () => queryValue('q'),
+  set: value => { void replaceFilters({ q: value || undefined }) },
+})
+const tag = computed({
+  get: () => queryValue('tag'),
+  set: value => { void replaceFilters({ tag: value || undefined }) },
+})
+const metaFilter = computed<MetaFilter>({
+  get: () => {
+    const value = queryValue('meta')
+    return value === 'complete' || value === 'pending' ? value : 'all'
+  },
+  set: value => { void replaceFilters({ meta: value === 'all' ? undefined : value }) },
+})
 
 const viewMode = ref<ViewMode>(readStorage(VIEW_MODE_KEY, ['poster', 'wide', 'list'] as const, 'poster'))
 const sortBy = ref<SortBy>(readStorage(SORT_BY_KEY, ['title', 'size', 'folder', 'metadata'] as const, 'title'))
@@ -62,6 +85,9 @@ const showEditor = ref(false)
 const imageEditing = ref<AdminLibrary | null>(null)
 const loadingManage = ref(false)
 const scrapingLibrary = ref<AdminLibrary | null>(null)
+const showJob = ref(false)
+const tagsExpanded = ref(false)
+const tagSearch = ref('')
 
 async function openScanLibrary() {
   const id = currentLibrary.value?.id
@@ -76,14 +102,6 @@ async function openScanLibrary() {
     toast('无法读取游戏库配置信息')
   } finally {
     loadingManage.value = false
-  }
-}
-
-async function onLibraryScanned() {
-  try {
-    await refreshCatalog()
-  } catch (e) {
-    toast(`刷新失败：${errorMessage(e)}`)
   }
 }
 
@@ -112,7 +130,8 @@ const totalSizeBytes = computed(() => {
   return games.value.reduce((sum, g) => sum + g.size_bytes, 0)
 })
 
-const isLibraryBusy = computed(() => Boolean(currentLibrary.value?.scanning))
+const activeJob = computed(() => activeScrapeJobs.value.find(job => job.library_id === libraryId.value))
+const isLibraryBusy = computed(() => Boolean(currentLibrary.value?.scanning || activeJob.value))
 const categories = computed(() => {
   const paths = new Map<string, string>()
   for (const game of games.value) {
@@ -125,7 +144,7 @@ const categories = computed(() => {
   }
   return [...paths.values()].sort((a, b) => a.localeCompare(b))
 })
-const category = computed(() => typeof route.query.category === 'string' ? route.query.category : '')
+const category = computed(() => queryValue('category'))
 const categoryKey = computed(() => category.value.toLowerCase())
 const selectedCategory = computed(() =>
   categories.value.find(path => path.toLowerCase() === categoryKey.value) ?? category.value
@@ -181,7 +200,9 @@ watch(
   [libraryId, () => catalog.revision],
   ([nextLib], [prevLib]) => {
     if (nextLib !== prevLib) {
-      tag.value = ''
+      showJob.value = false
+      tagsExpanded.value = false
+      tagSearch.value = ''
     }
     load()
   },
@@ -193,7 +214,17 @@ const tags = computed(() => {
   games.value.forEach(g =>
     new Set(g.tags).forEach(t => counts.set(t, (counts.get(t) || 0) + 1))
   )
-  return [...counts.keys()].sort((a, b) => counts.get(b)! - counts.get(a)! || a.localeCompare(b))
+  return [...counts].sort(([a, countA], [b, countB]) => countB - countA || a.localeCompare(b))
+})
+
+const visibleTags = computed(() => {
+  const term = tagSearch.value.trim().toLocaleLowerCase()
+  const visible = tagsExpanded.value
+    ? tags.value.filter(([name]) => name.toLocaleLowerCase().includes(term))
+    : tags.value.slice(0, 10)
+  if (!tag.value || visible.some(([name]) => name === tag.value)) return visible
+  const selected = tags.value.find(([name]) => name === tag.value)
+  return [selected ?? [tag.value, 0] as const, ...visible]
 })
 
 const filtered = computed(() => {
@@ -240,14 +271,11 @@ function toggleSortDir() {
 }
 
 function setCategory(value: string) {
-  return router.push({ query: { ...route.query, category: value || undefined } })
+  return replaceFilters({ category: value || undefined })
 }
 
 function clearFilters() {
-  search.value = ''
-  tag.value = ''
-  metaFilter.value = 'all'
-  if (category.value) void setCategory('')
+  return replaceFilters({ q: undefined, tag: undefined, meta: undefined, category: undefined })
 }
 
 function libraryNameOf(id: string) {
@@ -323,6 +351,7 @@ async function onCoverUpdated(coverUrl: string | null) {
           :library-id="currentLibrary.id"
           :name="currentLibrary.name"
           :cover-url="currentLibrary.cover_url"
+          :key="JSON.stringify(currentLibrary.preview_covers)"
           :preview-covers="currentLibrary.preview_covers"
         />
       </div>
@@ -345,7 +374,7 @@ async function onCoverUpdated(coverUrl: string | null) {
             @click="openScanLibrary"
           >
             <FluentIcon name="refresh" :class="{ spinning: isLibraryBusy }" />
-            <span>{{ isLibraryBusy ? '后台扫描中…' : '扫描此库' }}</span>
+            <span>扫描此库</span>
           </button>
           <button
             type="button"
@@ -355,6 +384,38 @@ async function onCoverUpdated(coverUrl: string | null) {
             <FluentIcon name="settings" />
             <span>管理此库</span>
           </button>
+        </div>
+
+        <div v-if="isLibraryBusy" class="library-banner-task">
+          <div class="task-progress-row small">
+            <span role="status">
+              <template v-if="currentLibrary.scanning">正在扫描本地目录…</template>
+              <template v-else-if="activeJob">
+                {{ activeJob.status === 'queued' ? '等待刮削' : '正在刮削元数据' }} · {{ activeJob.processed }} / {{ activeJob.total }} ({{ jobPercent(activeJob) }}%)
+              </template>
+            </span>
+            <div v-if="activeJob && isAdmin" class="task-progress-actions">
+              <button type="button" class="text-button" @click="showJob = true">明细</button>
+              <button
+                type="button"
+                class="text-button"
+                :disabled="catalog.cancellingJobs.includes(activeJob.id)"
+                @click="cancelScrapeJob(activeJob)"
+              >{{ catalog.cancellingJobs.includes(activeJob.id) ? '取消中…' : '取消' }}</button>
+            </div>
+          </div>
+          <progress
+            v-if="currentLibrary.scanning"
+            class="task-progress"
+            aria-label="目录扫描进度"
+          ></progress>
+          <progress
+            v-else-if="activeJob"
+            class="task-progress"
+            :value="activeJob.processed"
+            :max="activeJob.total || 1"
+            aria-label="刮削进度"
+          ></progress>
         </div>
       </div>
     </section>
@@ -485,7 +546,7 @@ async function onCoverUpdated(coverUrl: string | null) {
         </button>
       </div>
 
-      <div v-if="tags.length" class="filter-group">
+      <div v-if="tags.length || tag" class="filter-group">
         <span class="muted small">标签</span>
         <button
           type="button"
@@ -495,15 +556,32 @@ async function onCoverUpdated(coverUrl: string | null) {
         >
           全部
         </button>
+        <input
+          v-if="tagsExpanded && tags.length > 20"
+          v-model="tagSearch"
+          class="tag-filter-input"
+          aria-label="筛选标签"
+          placeholder="筛选标签"
+        >
         <button
-          v-for="t in tags"
-          :key="t"
+          v-for="[name, count] in visibleTags"
+          :key="name"
           type="button"
           class="chip"
-          :class="{ active: tag === t }"
-          @click="tag = tag === t ? '' : t"
+          :class="{ active: tag === name }"
+          :aria-pressed="tag === name"
+          @click="tag = tag === name ? '' : name"
         >
-          {{ t }}
+          {{ name }} <span class="tag-count">{{ count }}</span>
+        </button>
+        <button
+          v-if="tags.length > 10"
+          type="button"
+          class="text-button"
+          :aria-expanded="tagsExpanded"
+          @click="tagsExpanded = !tagsExpanded; tagSearch = ''"
+        >
+          {{ tagsExpanded ? '收起 ▴' : `展开全部 (共 ${tags.length} 个) ▾` }}
         </button>
       </div>
 
@@ -548,7 +626,7 @@ async function onCoverUpdated(coverUrl: string | null) {
         @click="openScanLibrary"
       >
         <FluentIcon name="refresh" :class="{ spinning: isLibraryBusy }" />
-        <span>{{ isLibraryBusy ? '后台扫描中…' : '扫描此库' }}</span>
+        <span>扫描此库</span>
       </button>
     </div>
 
@@ -579,10 +657,10 @@ async function onCoverUpdated(coverUrl: string | null) {
     <LibraryScrapeDialog
       v-if="isAdmin && scrapingLibrary && scrapingLibrary.id === libraryId"
       :library="scrapingLibrary"
-      show-console-link
       @close="scrapingLibrary = null"
-      @scanned="onLibraryScanned"
     />
+
+    <LibraryJobDialog v-if="isAdmin && showJob && currentLibrary" :library="currentLibrary" @close="showJob = false" />
 
     <LibraryEditorDialog
       v-if="showEditor && managingLibrary"

@@ -2432,3 +2432,148 @@ button, .button { border-color: var(--control-border); background: var(--control
   aspect-ratio: 16 / 9;
   border-radius: var(--radius-card);
 }
+
+.task-ring {
+  display: block;
+  width: 100%;
+  height: 100%;
+  fill: none;
+}
+
+.task-ring-track,
+.task-ring-arc {
+  stroke-width: 3;
+}
+
+.task-ring-track { stroke: var(--control-highlight); }
+
+.task-ring-arc {
+  stroke: var(--accent);
+  stroke-linecap: round;
+  transform: rotate(-90deg);
+  transform-origin: center;
+  transition: stroke-dasharray var(--dur-normal) var(--ease-out-fast);
+}
+
+.task-ring-arc.is-indeterminate { animation: task-ring-spin 1s linear infinite; }
+
+.task-ring text {
+  fill: currentColor;
+  font-size: 11px;
+  font-weight: 600;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+
+@keyframes task-ring-spin {
+  to { transform: rotate(270deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .task-ring-arc { animation: none; transition: none; }
+}
+
+.task-progress {
+  display: block;
+  width: 100%;
+  height: 5px;
+  accent-color: var(--accent);
+}
+
+.task-progress-row,
+.task-progress-actions,
+.library-job-counts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+
+.task-progress-row { justify-content: space-between; }
+
+.library-banner-task {
+  flex: 0 0 100%;
+  display: grid;
+  gap: 6px;
+}
+
+.library-card-grid:not(:has(.library-card-paths)) { grid-auto-rows: 1fr; }
+
+.library-card-media > .library-job-badge {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+}
+
+.task-float {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 21;
+  display: grid;
+  justify-items: end;
+  gap: 10px;
+}
+
+body:has(.task-float) .toasts { bottom: 80px; }
+
+.task-float > .task-float-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: auto;
+  padding: 5px 14px 5px 6px;
+  border-radius: 999px;
+  font-size: 13px;
+}
+
+.task-float-trigger .task-ring {
+  width: 36px;
+  height: 36px;
+}
+
+.task-float > .task-float-panel {
+  width: min(360px, calc(100vw - 48px));
+  max-height: calc(100dvh - 110px);
+  padding: 14px 16px;
+  overflow-wrap: anywhere;
+}
+
+.task-float-row {
+  display: grid;
+  gap: 6px;
+  border-top: 1px solid var(--stroke-subtle);
+  padding-top: 8px;
+  margin-top: 8px;
+}
+
+.modal-surface.library-job-dialog {
+  position: fixed;
+  margin: auto;
+  max-width: calc(100vw - 40px);
+  max-height: calc(100dvh - 40px);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.library-job-dialog::backdrop { background: rgba(0, 0, 0, .38); }
+.library-job-dialog .task-progress { margin-block: 12px; }
+.library-job-counts { margin-block: 12px; }
+.library-job-items { margin-bottom: 0; padding-inline-start: 20px; }
+.library-job-items li + li { margin-top: 8px; }
+
+.library-filters input.tag-filter-input {
+  width: min(138px, 100%);
+  min-height: 28px;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
+.library-filters .tag-count {
+  opacity: .72;
+  font-variant-numeric: tabular-nums;
+}

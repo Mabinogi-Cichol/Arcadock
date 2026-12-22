@@ -289,15 +289,11 @@ export const libraryScanModeLabels: Record<LibraryScanMode, string> = {
 }
 
 export interface LibraryRescanResponse {
-  library: Library
-  library_count: number
-  game_count: number
-  scanned_at: string
-  duration_ms: number
-  etag: string
-  scan_errors: ScanError[]
-  scrape_job?: ScrapeJob | null
-  scrape_conflict?: boolean
+  accepted: true
+  library_id: string
+  mode: LibraryScanMode
+  scanning: true
+  scrape_job_id?: string | null
 }
 
 export interface DirEntry {
