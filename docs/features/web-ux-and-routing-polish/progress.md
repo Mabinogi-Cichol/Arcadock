@@ -1,6 +1,6 @@
 # Web 易用性、视觉打磨与可读路由改造 — 施工进度
 
-> 当前状态：**待实现（方案已落盘，等待用户审阅确认）**
+> 当前状态：**已完成（P1～P4 全部完工并通过前后端与 `/web-ui-verify` 多模态验收）**
 > 设计文档：[design.md](design.md)
 > 特性分支：`feature/web-ux-and-routing-polish`
 
@@ -23,7 +23,7 @@
   - [x] **P1**：后端数据模型与 API（SQLite v2 迁移、用户偏好与语言继承、插件双语言回退、库 Slug、异步 `rescan`）
   - [x] **P2**：前端个人设置页（`/settings`）、双语言标准 `<select>` 与可读 Slug 路由重构
   - [x] **P3**：异步扫描弹窗自动关闭、全局任务轮询、Banner 进度条、悬浮进度胶囊、控制台 Jellyfin 圆形角标进度与标签折叠筛选
-  - [ ] **P4**：Fluent 控件统一（Toggle Switch / `<select>` / 弹窗规范）、视觉与响应式缺陷修复（搜索框、6245px 溢出、移动端布局等）及 `/web-ui-verify` 全量回归验收
+  - [x] **P4**：Fluent 控件统一（Toggle Switch / `<select>` / 弹窗规范）、视觉与响应式缺陷修复（搜索框、6245px 溢出、移动端布局等）及 `/web-ui-verify` 全量回归验收
 
 ---
 
@@ -72,3 +72,22 @@
   - `pnpm --dir web typecheck`：通过（Codex 沙箱与本地均通过）
   - `pnpm --dir web build`：本地通过（Codex 沙箱内 `esbuild spawn EPERM` 受限，已在本地补跑通过，1.74s）
   - Codex 内联 Node 验证：9 个 Vue 组件编译通过，模拟覆盖 `202` 自动关闭与 Toast、空闲停轮询、5 秒完成态、标签折叠与筛选持久化。
+
+---
+
+## 2026-12-23：P4 Fluent 控件统一、视觉缺陷修复与全量 UI 验收完工
+
+- **Codex 会话**：`gpt-6.1-terra` / `thread_id: 01a29efc-4543-76f2-9285-c488389d3f35`
+- **已完成**（10 个文件：9 改 + 1 新增，均在授权边界内）：
+  - `web/src/styles/fluent.css`：为 `.detail-copy h1` / `.metadata` / `.card-title` 添加 `overflow-wrap: anywhere` 与 `min-width: 0` 清零横向溢出；使用 `:where(...)` 降低全局表单默认特异性消除搜索框双层内框；补齐 Fluent 2 Toggle Switch、统一 `<select>` 自定义箭头与 `color-scheme`；修复移动端详情按钮竖折、`.console-heading` 对齐、双排导航间距与右侧渐隐、控制台侧栏间距、`.topbar-actions` 亚克力衬底；看图复验后追加 `body:has(.task-float-panel) .toasts { top: 76px; bottom: auto; }` 避让展开态悬浮进度面板。
+  - `web/src/components/{LibraryEditorDialog,LibraryImageDialog,LibraryScrapeDialog,LibraryJobDialog}.vue`：统一支持 `Esc` 键与点击遮罩关闭（`busy` 状态拦截）。
+  - `web/src/views/GameDetailView.vue`、`web/src/views/PluginDetailView.vue`：「一键安装至 Steam」降权为置灰敬请期待按钮；插件「清空」按钮按 `secretConfigured(field.key)` 控制显示/启用。
+  - `web/verify/{mocks.mjs,run.mjs,ux-polish.scenario.mjs}`：更新偏好设置、可读路由、`202 Accepted` 异步扫描夹具与交互验收剧本；本地补齐 `mocks.mjs` 中 `findLibrary` 兼容按 `slug` 查找。
+- **验证结果**：
+  - `pnpm --dir web typecheck` 与 `pnpm --dir web build`：均通过（1.64s）
+  - `/web-ui-verify`（Playwright + 本机 Edge）4 套共 **64 张截图全部 0 报错**：
+    - `default`（24 张，含 `/settings`、`/libraries/indie`、`/games/潮汐观测站~game-1`、`/console`）：`pageErrors: 0`、`consoleErrors: 0`、`failedRequests: 0`、`horizontalOverflows: 0`
+    - `overflow`（12 张）：`pageErrors: 0`、`consoleErrors: 0`、`failedRequests: 0`、`horizontalOverflows: 0`（原有 4 处 6245px / 4092px 横向溢出彻底清零）
+    - `empty`（16 张）：`pageErrors: 0`、`consoleErrors: 0`、`failedRequests: 0`、`horizontalOverflows: 0`
+    - `ux-polish.scenario.mjs`（12 张）：`pageErrors: 0`、`consoleErrors: 0`、`failedRequests: 0`、`horizontalOverflows: 0`
+  - `read_file` 看图复验：确认原右下角 Toast 与展开态悬浮进度面板重叠已修复（Toast 自动避让至右上角），深浅双主题与桌面/移动视口均无异常。

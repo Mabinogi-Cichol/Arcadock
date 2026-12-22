@@ -1,6 +1,6 @@
 # Web 易用性、视觉打磨与可读路由改造
 
-> 状态：待实现（方案已落盘，等待用户审阅确认）
+> 状态：已完成（P1～P4 全部完工并通过前后端与 `/web-ui-verify` 多模态验收）
 > 分支：`feature/web-ux-and-routing-polish`
 > 基准文档：[docs/positioning.md](../../positioning.md)
 
