@@ -14,7 +14,7 @@ const viewports = {
   desktop: { width: 1440, height: 900 },
   mobile: { width: 390, height: 844 },
 }
-const coreRoutes = ['/', '/all', '/libraries/lib-1', '/games/game-1', '/console']
+const coreRoutes = ['/', '/all', '/settings', '/libraries/indie', '/games/潮汐观测站~game-1', '/console?tab=libraries']
 
 function choice(value, allowed, flag) {
   if (!allowed.includes(value)) throw new Error(flag + ' 必须为 ' + allowed.join('、'))
@@ -59,7 +59,7 @@ function optionsFromCli() {
     throw new Error('--api-target 需要由脚本启动临时 Vite，不能与 --base-url 同用')
   }
   let defaults = coreRoutes
-  if (mode === 'mock' && preset === 'empty') defaults = ['/', '/all', '/console?tab=libraries']
+  if (mode === 'mock' && preset === 'empty') defaults = ['/', '/all', '/settings', '/console?tab=libraries']
   if (mode === 'mock' && preset === 'uninitialized') defaults = ['/setup']
   const routes = values.routes === undefined ? defaults : list(values.routes, '--routes')
   for (const route of routes) {
@@ -282,8 +282,8 @@ async function main() {
       console.log(reportPath)
     }
   }
-  const { pageErrors, consoleErrors, failedRequests } = report.summary
-  if (!options.soft && (pageErrors || consoleErrors || failedRequests)) process.exitCode = 1
+  const { pageErrors, consoleErrors, failedRequests, horizontalOverflows } = report.summary
+  if (!options.soft && (pageErrors || consoleErrors || failedRequests || horizontalOverflows)) process.exitCode = 1
 }
 
 try {

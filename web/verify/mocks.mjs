@@ -6,7 +6,7 @@ const slots = ['cover_p', 'cover_wide', 'hero', 'logo', 'icon']
 const ok = { ok: true }
 const config = { config_mode: 'file', config_writable: true }
 const defaultScraper = {
-  enabled: true, providers: ['steam', 'vndb'], default_mode: 'fill_missing', language: 'schinese',
+  enabled: true, providers: ['steam', 'vndb'], default_mode: 'fill_missing', language: null, fallback_language: null,
 }
 const libraryCover = id => apiPrefix + '/libraries/' + encodeURIComponent(id) + '/cover'
 const gameUrl = id => apiPrefix + '/games/' + encodeURIComponent(id)
@@ -15,6 +15,7 @@ const gameAsset = (id, slot) => gameUrl(id) + '/assets/' + slot
 function makeUser(id, username, role, display_name = username) {
   return {
     id, username, display_name, role, disabled: false,
+    preferences: { theme: 'system', metadata_language: 'zh-Hans', metadata_fallback_language: 'en' },
     library_access: { mode: 'all', library_ids: [] },
     created_at: timestamp, updated_at: timestamp,
   }
@@ -127,9 +128,9 @@ export async function installMocks(page, preset, baseUrl) {
     users.set('user-2', makeUser('user-2', 'player', 'user', '普通玩家'))
   }
 
-  function libraryRecord(id, { name, paths, scan, scraper }, existing) {
+  function libraryRecord(id, { name, slug, paths, scan, scraper }, existing) {
     return {
-      id, name, scan: scan ?? existing?.scan ?? { mode: 'auto' },
+      id, name, slug: slug ?? existing?.slug ?? id, scanning: existing?.scanning ?? false, scan: scan ?? existing?.scan ?? { mode: 'auto' },
       scraper: scraper ?? existing?.scraper ?? defaultScraper,
       paths: paths.map(raw => ({ raw, resolved: raw, exists: true, is_dir: true, readable: true })),
       cover_url: existing?.cover_url ?? null,
@@ -143,11 +144,11 @@ export async function installMocks(page, preset, baseUrl) {
   function publicLibrary(library) {
     const contents = gameList(library.id)
     return {
-      id: library.id, name: library.name, path_count: library.paths.length,
+      id: library.id, slug: library.slug, name: library.name, path_count: library.paths.length,
       game_count: contents.length, error_count: 0,
       total_size_bytes: contents.reduce((sum, game) => sum + game.size_bytes, 0),
       cover_url: library.cover_url, preview_covers: contents.map(game => game.assets.cover_p).filter(Boolean).slice(0, 3),
-      scanning: false,
+      scanning: library.scanning,
     }
   }
 
@@ -184,8 +185,8 @@ export async function installMocks(page, preset, baseUrl) {
   }
 
   if (!empty) {
-    libraries.set('lib-1', libraryRecord('lib-1', { name: '独立游戏', paths: [root + '/Indie'] }))
-    libraries.set('lib-2', libraryRecord('lib-2', { name: '经典收藏', paths: [root + '/Classics'] }))
+    libraries.set('lib-1', libraryRecord('lib-1', { name: '独立游戏', slug: 'indie', paths: [root + '/Indie'] }))
+    libraries.set('lib-2', libraryRecord('lib-2', { name: '经典收藏', slug: 'classics', paths: [root + '/Classics'] }))
     libraries.get('lib-2').cover_url = libraryCover('lib-2')
     games.set('game-1', makeGame(
       'game-1', 'lib-1',
@@ -212,6 +213,7 @@ export async function installMocks(page, preset, baseUrl) {
       return notFound(route, 'Mock API is only available on the app origin')
     }
 
+    const findLibrary = (key) => libraries.get(key) ?? [...libraries.values()].find(lib => lib.slug === key) ?? null
     switch (method + ' ' + path) {
       case 'GET /auth/status':
         return send({ initialized, authenticated: user !== null, user })
@@ -243,14 +245,19 @@ export async function installMocks(page, preset, baseUrl) {
 
     switch (method + ' ' + path) {
       case 'GET /auth/me': return send({ user })
+      case 'PUT /auth/preferences':
+        user = { ...user, preferences: body() }
+        users.set(user.id, user)
+        return send({ user })
       case 'PUT /auth/password': return send(ok)
       case 'GET /libraries':
         return send({ libraries: [...libraries.values()].map(publicLibrary) })
       case 'GET /games': {
-        const libraryId = url.searchParams.get('library')
-        if (libraryId && !libraries.has(libraryId)) return notFound(route, 'library not found')
+        const rawLibrary = url.searchParams.get('library')
+        const targetLibrary = rawLibrary ? findLibrary(rawLibrary) : null
+        if (rawLibrary && !targetLibrary) return notFound(route, 'library not found')
         const category = (url.searchParams.get('category') ?? '').toLowerCase().split('/').filter(Boolean)
-        const filtered = gameList(libraryId).filter(game =>
+        const filtered = gameList(targetLibrary?.id).filter(game =>
           category.every((segment, index) => game.category_path[index]?.toLowerCase() === segment))
         return send({ games: filtered.map(game => {
           const { id, library_id, folder_name, title, version, size_bytes, file_count, has_metadata, assets, category_path } = game
@@ -308,7 +315,7 @@ export async function installMocks(page, preset, baseUrl) {
     const [, collection, rawId, action = ''] = member
     const id = decodeURIComponent(rawId)
     const game = games.get(id)
-    const library = libraries.get(id)
+    const library = findLibrary(id)
     const assetSlot = action.startsWith('/assets/') ? action.slice('/assets/'.length) : null
 
     switch (collection) {
@@ -330,23 +337,26 @@ export async function installMocks(page, preset, baseUrl) {
       case 'admin/libraries':
         if (!library) return notFound(route, 'library not found')
         if (method === 'PUT' && !action) {
-          libraries.set(id, libraryRecord(id, body(), library))
+          libraries.set(library.id, libraryRecord(library.id, body(), library))
           return send({ ...adminLibraries(), ...scanSummary() })
         }
         if (method === 'DELETE' && !action) {
-          libraries.delete(id)
-          for (const game of gameList(id)) games.delete(game.id)
+          libraries.delete(library.id)
+          for (const game of gameList(library.id)) games.delete(game.id)
           return send({ ...adminLibraries(), ...scanSummary() })
         }
         if (action === '/cover' && (method === 'PUT' || method === 'DELETE')) {
-          library.cover_url = method === 'PUT' ? libraryCover(id) : null
+          library.cover_url = method === 'PUT' ? libraryCover(library.id) : null
           return send({ cover_url: library.cover_url })
         }
         if (method === 'POST' && action === '/rescan') {
-          const scrape_job = library.scraper.enabled && gameList(id).length ? makeJob(id) : null
-          return send({ ...scanSummary(), library: publicLibrary(library), scrape_job, scrape_conflict: false })
+          library.scanning = true
+          const job = makeJob(library.id)
+          job.status = 'running'
+          job.processed = 1
+          return send({ accepted: true, library_id: library.id, mode: body().mode, scanning: true, scrape_job_id: job.id }, 202)
         }
-        if (method === 'POST' && action === '/scrape') return send({ job: makeJob(id) })
+        if (method === 'POST' && action === '/scrape') return send({ job: makeJob(library.id) })
         break
       case 'admin/users': {
         const account = users.get(id)

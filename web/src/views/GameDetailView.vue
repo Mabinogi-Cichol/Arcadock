@@ -226,7 +226,7 @@ const backLabel = computed(() => {
               <a :href="game.download_url" download class="button primary">
                 <FluentIcon name="download" /> 下载游戏 (ZIP)
               </a>
-              <button class="button" @click="hint = !hint">
+              <button class="button steam-coming-soon" title="敬请期待" @click="hint = !hint">
                 <FluentIcon name="gamepad" /> 一键安装至 Steam
               </button>
               <button v-if="isAdmin" class="button" @click="scraping = true">

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, defaultScraperConfig, scrapeModeLabels, type PluginInfo, type AdminLibrary, type AdminLibraryPath, type ScanConfig, type ScanMode, type ScanPreviewResult } from '../api'
 import { auth } from '../state/auth'
 import { errorMessage } from '../state/catalog'
@@ -160,6 +160,15 @@ function isPathOnline(info: AdminLibraryPath) {
   return info.exists && info.is_dir && info.readable
 }
 
+function close() {
+  if (!busy.value && picker.value === null) emit('close')
+}
+function onKeyDown(event: KeyboardEvent) {
+  if (event.key === 'Escape') close()
+}
+onMounted(() => document.addEventListener('keydown', onKeyDown))
+onUnmounted(() => document.removeEventListener('keydown', onKeyDown))
+
 async function save() {
   if (
     !name.value.trim() ||
@@ -204,7 +213,7 @@ async function save() {
 </script>
 
 <template>
-  <div class="modal-overlay">
+  <div class="modal-overlay" @click.self="close">
     <section
       v-show="picker === null"
       class="modal-surface library-editor-dialog"

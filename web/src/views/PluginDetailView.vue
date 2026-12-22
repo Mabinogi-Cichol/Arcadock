@@ -266,7 +266,7 @@ async function runTest() {
                 撤销清空
               </button>
               <button
-                v-else
+                v-else-if="secretConfigured(field.key)"
                 type="button"
                 :disabled="busy || loading"
                 @click="markSecretClear(field.key)"

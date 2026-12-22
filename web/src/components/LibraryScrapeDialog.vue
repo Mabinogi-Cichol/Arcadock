@@ -23,6 +23,11 @@ const error = ref('')
 
 onMounted(() => dialog.value?.showModal())
 
+function closeOnBackdrop(event: MouseEvent) {
+  const rect = dialog.value!.getBoundingClientRect()
+  if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) close()
+}
+
 function close() {
   if (busy.value) return
   dialog.value?.close()
@@ -47,7 +52,7 @@ async function start() {
 </script>
 
 <template>
-  <dialog ref="dialog" class="modal-surface scrape-modal" aria-label="扫描游戏库" @cancel.prevent="close">
+  <dialog ref="dialog" class="modal-surface scrape-modal" aria-label="扫描游戏库" @cancel.prevent="close" @click.self="closeOnBackdrop">
     <header class="dialog-heading">
       <div>
         <h2>扫描游戏库</h2>

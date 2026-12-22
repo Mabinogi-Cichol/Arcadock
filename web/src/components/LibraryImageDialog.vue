@@ -152,7 +152,7 @@ async function resetCover() {
 </script>
 
 <template>
-  <div class="modal-overlay">
+  <div class="modal-overlay" @click.self="handleClose">
     <section
       class="modal-surface library-image-dialog"
       role="dialog"

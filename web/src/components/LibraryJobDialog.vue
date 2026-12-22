@@ -45,14 +45,20 @@ watch(
 
 onMounted(() => dialog.value?.showModal())
 
+function closeOnBackdrop(event: MouseEvent) {
+  const rect = dialog.value!.getBoundingClientRect()
+  if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) close()
+}
+
 function close() {
+  if (job.value && catalog.cancellingJobs.includes(job.value.id)) return
   dialog.value?.close()
   emit('close')
 }
 </script>
 
 <template>
-  <dialog ref="dialog" class="modal-surface library-job-dialog" aria-label="最近刮削记录" @cancel.prevent="close">
+  <dialog ref="dialog" class="modal-surface library-job-dialog" aria-label="最近刮削记录" @cancel.prevent="close" @click.self="closeOnBackdrop">
     <header class="dialog-heading">
       <div>
         <h2>最近刮削记录</h2>
