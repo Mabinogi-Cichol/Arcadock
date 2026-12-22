@@ -793,10 +793,19 @@ button, .button { border-color: var(--control-border); background: var(--control
 .topbar-actions {
   padding: 4px 6px;
   border-radius: 999px;
+}
+
+.topbar-actions::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
   background: var(--acrylic-bg);
   backdrop-filter: blur(20px) saturate(160%);
   border: 1px solid var(--stroke-subtle);
   box-shadow: var(--shadow);
+  z-index: -1;
+  pointer-events: none;
 }
 
 .topbar-icon-btn {
@@ -1242,13 +1251,13 @@ button, .button { border-color: var(--control-border); background: var(--control
 }
 
 @supports not (backdrop-filter: blur(1px)) {
-  .topbar-actions {
+  .topbar-actions::before {
     background: var(--acrylic-fallback);
   }
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  .topbar-actions {
+  .topbar-actions::before {
     background: var(--acrylic-fallback);
     backdrop-filter: none;
   }
