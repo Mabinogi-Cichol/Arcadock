@@ -1,17 +1,18 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { api, type ScrapeItemStatus, type ScrapeJob, type ScrapeJobDetail } from '../api'
-import { cancelScrapeJob, catalog, errorMessage, isActiveJob, latestLibraryJob } from '../state/catalog'
+import { cancelScrapeJob, catalog, errorMessage, isActiveJob, latestLibraryJob, scanPercent, scanStatusText } from '../state/catalog'
 import { formatTime } from '../utils/format'
 import { gamePath } from '../utils/slug'
 import FluentIcon from './FluentIcon.vue'
+import TaskProgressBar from './TaskProgressBar.vue'
 
 const props = defineProps<{ library: { id: string; name: string } }>()
 const emit = defineEmits<{ close: [] }>()
 const dialog = ref<HTMLDialogElement>()
 const detail = ref<ScrapeJobDetail | null>(null)
 const error = ref('')
-const scanning = computed(() => catalog.libraries.some(lib => lib.id === props.library.id && lib.scanning))
+const scanningLibrary = computed(() => catalog.libraries.find(lib => lib.id === props.library.id && lib.scanning) ?? null)
 const job = computed(() => latestLibraryJob(props.library.id))
 const itemLabels: Record<ScrapeItemStatus, string> = {
   succeeded: '成功', skipped: '跳过', unmatched: '未匹配', failed: '失败',
@@ -69,7 +70,14 @@ function close() {
       </button>
     </header>
 
-    <p v-if="scanning" role="status">正在扫描本地目录…</p>
+    <template v-if="scanningLibrary">
+      <p role="status">{{ scanStatusText(scanningLibrary) }}</p>
+      <TaskProgressBar
+        :value="scanPercent(scanningLibrary) !== undefined ? scanningLibrary.scan_progress?.processed : undefined"
+        :max="scanPercent(scanningLibrary) !== undefined ? scanningLibrary.scan_progress?.total : undefined"
+        label="目录扫描进度"
+      />
+    </template>
     <template v-if="job">
       <div class="task-progress-row">
         <div>
@@ -85,7 +93,7 @@ function close() {
           {{ catalog.cancellingJobs.includes(job.id) ? '取消中…' : '取消任务' }}
         </button>
       </div>
-      <progress class="task-progress" :value="job.processed" :max="job.total || 1" aria-label="刮削进度"></progress>
+      <TaskProgressBar :value="job.processed" :max="job.total || 1" label="刮削进度" />
       <p v-if="error" class="error small" role="alert">{{ error }}</p>
       <template v-if="detail">
         <div class="library-job-counts muted small">

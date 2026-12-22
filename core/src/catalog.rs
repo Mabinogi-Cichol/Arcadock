@@ -1124,19 +1124,52 @@ fn is_payload(name: &str) -> bool {
         )
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ScanProgress {
+    pub processed: usize,
+    pub total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_item: Option<String>,
+}
+
+#[cfg(test)]
 pub fn scan_single_library(
     library: &LibraryConfig,
     data_dir: &Path,
+) -> (LibrarySnapshot, Vec<GameRecord>, Vec<ScanError>) {
+    scan_single_library_with_progress(library, data_dir, |_| {})
+}
+
+pub fn scan_single_library_with_progress<F: FnMut(ScanProgress)>(
+    library: &LibraryConfig,
+    data_dir: &Path,
+    mut on_progress: F,
 ) -> (LibrarySnapshot, Vec<GameRecord>, Vec<ScanError>) {
     let mut games = Vec::new();
     let mut scan_errors = Vec::new();
     let mut total_size_bytes = 0u64;
     let library_id = &library.id;
+    let mut discovered = Vec::new();
     let discovery = discover_games(&library.paths, &library.scan, library_id, |found| {
+        discovered.push(found);
+    });
+    let total = discovered.len();
+    on_progress(ScanProgress {
+        processed: 0,
+        total,
+        current_item: None,
+    });
+    for (idx, found) in discovered.into_iter().enumerate() {
+        let current_item = found.item.folder_name.clone();
         let game = scan_game(library, found, data_dir, &mut scan_errors);
         total_size_bytes = total_size_bytes.saturating_add(game.size_bytes);
         games.push(game);
-    });
+        on_progress(ScanProgress {
+            processed: idx + 1,
+            total,
+            current_item: Some(current_item),
+        });
+    }
     scan_errors.extend(discovery.errors);
     sort_games(&mut games);
     scan_errors.sort_unstable();
@@ -2611,5 +2644,38 @@ mod tests {
         for (i, game) in catalog.games.iter().enumerate() {
             assert_eq!(catalog.games_by_id[&game.id], i);
         }
+    }
+
+    #[test]
+    fn scan_single_library_with_progress_reports_start_and_each_item() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("lib");
+        let data = tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        for name in ["Alpha", "Beta"] {
+            let game = mkdir(&root, name);
+            fs::write(game.join("run.exe"), [1u8; 8]).unwrap();
+        }
+        let mut updates = Vec::new();
+        let (snap, _, _) =
+            scan_single_library_with_progress(&library("pc", &[&root]), &data, |progress| {
+                updates.push(progress);
+            });
+        assert_eq!(snap.game_count, 2);
+        assert_eq!(updates.len(), 3);
+        assert_eq!(
+            updates[0],
+            ScanProgress {
+                processed: 0,
+                total: 2,
+                current_item: None,
+            }
+        );
+        assert_eq!(updates[1].processed, 1);
+        assert_eq!(updates[1].total, 2);
+        assert!(updates[1].current_item.is_some());
+        assert_eq!(updates[2].processed, 2);
+        assert_eq!(updates[2].total, 2);
+        assert!(updates[2].current_item.is_some());
     }
 }

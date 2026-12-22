@@ -149,6 +149,7 @@ export async function installMocks(page, preset, baseUrl) {
       total_size_bytes: contents.reduce((sum, game) => sum + game.size_bytes, 0),
       cover_url: library.cover_url, preview_covers: contents.map(game => game.assets.cover_p).filter(Boolean).slice(0, 3),
       scanning: library.scanning,
+      ...(library.scan_progress ? { scan_progress: library.scan_progress } : {}),
     }
   }
 
@@ -351,6 +352,7 @@ export async function installMocks(page, preset, baseUrl) {
         }
         if (method === 'POST' && action === '/rescan') {
           library.scanning = true
+          library.scan_progress = { processed: 1, total: 2, current_item: '潮汐观测站' }
           const job = makeJob(library.id)
           job.status = 'running'
           job.processed = 1

@@ -2,11 +2,12 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import type { Library } from '../api'
 import { isAdmin } from '../state/auth'
-import { activeScrapeJobs, activeTaskCount, cancelScrapeJob, catalog, jobPercent } from '../state/catalog'
+import { activeScrapeJobs, activeTaskCount, cancelScrapeJob, catalog, jobPercent, scanPercent, scanStatusText } from '../state/catalog'
 import { libraryPath } from '../utils/slug'
 import FluentIcon from './FluentIcon.vue'
 import LibraryJobDialog from './LibraryJobDialog.vue'
 import ProgressRing from './ProgressRing.vue'
+import TaskProgressBar from './TaskProgressBar.vue'
 
 const open = ref(false)
 const completed = ref(false)
@@ -20,7 +21,13 @@ const rows = computed(() => catalog.libraries.flatMap(library => {
 
 const percent = computed(() => {
   if (completed.value) return 100
-  if (rows.value.some(row => row.library.scanning)) return undefined
+  const scanningRows = rows.value.filter(row => row.library.scanning)
+  if (scanningRows.length) {
+    if (scanningRows.some(row => scanPercent(row.library) === undefined)) return undefined
+    const total = scanningRows.reduce((sum, row) => sum + (row.library.scan_progress?.total ?? 0), 0)
+    const processed = scanningRows.reduce((sum, row) => sum + (row.library.scan_progress?.processed ?? 0), 0)
+    return total ? Math.min(100, Math.round(processed / total * 100)) : undefined
+  }
   const total = activeScrapeJobs.value.reduce((sum, job) => sum + job.total, 0)
   const processed = activeScrapeJobs.value.reduce((sum, job) => sum + job.processed, 0)
   return total ? Math.min(100, Math.round(processed / total * 100)) : 0
@@ -65,11 +72,15 @@ function toggle() {
             <button v-if="isAdmin" type="button" class="text-button" @click="selectedLibrary = library">明细</button>
           </div>
           <template v-if="library.scanning">
-            <span class="muted small">正在扫描本地目录…</span>
-            <progress class="task-progress" aria-label="目录扫描进度"></progress>
+            <span class="muted small">{{ scanStatusText(library) }}</span>
+            <TaskProgressBar
+              :value="scanPercent(library) !== undefined ? library.scan_progress?.processed : undefined"
+              :max="scanPercent(library) !== undefined ? library.scan_progress?.total : undefined"
+              label="目录扫描进度"
+            />
           </template>
           <template v-if="job">
-            <progress class="task-progress" :value="job.processed" :max="job.total || 1" aria-label="刮削进度"></progress>
+            <TaskProgressBar :value="job.processed" :max="job.total || 1" label="刮削进度" />
             <div class="task-progress-row small">
               <span class="muted">
                 {{ job.status === 'queued' ? '等待刮削' : '正在刮削元数据' }} · {{ job.processed }} / {{ job.total }} ({{ jobPercent(job) }}%)

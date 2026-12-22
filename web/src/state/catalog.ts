@@ -45,6 +45,21 @@ export function jobPercent(job: ScrapeJob) {
   return job.total ? Math.min(100, Math.round(job.processed / job.total * 100)) : 0
 }
 
+export function scanPercent(library: Pick<Library, 'scanning' | 'scan_progress'>) {
+  const progress = library.scan_progress
+  if (!library.scanning || !progress || progress.total <= 0) return undefined
+  return Math.min(100, Math.round(progress.processed / progress.total * 100))
+}
+
+export function scanStatusText(library: Pick<Library, 'scanning' | 'scan_progress'>) {
+  const progress = library.scan_progress
+  const percent = scanPercent(library)
+  if (progress && percent !== undefined) {
+    return `正在扫描本地目录 · ${progress.processed} / ${progress.total} (${percent}%)`
+  }
+  return '正在发现游戏目录…'
+}
+
 export function scanAccepted(result: LibraryRescanResponse) {
   scansAcceptedDuringRead.add(result.library_id)
   const library = catalog.libraries.find(lib => lib.id === result.library_id)
@@ -128,7 +143,7 @@ function scheduleTaskPoll() {
         scheduleTaskPoll()
       }
     }
-  }, 2000)
+  }, 1000)
 }
 
 watch(activeTaskCount, scheduleTaskPoll)

@@ -6,7 +6,7 @@ import {
   type PluginReport,
 } from '../api'
 import { auth } from '../state/auth'
-import { activeScrapeJobs, catalog, errorMessage, jobPercent, refreshCatalog, toast } from '../state/catalog'
+import { activeScrapeJobs, catalog, errorMessage, jobPercent, refreshCatalog, scanPercent, toast } from '../state/catalog'
 import { formatSize, formatTime } from '../utils/format'
 import { gamePath, libraryPath } from '../utils/slug'
 import LibraryCover from '../components/LibraryCover.vue'
@@ -666,11 +666,13 @@ async function removeUser() {
               type="button"
               class="modal-surface library-job-badge"
               :aria-label="scanning
-                ? `「${lib.name}」正在扫描，查看明细`
+                ? (scanPercent(lib) !== undefined
+                  ? `「${lib.name}」扫描 ${scanPercent(lib)}%，查看明细`
+                  : `「${lib.name}」正在扫描，查看明细`)
                 : job && `「${lib.name}」刮削 ${jobPercent(job)}%，查看明细`"
               @click.stop="openJobLibrary(lib)"
             >
-              <ProgressRing :percent="!scanning && job ? jobPercent(job) : undefined" />
+              <ProgressRing :percent="scanning ? scanPercent(lib) : (job ? jobPercent(job) : undefined)" />
             </button>
 
             <span

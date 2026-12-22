@@ -69,6 +69,12 @@ export interface UpdateUserPayload {
   library_access: LibraryAccess
 }
 
+export interface ScanProgress {
+  processed: number
+  total: number
+  current_item?: string
+}
+
 export interface Library {
   id: string
   slug?: string
@@ -80,6 +86,7 @@ export interface Library {
   cover_url: string | null
   preview_covers: string[]
   scanning?: boolean
+  scan_progress?: ScanProgress | null
 }
 
 export interface ScanError {

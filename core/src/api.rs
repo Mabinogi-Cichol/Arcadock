@@ -133,6 +133,12 @@ impl Principal {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct LibraryScanState {
+    active_count: usize,
+    progress: Option<catalog::ScanProgress>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
@@ -143,7 +149,7 @@ pub struct AppState {
     pub rescan_lock: Arc<Mutex<()>>,
     db: Db,
     library_write_locks: LibraryWriteLocks,
-    scanning_libraries: Arc<RwLock<BTreeMap<String, usize>>>,
+    scanning_libraries: Arc<RwLock<BTreeMap<String, LibraryScanState>>>,
     admin_digest: Option<[u8; 32]>,
 }
 
@@ -195,6 +201,24 @@ impl AppState {
             .contains_key(id)
     }
 
+    fn update_scan_progress(&self, id: &str, progress: catalog::ScanProgress) {
+        let mut scans = self
+            .scanning_libraries
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(state) = scans.get_mut(id) {
+            state.progress = Some(progress);
+        }
+    }
+
+    fn library_scan_progress(&self, id: &str) -> Option<catalog::ScanProgress> {
+        self.scanning_libraries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .and_then(|state| state.progress.clone())
+    }
+
     fn library_id(&self, key: &str) -> Result<String, ApiError> {
         self.read_catalog()
             .get_library(key)
@@ -226,7 +250,13 @@ impl AppState {
         if scans.contains_key(id) {
             return false;
         }
-        scans.insert(id.to_owned(), 1);
+        scans.insert(
+            id.to_owned(),
+            LibraryScanState {
+                active_count: 1,
+                progress: None,
+            },
+        );
         true
     }
 
@@ -235,9 +265,9 @@ impl AppState {
             .scanning_libraries
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let count = scans.get_mut(id).expect("queued library scan");
-        *count -= 1;
-        if *count == 0 {
+        let state = scans.get_mut(id).expect("queued library scan");
+        state.active_count -= 1;
+        if state.active_count == 0 {
             scans.remove(id);
         }
     }
@@ -256,7 +286,7 @@ impl AppState {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             for id in &ids {
-                *scanning.entry(id.clone()).or_default() += 1;
+                scanning.entry(id.clone()).or_default().active_count += 1;
             }
         }
         self.spawn_scans(ids, None, user);
@@ -331,8 +361,13 @@ impl AppState {
     // The caller holds the library write lock through both the scan and publication.
     fn scan_library(&self, library: &LibraryConfig) -> Result<(), DbError> {
         let started = Instant::now();
-        let (snapshot, games, errors) =
-            catalog::scan_single_library(library, &self.config.data_dir);
+        let (snapshot, games, errors) = catalog::scan_single_library_with_progress(
+            library,
+            &self.config.data_dir,
+            |progress| {
+                self.update_scan_progress(&library.id, progress);
+            },
+        );
         let scanned_at = catalog::format_utc(SystemTime::now());
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let stats = LibraryScanStats {
@@ -1165,7 +1200,7 @@ async fn list_libraries(
 }
 
 fn library_summary(state: &AppState, principal: &Principal, lib: &LibrarySnapshot) -> Value {
-    json!({
+    let mut obj = json!({
         "id": lib.id,
         "slug": lib.slug,
         "name": lib.name,
@@ -1176,7 +1211,11 @@ fn library_summary(state: &AppState, principal: &Principal, lib: &LibrarySnapsho
         "cover_url": lib.cover_url(),
         "preview_covers": lib.preview_covers,
         "scanning": state.is_library_scanning(&lib.id),
-    })
+    });
+    if let Some(progress) = state.library_scan_progress(&lib.id) {
+        obj["scan_progress"] = json!(progress);
+    }
+    obj
 }
 
 async fn get_library(
@@ -2189,7 +2228,7 @@ fn library_rows(
                     })
                 })
                 .collect();
-            json!({
+            let mut obj = json!({
                 "id": library.id,
                 "slug": library.slug(),
                 "name": library.name,
@@ -2202,7 +2241,11 @@ fn library_rows(
                 "paths": paths,
                 "scan": library.scan,
                 "scraper": library.scraper,
-            })
+            });
+            if let Some(progress) = state.library_scan_progress(&library.id) {
+                obj["scan_progress"] = json!(progress);
+            }
+            obj
         })
         .collect()
 }

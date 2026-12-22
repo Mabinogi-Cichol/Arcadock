@@ -2474,7 +2474,10 @@ button, .button { border-color: var(--control-border); background: var(--control
   transition: stroke-dasharray var(--dur-normal) var(--ease-out-fast);
 }
 
-.task-ring-arc.is-indeterminate { animation: task-ring-spin 1s linear infinite; }
+.task-ring-arc.is-indeterminate {
+  animation: task-ring-spin 1s linear infinite;
+  will-change: transform;
+}
 
 .task-ring text {
   fill: currentColor;
@@ -2490,6 +2493,39 @@ button, .button { border-color: var(--control-border); background: var(--control
 
 @media (prefers-reduced-motion: reduce) {
   .task-ring-arc { animation: none; transition: none; }
+  .task-bar-fill { animation: none; transition: none; }
+}
+
+.task-bar {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--control-highlight);
+}
+
+.task-bar-fill {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--accent);
+  transform-origin: left center;
+  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.task-bar-fill.is-indeterminate {
+  width: 100%;
+  transform: translateX(-35%) scaleX(0.32);
+  animation: task-bar-slide 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes task-bar-slide {
+  0% { transform: translateX(-35%) scaleX(0.28); }
+  50% { transform: translateX(30%) scaleX(0.45); }
+  100% { transform: translateX(100%) scaleX(0.28); }
 }
 
 .task-progress {
@@ -2581,7 +2617,8 @@ body:has(.task-float-panel) .toasts { top: 76px; bottom: auto; }
 }
 
 .library-job-dialog::backdrop { background: rgba(0, 0, 0, .38); }
-.library-job-dialog .task-progress { margin-block: 12px; }
+.library-job-dialog .task-progress,
+.library-job-dialog .task-bar { margin-block: 12px; }
 .library-job-counts { margin-block: 12px; }
 .library-job-items { margin-bottom: 0; padding-inline-start: 20px; }
 .library-job-items li + li { margin-top: 8px; }

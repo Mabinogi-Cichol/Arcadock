@@ -3,7 +3,7 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 import { api, type AdminLibrary, type Game } from '../api'
 import { isAdmin } from '../state/auth'
-import { activeScrapeJobs, cancelScrapeJob, catalog, errorMessage, jobPercent, refreshCatalog, toast } from '../state/catalog'
+import { activeScrapeJobs, cancelScrapeJob, catalog, errorMessage, jobPercent, refreshCatalog, scanPercent, scanStatusText, toast } from '../state/catalog'
 import { formatSize } from '../utils/format'
 import { libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
@@ -13,6 +13,7 @@ import LibraryEditorDialog from '../components/LibraryEditorDialog.vue'
 import LibraryScrapeDialog from '../components/LibraryScrapeDialog.vue'
 import LibraryJobDialog from '../components/LibraryJobDialog.vue'
 import LibraryImageDialog from '../components/LibraryImageDialog.vue'
+import TaskProgressBar from '../components/TaskProgressBar.vue'
 
 type ViewMode = 'poster' | 'wide' | 'list'
 type SortBy = 'title' | 'size' | 'folder' | 'metadata'
@@ -389,7 +390,7 @@ async function onCoverUpdated(coverUrl: string | null) {
         <div v-if="isLibraryBusy" class="library-banner-task">
           <div class="task-progress-row small">
             <span role="status">
-              <template v-if="currentLibrary.scanning">正在扫描本地目录…</template>
+              <template v-if="currentLibrary.scanning">{{ scanStatusText(currentLibrary) }}</template>
               <template v-else-if="activeJob">
                 {{ activeJob.status === 'queued' ? '等待刮削' : '正在刮削元数据' }} · {{ activeJob.processed }} / {{ activeJob.total }} ({{ jobPercent(activeJob) }}%)
               </template>
@@ -404,18 +405,18 @@ async function onCoverUpdated(coverUrl: string | null) {
               >{{ catalog.cancellingJobs.includes(activeJob.id) ? '取消中…' : '取消' }}</button>
             </div>
           </div>
-          <progress
+          <TaskProgressBar
             v-if="currentLibrary.scanning"
-            class="task-progress"
-            aria-label="目录扫描进度"
-          ></progress>
-          <progress
+            :value="scanPercent(currentLibrary) !== undefined ? currentLibrary.scan_progress?.processed : undefined"
+            :max="scanPercent(currentLibrary) !== undefined ? currentLibrary.scan_progress?.total : undefined"
+            label="目录扫描进度"
+          />
+          <TaskProgressBar
             v-else-if="activeJob"
-            class="task-progress"
             :value="activeJob.processed"
             :max="activeJob.total || 1"
-            aria-label="刮削进度"
-          ></progress>
+            label="刮削进度"
+          />
         </div>
       </div>
     </section>
