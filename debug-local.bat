@@ -11,6 +11,17 @@ if errorlevel 1 goto :fail
 call pnpm build
 if errorlevel 1 goto :fail
 cd /d "%~dp0core"
+powershell -NoProfile -Command "$target = [IO.Path]::GetFullPath('%~dp0core\target\debug\arcadock.exe'); $procs = @(Get-Process -Name arcadock -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $target }); if ($procs.Count -gt 0) { Write-Host ('检测到正在运行的调试进程 (PID: ' + ($procs.Id -join ', ') + ')：' + $target); exit 2 }"
+if errorlevel 2 (
+  choice /C YN /M "是否结束上述进程并继续构建"
+  if errorlevel 2 (
+    echo 已取消构建，请先关闭正在运行的 arcadock.exe 后重试。
+    pause
+    exit /b 1
+  )
+  powershell -NoProfile -Command "$target = [IO.Path]::GetFullPath('%~dp0core\target\debug\arcadock.exe'); $procs = @(Get-Process -Name arcadock -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $target }); if ($procs.Count -gt 0) { $procs | Stop-Process -Force; Start-Sleep -Milliseconds 500 }"
+  if errorlevel 1 goto :fail
+)
 call cargo build
 if errorlevel 1 goto :fail
 cd /d "%~dp0"
