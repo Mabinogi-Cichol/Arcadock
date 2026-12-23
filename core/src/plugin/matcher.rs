@@ -27,9 +27,12 @@ struct MatchScoringConfig {
     cross_base_score: f64,
     cross_coverage_weight: f64,
     tail_overlap_weight: f64,
+    ambiguity_min_margin: f64,
     creator_min_score: f64,
     creator_bonus: f64,
     min_creator_length: usize,
+    min_creator_contains_ascii: usize,
+    min_creator_contains_cjk: usize,
 }
 
 const DEFAULT_MATCH_SCORING: MatchScoringConfig = MatchScoringConfig {
@@ -52,9 +55,12 @@ const DEFAULT_MATCH_SCORING: MatchScoringConfig = MatchScoringConfig {
     cross_base_score: 0.76,
     cross_coverage_weight: 0.10,
     tail_overlap_weight: 0.08,
+    ambiguity_min_margin: 0.05,
     creator_min_score: 0.65,
     creator_bonus: 0.25,
     min_creator_length: 2,
+    min_creator_contains_ascii: 3,
+    min_creator_contains_cjk: 2,
 };
 
 fn clean_search_query(folder_name: &str) -> String {
@@ -537,15 +543,44 @@ fn creator_context_matches(category_path: &[String], candidate: &SearchCandidate
         .chain(&candidate.publishers)
         .map(|name| normalize(name))
         .collect();
+    let creator_tokens: Vec<Vec<_>> = creators
+        .iter()
+        .map(|creator| {
+            creator
+                .split(|ch: char| !ch.is_alphanumeric())
+                .filter(|token| !token.is_empty())
+                .collect()
+        })
+        .collect();
+    let config = &DEFAULT_MATCH_SCORING;
     category_path.iter().any(|layer| {
         let layer = normalize(layer);
-        layer
-            .chars()
-            .filter(|ch| !ch.is_whitespace())
-            .take(DEFAULT_MATCH_SCORING.min_creator_length)
-            .count()
-            == DEFAULT_MATCH_SCORING.min_creator_length
+        if layer.chars().filter(|ch| !ch.is_whitespace()).count() >= config.min_creator_length
             && creators.contains(&layer)
+        {
+            return true;
+        }
+
+        let permits_contains = if layer.is_ascii() {
+            layer.chars().any(|ch| ch.is_ascii_alphabetic())
+                && layer
+                    .chars()
+                    .filter(|ch| ch.is_ascii_alphanumeric())
+                    .count()
+                    >= config.min_creator_contains_ascii
+        } else {
+            title_letters(&layer) >= config.min_creator_contains_cjk
+        };
+        if !permits_contains {
+            return false;
+        }
+
+        let layer_tokens: Vec<_> = layer.split_whitespace().collect();
+        creator_tokens.iter().any(|tokens| {
+            tokens
+                .windows(layer_tokens.len())
+                .any(|window| window == layer_tokens)
+        })
     })
 }
 
@@ -613,24 +648,44 @@ pub(super) async fn search_best(
                 rejection,
             });
         }
-        if let Some((offset, best)) = scored[start..]
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, candidate)| candidate.rejection.is_none())
-            .max_by(|(_, a), (_, b)| {
-                a.score
-                    .total_cmp(&b.score)
-                    .then_with(|| b.external_id.cmp(&a.external_id))
-            })
-        {
-            best.accepted = true;
-            for candidate in &mut scored[start..] {
-                if !candidate.accepted && candidate.rejection.is_none() {
-                    candidate.rejection = Some("lower_rank");
-                }
+        let mut ranked: Vec<_> = (start..scored.len())
+            .filter(|&index| scored[index].rejection.is_none())
+            .collect();
+        ranked.sort_by(|&a, &b| {
+            scored[b]
+                .score
+                .total_cmp(&scored[a].score)
+                .then_with(|| scored[a].external_id.cmp(&scored[b].external_id))
+        });
+        let Some((&best, rest)) = ranked.split_first() else {
+            continue;
+        };
+        let best_score = scored[best].score;
+        let margin = DEFAULT_MATCH_SCORING.ambiguity_min_margin;
+        let explicit =
+            explicit_id.is_some_and(|id| id.eq_ignore_ascii_case(&scored[best].external_id));
+        let ambiguous = !explicit
+            && rest
+                .iter()
+                .find(|&&index| scored[index].external_id != scored[best].external_id)
+                .is_some_and(|&second| best_score - scored[second].score < margin);
+        if ambiguous {
+            for index in ranked {
+                let candidate = &mut scored[index];
+                candidate.rejection = Some(if best_score - candidate.score < margin {
+                    "ambiguous_match"
+                } else {
+                    "lower_rank"
+                });
             }
-            return Ok(Some(start + offset));
+            return Ok(None);
         }
+
+        scored[best].accepted = true;
+        for &index in rest {
+            scored[index].rejection = Some("lower_rank");
+        }
+        return Ok(Some(best));
     }
     Ok(None)
 }
@@ -976,6 +1031,92 @@ mod tests {
         assert!(candidates[matched].accepted);
     }
 
+    #[tokio::test]
+    async fn search_best_rejects_close_competitors_unless_the_winner_has_an_explicit_id() {
+        let manifest =
+            PluginManifest::parse(include_str!("../../../plugins/vndb/plugin.toml"), None).unwrap();
+        let runtime = PluginRuntime::new(
+            &manifest,
+            r#"return {search = function(_, query)
+                assert(query == "The Longest Adventure Story")
+                return {
+                    {id = "v2", title = query, developers = {"Adventure Studio"}},
+                    {id = "v1", title = query},
+                    {id = "v3", title = "The Longest Adventure Storz"},
+                    {id = "v4", title = query .. ": Special Edition"},
+                    {id = "v5", title = "Unrelated"}
+                }
+            end}"#
+                .into(),
+            &NetworkSettings::default(),
+        )
+        .unwrap();
+        let query = "The Longest Adventure Story";
+        let ctx = PluginContext::default();
+
+        for (explicit_id, category_path, expected_id, expected_rejections) in [
+            (
+                None,
+                vec![],
+                None,
+                [
+                    Some("ambiguous_match"),
+                    Some("ambiguous_match"),
+                    Some("ambiguous_match"),
+                    Some("lower_rank"),
+                    Some("low_confidence"),
+                ],
+            ),
+            (
+                Some("V1"),
+                vec![],
+                Some("v1"),
+                [
+                    Some("lower_rank"),
+                    None,
+                    Some("lower_rank"),
+                    Some("lower_rank"),
+                    Some("low_confidence"),
+                ],
+            ),
+            (
+                None,
+                vec!["Adventure".into()],
+                Some("v2"),
+                [
+                    None,
+                    Some("lower_rank"),
+                    Some("lower_rank"),
+                    Some("lower_rank"),
+                    Some("low_confidence"),
+                ],
+            ),
+        ] {
+            let mut candidates = Vec::new();
+            let matched = search_best(
+                "vndb",
+                &runtime,
+                &ctx,
+                &[(query, explicit_id), ("Fallback", None)],
+                &category_path,
+                &mut candidates,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                matched.map(|i| candidates[i].external_id.as_str()),
+                expected_id
+            );
+            assert_eq!(candidates.len(), expected_rejections.len());
+            for (i, (candidate, rejection)) in
+                candidates.iter().zip(expected_rejections).enumerate()
+            {
+                assert_eq!(candidate.rejection, rejection, "{}", candidate.external_id);
+                assert_eq!(candidate.accepted, matched == Some(i));
+            }
+        }
+    }
+
     #[test]
     fn subtitle_prefix_requires_a_delimiter_a_full_title_and_a_non_sequel() {
         for name in [
@@ -1091,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn creator_context_normalizes_both_sides_and_requires_a_full_name() {
+    fn creator_context_matches_full_names_and_contiguous_tokens() {
         let candidate: SearchCandidate = serde_json::from_value(json!({
             "id":"v1", "title":"Yukie",
             "developers":["Empress", "A", "B C"],
@@ -1115,5 +1256,29 @@ mod tests {
             effective_score("Unrelated", "Unrelated", &["Empress".into()], &candidate),
             (match_score("Unrelated", "Yukie"), false)
         );
+
+        for (creator, layer, expected) in [
+            ("Black Lilith", "Lilith", true),
+            ("Key (Visual Arts)", "Key", true),
+            ("Key (Visual Arts)", "Visual   Arts", true),
+            ("Key (Visual Arts)", "Key Arts", false),
+            ("ブラック・リリス", "リリス", true),
+            ("ブラック・リリス", "ス", false),
+            ("Party Soft", "Art", false),
+            ("2024 PC Games", "PC", false),
+            ("2024 PC Games", "2024", false),
+            ("B C", "B", false),
+            ("PC", "PC", true),
+        ] {
+            let candidate = serde_json::from_value(json!({
+                "id": "v1", "title": "Yukie", "developers": [creator]
+            }))
+            .unwrap();
+            assert_eq!(
+                creator_context_matches(&[layer.into()], &candidate),
+                expected,
+                "{layer} / {creator}"
+            );
+        }
     }
 }
