@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { api, defaultScraperConfig, scrapeModeLabels, type PluginInfo, type AdminLibrary, type AdminLibraryPath, type ScanConfig, type ScanMode, type ScanPreviewResult } from '../api'
-import { auth } from '../state/auth'
+import { api, defaultScraperConfig, scrapeModeLabels, type PluginInfo, type AdminLibrary, type AdminLibraryPath, type ScanConfig, type ScanMode, type ScanPreviewResult, type SystemSettings } from '../api'
 import { errorMessage } from '../state/catalog'
 import { metadataLanguages, metadataLanguageName } from '../utils/language'
 import DirPickerDialog from './DirPickerDialog.vue'
@@ -29,7 +28,8 @@ const scraper = ref({
   language: initialScraper.language ?? null,
   fallback_language: initialScraper.fallback_language ?? null,
 })
-const preferences = computed(() => auth.user?.preferences)
+const systemSettings = ref<SystemSettings | null>(null)
+const systemSettingsError = ref('')
 const showScraper = ref(false)
 const availablePlugins = ref<PluginInfo[] | null>(null)
 const loadingPlugins = ref(false)
@@ -166,7 +166,14 @@ function close() {
 function onKeyDown(event: KeyboardEvent) {
   if (event.key === 'Escape') close()
 }
-onMounted(() => document.addEventListener('keydown', onKeyDown))
+onMounted(async () => {
+  document.addEventListener('keydown', onKeyDown)
+  try {
+    systemSettings.value = await api.getSystemSettings()
+  } catch (e) {
+    systemSettingsError.value = errorMessage(e)
+  }
+})
 onUnmounted(() => document.removeEventListener('keydown', onKeyDown))
 
 async function save() {
@@ -409,10 +416,11 @@ async function save() {
                 <option v-for="(label, value) in scrapeModeLabels" :key="value" :value="value">{{ label }}</option>
               </select>
             </label>
+            <p v-if="systemSettingsError" class="error small" role="alert">无法读取系统设置：{{ systemSettingsError }}</p>
             <label>
               首选元数据语言
               <select v-model="scraper.language" :disabled="busy">
-                <option :value="null">默认（跟随用户设置{{ preferences ? `：${metadataLanguageName(preferences.metadata_language)}` : '' }}）</option>
+                <option :value="null">默认（跟随系统设置{{ systemSettings ? `：${metadataLanguageName(systemSettings.metadata_language)}` : '' }}）</option>
                 <option v-if="scraper.language && !Object.hasOwn(metadataLanguages, scraper.language)" :value="scraper.language">{{ scraper.language }}</option>
                 <option v-for="(label, code) in metadataLanguages" :key="code" :value="code">{{ label }}</option>
               </select>
@@ -420,7 +428,7 @@ async function save() {
             <label>
               第二语言（回退）
               <select v-model="scraper.fallback_language" :disabled="busy">
-                <option :value="null">默认（跟随用户设置{{ preferences ? `：${metadataLanguageName(preferences.metadata_fallback_language)}` : '' }}）</option>
+                <option :value="null">默认（跟随系统设置{{ systemSettings ? `：${metadataLanguageName(systemSettings.metadata_fallback_language)}` : '' }}）</option>
                 <option value="">不回退（仅使用首选语言）</option>
                 <option v-for="(label, code) in metadataLanguages" :key="code" :value="code">{{ label }}</option>
               </select>

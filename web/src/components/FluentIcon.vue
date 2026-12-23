@@ -76,6 +76,10 @@ defineProps<{ name: string }>()
       />
     </template>
     <path v-else-if="name === 'moon'" d="M16.5 12.4A7 7 0 0 1 7.6 3.5a7 7 0 1 0 8.9 8.9Z" />
+    <template v-else-if="name === 'monitor'">
+      <rect x="2.5" y="3.5" width="15" height="10.5" rx="1.5" />
+      <path d="M7 17h6M10 14v3" />
+    </template>
     <template v-else-if="name === 'search'">
       <circle cx="8.5" cy="8.5" r="5.5" />
       <path d="m12.5 12.5 4 4" />

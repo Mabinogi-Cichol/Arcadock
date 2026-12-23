@@ -175,12 +175,43 @@ pub const DEFAULT_METADATA_FALLBACK_LANGUAGE: &str = "en";
 
 pub fn normalize_language(value: &str) -> Option<&'static str> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "zh-hans" | "schinese" => Some("zh-Hans"),
-        "zh-hant" | "tchinese" => Some("zh-Hant"),
+        "zh-hans" | "schinese" | "zh-cn" => Some("zh-Hans"),
+        "zh-hant" | "tchinese" | "zh-tw" | "zh-hk" => Some("zh-Hant"),
         "en" | "english" => Some("en"),
         "ja" | "japanese" => Some("ja"),
-        "ko" | "koreana" => Some("ko"),
+        "ko" | "koreana" | "korean" => Some("ko"),
+        "de" | "german" => Some("de"),
+        "fr" | "french" => Some("fr"),
+        "es" | "spanish" => Some("es"),
+        "es-419" | "latam" => Some("es-419"),
+        "ru" | "russian" => Some("ru"),
+        "pt-br" | "brazilian" => Some("pt-BR"),
+        "pt" | "portuguese" => Some("pt"),
+        "it" | "italian" => Some("it"),
+        "pl" | "polish" => Some("pl"),
+        "tr" | "turkish" => Some("tr"),
+        "nl" | "dutch" => Some("nl"),
+        "uk" | "ukrainian" => Some("uk"),
+        "th" | "thai" => Some("th"),
+        "vi" | "vietnamese" => Some("vi"),
+        "id" | "indonesian" => Some("id"),
         _ => None,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SystemSettings {
+    pub metadata_language: String,
+    pub metadata_fallback_language: String,
+}
+
+impl Default for SystemSettings {
+    fn default() -> Self {
+        Self {
+            metadata_language: DEFAULT_METADATA_LANGUAGE.into(),
+            metadata_fallback_language: DEFAULT_METADATA_FALLBACK_LANGUAGE.into(),
+        }
     }
 }
 
@@ -224,10 +255,10 @@ impl Default for ScraperConfig {
 }
 
 impl ScraperConfig {
-    pub fn inherit_languages(&mut self, language: &str, fallback: &str) {
-        self.language.get_or_insert_with(|| language.into());
+    pub fn inherit_languages(&mut self, settings: SystemSettings) {
+        self.language.get_or_insert(settings.metadata_language);
         self.fallback_language
-            .get_or_insert_with(|| fallback.into());
+            .get_or_insert(settings.metadata_fallback_language);
     }
 
     pub fn languages(&self) -> Vec<String> {
@@ -782,10 +813,29 @@ paths = ["games", "other", "games"]
     fn normalizes_standard_and_legacy_metadata_languages() {
         for (standard, legacy) in [
             ("zh-Hans", "SCHINESE"),
+            ("zh-Hans", "zh-cn"),
             ("zh-Hant", "tchinese"),
+            ("zh-Hant", "zh-TW"),
+            ("zh-Hant", "zh-hk"),
             ("en", "english"),
             ("ja", "japanese"),
             ("ko", "KOREANA"),
+            ("ko", "korean"),
+            ("de", "german"),
+            ("fr", "french"),
+            ("es", "spanish"),
+            ("es-419", "latam"),
+            ("ru", "russian"),
+            ("pt-BR", "brazilian"),
+            ("pt", "portuguese"),
+            ("it", "italian"),
+            ("pl", "polish"),
+            ("tr", "turkish"),
+            ("nl", "dutch"),
+            ("uk", "ukrainian"),
+            ("th", "thai"),
+            ("vi", "vietnamese"),
+            ("id", "indonesian"),
         ] {
             assert_eq!(
                 normalize_language(&standard.to_ascii_lowercase()),

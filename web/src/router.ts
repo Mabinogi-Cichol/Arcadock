@@ -9,7 +9,6 @@ import ConsoleView from './views/ConsoleView.vue'
 import PluginDetailView from './views/PluginDetailView.vue'
 import SetupView from './views/SetupView.vue'
 import LoginView from './views/LoginView.vue'
-import SettingsView from './views/SettingsView.vue'
 import NotFoundView from './views/NotFoundView.vue'
 
 function safeRedirect(target: unknown): string {
@@ -29,7 +28,6 @@ const router = createRouter({
     { path: '/libraries/:slug', name: 'library', component: LibraryView },
     { path: '/games/:slug~:gameId', component: GameDetailView },
     { path: '/games/:gameId', component: GameDetailView },
-    { path: '/settings', component: SettingsView },
     { path: '/console', component: ConsoleView },
     { path: '/console/plugins/:id', component: PluginDetailView },
     { path: '/ops', redirect: '/console' },

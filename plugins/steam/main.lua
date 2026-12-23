@@ -3,7 +3,26 @@ local store = "https://store.steampowered.com/api/"
 local sgdb = "https://www.steamgriddb.com/api/v2/"
 
 local store_languages = {
-  ["zh-Hans"] = "schinese", ["zh-Hant"] = "tchinese", en = "english", ja = "japanese", ko = "koreana",
+  ["zh-Hans"] = "schinese",
+  ["zh-Hant"] = "tchinese",
+  en = "english",
+  ja = "japanese",
+  ko = "koreana",
+  de = "german",
+  fr = "french",
+  es = "spanish",
+  ["es-419"] = "latam",
+  ru = "russian",
+  ["pt-BR"] = "brazilian",
+  pt = "portuguese",
+  it = "italian",
+  pl = "polish",
+  tr = "turkish",
+  nl = "dutch",
+  uk = "ukrainian",
+  th = "thai",
+  vi = "vietnamese",
+  id = "indonesian",
 }
 
 local function store_request(ctx, endpoint, query, timeout, language, allow_error)

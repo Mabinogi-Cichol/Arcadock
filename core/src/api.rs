@@ -27,7 +27,7 @@ use crate::auth::{
 use crate::catalog::{self, AssetSlot, Catalog, GameRecord, LibrarySnapshot, RawMetaFile};
 use crate::config::{
     normalize_language, validate_scan_config, validate_scraper_config, AppConfig, ConfigError,
-    LibraryConfig, ScanConfig, ScrapeMode, ScraperConfig,
+    LibraryConfig, ScanConfig, ScrapeMode, ScraperConfig, SystemSettings,
 };
 use crate::db::{Db, DbError, LibraryScanStats};
 use crate::distribution::{self, ZipLimits};
@@ -94,13 +94,6 @@ impl Principal {
     pub fn actor_user_id(&self) -> Option<&str> {
         match self {
             Self::User { user, .. } => Some(&user.id),
-            Self::LegacyAdminToken => None,
-        }
-    }
-
-    fn preferences(&self) -> Option<UserPreferences> {
-        match self {
-            Self::User { user, .. } => Some(user.preferences.clone()),
             Self::LegacyAdminToken => None,
         }
     }
@@ -226,20 +219,9 @@ impl AppState {
             .ok_or(LIBRARY_NOT_FOUND)
     }
 
-    fn resolve_scraper_config(&self, config: &mut ScraperConfig, user: Option<&UserPreferences>) {
-        let admin;
-        let preferences = if let Some(user) = user {
-            Some(user)
-        } else {
-            admin = self.auth.primary_admin_preferences();
-            admin.as_ref()
-        };
-        if let Some(preferences) = preferences {
-            config.inherit_languages(
-                &preferences.metadata_language,
-                &preferences.metadata_fallback_language,
-            );
-        }
+    fn resolve_scraper_config(&self, mut config: ScraperConfig) -> Result<ScraperConfig, DbError> {
+        config.inherit_languages(self.db.system_settings()?);
+        Ok(config)
     }
 
     fn try_begin_scan(&self, id: &str) -> bool {
@@ -273,10 +255,6 @@ impl AppState {
     }
 
     pub fn spawn_library_scans(&self, ids: Vec<String>) {
-        self.queue_library_scans(ids, None);
-    }
-
-    fn queue_library_scans(&self, ids: Vec<String>, user: Option<UserPreferences>) {
         if ids.is_empty() {
             return;
         }
@@ -289,25 +267,19 @@ impl AppState {
                 scanning.entry(id.clone()).or_default().active_count += 1;
             }
         }
-        self.spawn_scans(ids, None, user);
+        self.spawn_scans(ids, None);
     }
 
-    fn spawn_scans(
-        &self,
-        ids: Vec<String>,
-        mode: Option<LibraryScanMode>,
-        user: Option<UserPreferences>,
-    ) {
+    fn spawn_scans(&self, ids: Vec<String>, mode: Option<LibraryScanMode>) {
         let state = self.clone();
         tokio::spawn(async move {
             for id in ids {
                 let scan_state = state.clone();
                 let scan_id = id.clone();
-                let user = user.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     let lock = scan_state.library_write_lock(&scan_id);
                     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    let result = scan_state.scan_and_scrape(&scan_id, mode, user.as_ref());
+                    let result = scan_state.scan_and_scrape(&scan_id, mode);
                     scan_state.finish_scan(&scan_id);
                     result
                 })
@@ -327,20 +299,15 @@ impl AppState {
     }
 
     // The caller holds the library write lock.
-    fn scan_and_scrape(
-        &self,
-        id: &str,
-        mode: Option<LibraryScanMode>,
-        user: Option<&UserPreferences>,
-    ) -> Result<(), DbError> {
-        let Some(mut library) = self.db.get_library(id)? else {
+    fn scan_and_scrape(&self, id: &str, mode: Option<LibraryScanMode>) -> Result<(), DbError> {
+        let Some(library) = self.db.get_library(id)? else {
             return Ok(());
         };
         if mode.is_none() && library.scan.last_scanned_at.is_some() {
             return Ok(());
         }
         self.scan_library(&library.config)?;
-        self.resolve_scraper_config(&mut library.config.scraper, user);
+        let scraper = self.resolve_scraper_config(library.config.scraper)?;
         let (mode, missing_only) = match mode.unwrap_or_default() {
             LibraryScanMode::Incremental => (ScrapeMode::FillMissing, true),
             LibraryScanMode::FillMissing => (ScrapeMode::FillMissing, false),
@@ -349,7 +316,7 @@ impl AppState {
         match self.scrape_jobs.start_library_scrape_with_mode(
             &self.scraper,
             id,
-            &library.config.scraper,
+            &scraper,
             mode,
             missing_only,
         ) {
@@ -429,6 +396,10 @@ pub fn api_router(state: AppState) -> Router {
 
     let admin_routes = Router::new()
         .route("/api/v1/admin/overview", get(admin_overview))
+        .route(
+            "/api/v1/admin/settings",
+            get(admin_get_settings).put(admin_update_settings),
+        )
         .route("/api/v1/admin/rescan", post(rescan))
         .route("/api/v1/admin/session", get(admin_session))
         .route(
@@ -1087,8 +1058,6 @@ async fn auth_me(Extension(principal): Extension<Principal>) -> Response {
 #[serde(deny_unknown_fields)]
 struct PreferencesRequest {
     theme: Theme,
-    metadata_language: String,
-    metadata_fallback_language: String,
 }
 
 async fn auth_update_preferences(
@@ -1098,23 +1067,12 @@ async fn auth_update_preferences(
 ) -> Result<Response, ApiError> {
     let user_id = principal.actor_user_id().ok_or(ApiError::Unauthorized)?;
     let Json(request) = payload.map_err(|_| ApiError::BadRequest("invalid preferences payload"))?;
-    let language = normalize_language(&request.metadata_language)
-        .ok_or(ApiError::BadRequest("unsupported metadata_language"))?;
-    let fallback = if request.metadata_fallback_language.is_empty() {
-        ""
-    } else {
-        normalize_language(&request.metadata_fallback_language).ok_or(ApiError::BadRequest(
-            "unsupported metadata_fallback_language",
-        ))?
-    };
     let user = state
         .auth
         .update_preferences(
             user_id,
             UserPreferences {
                 theme: request.theme,
-                metadata_language: language.into(),
-                metadata_fallback_language: fallback.into(),
             },
         )
         .await?;
@@ -1550,19 +1508,14 @@ async fn run_admin<T: Send + 'static>(
     .map_err(|_| ApiError::Internal)?
 }
 
-async fn rescan(
-    State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
-) -> Result<Response, ApiError> {
-    let user = principal.preferences();
+async fn rescan(State(state): State<AppState>) -> Result<Response, ApiError> {
     run_admin(state, move |state| {
         for library in state.db.list_libraries()? {
             let id = &library.config.id;
             if state.try_begin_scan(id) {
                 let lock = state.library_write_lock(id);
                 let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                let result =
-                    state.scan_and_scrape(id, Some(LibraryScanMode::Incremental), user.as_ref());
+                let result = state.scan_and_scrape(id, Some(LibraryScanMode::Incremental));
                 state.finish_scan(id);
                 result?;
             }
@@ -1590,7 +1543,6 @@ struct LibraryRescanRequest {
 
 async fn rescan_library(
     State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
     path: Result<Path<String>, PathRejection>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
@@ -1606,7 +1558,7 @@ async fn rescan_library(
     if !state.try_begin_scan(&id) {
         return Err(ApiError::Conflict("library is already scanning"));
     }
-    state.spawn_scans(vec![id.clone()], Some(req.mode), principal.preferences());
+    state.spawn_scans(vec![id.clone()], Some(req.mode));
     Ok((
         StatusCode::ACCEPTED,
         json_response(json!({
@@ -1647,6 +1599,40 @@ async fn admin_overview(State(state): State<AppState>) -> Response {
         })
     };
     json_response(body)
+}
+
+async fn admin_get_settings(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let settings = tokio::task::spawn_blocking(move || state.db.system_settings())
+        .await
+        .map_err(|_| ApiError::Internal)??;
+    Ok(json_response(json!(settings)))
+}
+
+async fn admin_update_settings(
+    State(state): State<AppState>,
+    payload: Result<Json<SystemSettings>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let Json(request) =
+        payload.map_err(|_| ApiError::BadRequest("invalid system settings payload"))?;
+    let language = normalize_language(&request.metadata_language)
+        .ok_or(ApiError::BadRequest("unsupported metadata_language"))?;
+    let fallback = if request.metadata_fallback_language.is_empty() {
+        ""
+    } else {
+        normalize_language(&request.metadata_fallback_language).ok_or(ApiError::BadRequest(
+            "unsupported metadata_fallback_language",
+        ))?
+    };
+    tokio::task::spawn_blocking(move || {
+        let settings = SystemSettings {
+            metadata_language: language.into(),
+            metadata_fallback_language: if fallback == language { "" } else { fallback }.into(),
+        };
+        state.db.set_system_settings(&settings)?;
+        Ok(json_response(json!(settings)))
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?
 }
 
 async fn admin_session(State(state): State<AppState>) -> Response {
@@ -1865,7 +1851,6 @@ async fn update_plugin(
 
 async fn test_plugin(
     State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
@@ -1874,8 +1859,12 @@ async fn test_plugin(
         return Err(PLUGIN_NOT_FOUND);
     }
     let started = Instant::now();
-    let mut config = ScraperConfig::default();
-    state.resolve_scraper_config(&mut config, principal.preferences().as_ref());
+    let config = {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || state.resolve_scraper_config(ScraperConfig::default()))
+            .await
+            .map_err(|_| ApiError::Internal)??
+    };
     let result = run_local(move || async move { state.scraper.test_plugin(&id, &config).await })
         .await
         .map_err(|_| ApiError::Internal)?;
@@ -1903,11 +1892,10 @@ async fn reload_plugins(State(state): State<AppState>) -> Result<Response, ApiEr
 }
 
 async fn library_scraper_config(state: &AppState, id: String) -> Result<ScraperConfig, ApiError> {
-    let db = state.db.clone();
+    let state = state.clone();
     tokio::task::spawn_blocking(move || {
-        db.get_library(&id)?
-            .map(|library| library.config.scraper)
-            .ok_or(LIBRARY_NOT_FOUND)
+        let library = state.db.get_library(&id)?.ok_or(LIBRARY_NOT_FOUND)?;
+        Ok(state.resolve_scraper_config(library.config.scraper)?)
     })
     .await
     .map_err(|_| ApiError::Internal)?
@@ -1932,14 +1920,12 @@ struct ScrapeSearchRequest {
 
 async fn search_scraper_game(
     State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
     path: Result<Path<String>, PathRejection>,
     payload: Result<Json<ScrapeSearchRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
     let request = scrape_payload(payload)?;
-    let mut config = game_scraper_config(&state, &id).await?;
-    state.resolve_scraper_config(&mut config, principal.preferences().as_ref());
+    let config = game_scraper_config(&state, &id).await?;
     state.scraper.initialize().await;
     if request
         .plugin_id
@@ -1979,7 +1965,6 @@ struct ScrapeApplyRequest {
 
 async fn apply_scraper_game(
     State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
     path: Result<Path<String>, PathRejection>,
     payload: Result<Json<ScrapeApplyRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
@@ -1988,8 +1973,7 @@ async fn apply_scraper_game(
     if request.external_id.trim().is_empty() {
         return Err(ApiError::BadRequest("external_id must not be blank"));
     }
-    let mut config = game_scraper_config(&state, &id).await?;
-    state.resolve_scraper_config(&mut config, principal.preferences().as_ref());
+    let config = game_scraper_config(&state, &id).await?;
     state.scraper.initialize().await;
     if !state.scraper.has_plugin(&request.plugin_id) {
         return Err(PLUGIN_NOT_FOUND);
@@ -2034,14 +2018,12 @@ struct ScrapeAutoRequest {
 
 async fn auto_scraper_game(
     State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
     path: Result<Path<String>, PathRejection>,
     payload: Result<Json<ScrapeAutoRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
     let request = scrape_payload(payload)?;
-    let mut config = game_scraper_config(&state, &id).await?;
-    state.resolve_scraper_config(&mut config, principal.preferences().as_ref());
+    let config = game_scraper_config(&state, &id).await?;
     state.scraper.initialize().await;
     if request
         .plugin_id
@@ -2091,7 +2073,6 @@ struct StartScrapeRequest {
 
 async fn start_scrape_job(
     State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
     path: Result<Path<String>, PathRejection>,
     payload: Result<Json<StartScrapeRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
@@ -2099,7 +2080,6 @@ async fn start_scrape_job(
     let request = scrape_payload(payload)?;
     let id = state.library_id(&id)?;
     let mut config = library_scraper_config(&state, id.clone()).await?;
-    state.resolve_scraper_config(&mut config, principal.preferences().as_ref());
     if !config.enabled {
         return Err(ApiError::BadRequest(
             "bulk scraping is disabled for this library",
@@ -2281,38 +2261,32 @@ enum LibraryChangeOp {
 
 async fn create_library(
     State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
     payload: Result<Json<CreateLibraryRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    change_libraries(
-        state,
-        StatusCode::CREATED,
-        principal.preferences(),
-        move |libraries| {
-            let Json(request) = payload.map_err(|_| ApiError::InvalidLibrary)?;
-            let id = match request
-                .id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(explicit) => explicit.to_owned(),
-                None => generate_library_id(libraries),
-            };
-            if libraries.iter().any(|lib| lib.matches_key(&id)) {
-                return Err(ApiError::LibraryExists);
-            }
-            libraries.push(LibraryConfig {
-                slug: request.slug,
-                id: id.clone(),
-                name: request.name,
-                paths: request.paths,
-                scan: request.scan,
-                scraper: request.scraper.unwrap_or_default(),
-            });
-            Ok(LibraryChangeOp::Save(id))
-        },
-    )
+    change_libraries(state, StatusCode::CREATED, move |libraries| {
+        let Json(request) = payload.map_err(|_| ApiError::InvalidLibrary)?;
+        let id = match request
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => explicit.to_owned(),
+            None => generate_library_id(libraries),
+        };
+        if libraries.iter().any(|lib| lib.matches_key(&id)) {
+            return Err(ApiError::LibraryExists);
+        }
+        libraries.push(LibraryConfig {
+            slug: request.slug,
+            id: id.clone(),
+            name: request.name,
+            paths: request.paths,
+            scan: request.scan,
+            scraper: request.scraper.unwrap_or_default(),
+        });
+        Ok(LibraryChangeOp::Save(id))
+    })
     .await
 }
 
@@ -2329,32 +2303,26 @@ const LIBRARY_NOT_FOUND: ApiError = ApiError::NotFound("library not found");
 
 async fn update_library(
     State(state): State<AppState>,
-    Extension(principal): Extension<Principal>,
     Path(id): Path<String>,
     payload: Result<Json<LibraryUpdate>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    change_libraries(
-        state,
-        StatusCode::OK,
-        principal.preferences(),
-        move |libraries| {
-            let library = libraries
-                .iter_mut()
-                .find(|lib| lib.matches_key(&id))
-                .ok_or(LIBRARY_NOT_FOUND)?;
-            let Json(update) = payload.map_err(|_| ApiError::InvalidLibrary)?;
-            if let Some(scraper) = update.scraper {
-                library.scraper = scraper;
-            }
-            library.slug = update.slug;
-            library.name = update.name;
-            library.paths = update.paths;
-            if let Some(scan) = update.scan {
-                library.scan = scan;
-            }
-            Ok(LibraryChangeOp::Save(library.id.clone()))
-        },
-    )
+    change_libraries(state, StatusCode::OK, move |libraries| {
+        let library = libraries
+            .iter_mut()
+            .find(|lib| lib.matches_key(&id))
+            .ok_or(LIBRARY_NOT_FOUND)?;
+        let Json(update) = payload.map_err(|_| ApiError::InvalidLibrary)?;
+        if let Some(scraper) = update.scraper {
+            library.scraper = scraper;
+        }
+        library.slug = update.slug;
+        library.name = update.name;
+        library.paths = update.paths;
+        if let Some(scan) = update.scan {
+            library.scan = scan;
+        }
+        Ok(LibraryChangeOp::Save(library.id.clone()))
+    })
     .await
 }
 
@@ -2362,7 +2330,7 @@ async fn delete_library(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    change_libraries(state, StatusCode::OK, None, move |libraries| {
+    change_libraries(state, StatusCode::OK, move |libraries| {
         let index = libraries
             .iter()
             .position(|lib| lib.matches_key(&id))
@@ -2378,7 +2346,6 @@ async fn delete_library(
 async fn change_libraries(
     state: AppState,
     status: StatusCode,
-    user: Option<UserPreferences>,
     change: impl FnOnce(&mut Vec<LibraryConfig>) -> Result<LibraryChangeOp, ApiError> + Send + 'static,
 ) -> Result<Response, ApiError> {
     run_admin(state, move |state| {
@@ -2440,7 +2407,7 @@ async fn change_libraries(
             }
         };
         if needs_scan {
-            state.queue_library_scans(vec![id.clone()], user);
+            state.spawn_library_scans(vec![id.clone()]);
         }
         let (mut body, snapshots) = {
             let catalog = state.read_catalog();
@@ -5782,76 +5749,154 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preferences_api_persists_updates_and_resolves_all_language_priorities() {
+    async fn system_settings_api_validates_persists_and_resolves_languages() {
         let fixture = Fixture::new("Language Game");
-        let state = &fixture.state;
-        let resolve = |mut config: ScraperConfig, user: Option<&UserPreferences>| {
-            state.resolve_scraper_config(&mut config, user);
-            config.languages()
-        };
-        assert_eq!(resolve(ScraperConfig::default(), None), ["zh-Hans", "en"]);
-
         let cookie = fixture.setup_admin_cookie().await;
-        let path = "/api/v1/auth/preferences";
+        let path = "/api/v1/admin/settings";
         let update =
             |cookie, body| request_with_cookie(fixture.router(), "PUT", path, cookie, body);
-        let valid = r#"{"theme":"dark","metadata_language":"JAPANESE","metadata_fallback_language":"TCHINESE"}"#;
+        let read = || get_with_cookie(fixture.router(), path, &cookie);
+        let resolve = |config| {
+            fixture
+                .state
+                .resolve_scraper_config(config)
+                .unwrap()
+                .languages()
+        };
+
+        let valid = r#"{"metadata_language":"JAPANESE","metadata_fallback_language":"TCHINESE"}"#;
+        assert_eq!(
+            get(fixture.router(), path).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(update(None, valid).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            json_body(read().await, StatusCode::OK).await,
+            json!({"metadata_language":"zh-Hans","metadata_fallback_language":"en"})
+        );
+        assert_eq!(resolve(ScraperConfig::default()), ["zh-Hans", "en"]);
+
         for invalid in [
-            r#"{"theme":"blue","metadata_language":"ja","metadata_fallback_language":"en"}"#,
-            r#"{"theme":"light","metadata_language":"","metadata_fallback_language":"en"}"#,
-            r#"{"theme":"light","metadata_language":"ja","metadata_fallback_language":"xx"}"#,
+            r#"{"metadata_language":"","metadata_fallback_language":"en"}"#,
+            r#"{"metadata_language":"ja","metadata_fallback_language":"xx"}"#,
+            r#"{"metadata_language":"ja","metadata_fallback_language":"en","theme":"dark"}"#,
         ] {
             assert_eq!(
                 update(Some(&cookie), invalid).await.status(),
                 StatusCode::BAD_REQUEST
             );
         }
-        let updated = json_body(update(Some(&cookie), valid).await, StatusCode::OK).await;
-        let expected =
-            json!({"theme":"dark","metadata_language":"ja","metadata_fallback_language":"zh-Hant"});
-        assert_eq!(updated["user"]["preferences"], expected);
-        for path in ["/api/v1/auth/status", "/api/v1/auth/me"] {
-            let response = get_with_cookie(fixture.router(), path, &cookie).await;
-            assert_eq!(
-                json_body(response, StatusCode::OK).await["user"]["preferences"],
-                expected
-            );
-        }
-        let list = get_with_cookie(fixture.router(), "/api/v1/admin/users", &cookie).await;
+        let expected = json!({"metadata_language":"ja","metadata_fallback_language":"zh-Hant"});
         assert_eq!(
-            json_body(list, StatusCode::OK).await["users"][0]["preferences"],
+            json_body(update(Some(&cookie), valid).await, StatusCode::OK).await,
             expected
         );
-        let db = Db::open(&state.config.data_dir.join("arcadock.db")).unwrap();
-        let reopened = AuthStore::load(db).unwrap();
-        assert_eq!(json!(reopened.primary_admin_preferences()), expected);
-        assert_eq!(resolve(ScraperConfig::default(), None), ["ja", "zh-Hant"]);
+        assert_eq!(json_body(read().await, StatusCode::OK).await, expected);
+        let reopened = Db::open(&fixture.state.config.data_dir.join("arcadock.db")).unwrap();
+        assert_eq!(json!(reopened.system_settings().unwrap()), expected);
 
-        let current = UserPreferences {
-            metadata_language: "ko".into(),
-            metadata_fallback_language: "en".into(),
+        assert_eq!(resolve(ScraperConfig::default()), ["ja", "zh-Hant"]);
+        let config = ScraperConfig {
+            language: Some("ko".into()),
             ..Default::default()
         };
-        assert_eq!(
-            resolve(ScraperConfig::default(), Some(&current)),
-            ["ko", "en"]
-        );
-        let mut config = ScraperConfig {
-            language: Some("ENGLISH".into()),
+        assert_eq!(resolve(config), ["ko", "zh-Hant"]);
+        let config = ScraperConfig {
+            fallback_language: Some("en".into()),
             ..Default::default()
         };
-        assert_eq!(resolve(config.clone(), Some(&current)), ["en"]);
-        config.fallback_language = Some("".into());
-        assert_eq!(resolve(config, None), ["en"]);
+        assert_eq!(resolve(config), ["ja", "en"]);
+        for fallback in ["", "TCHINESE"] {
+            let config = ScraperConfig {
+                language: Some("zh-Hant".into()),
+                fallback_language: Some(fallback.into()),
+                ..Default::default()
+            };
+            assert_eq!(resolve(config), ["zh-Hant"]);
+        }
 
-        let disabled =
-            r#"{"theme":"light","metadata_language":"ko","metadata_fallback_language":""}"#;
+        for fallback in [" KOREANA ", ""] {
+            let body = json!({"metadata_language":"ko","metadata_fallback_language":fallback});
+            let response = request_with_cookie(
+                fixture.router(),
+                "PUT",
+                path,
+                Some(&cookie),
+                body.to_string(),
+            )
+            .await;
+            assert_eq!(
+                json_body(response, StatusCode::OK).await,
+                json!({"metadata_language":"ko","metadata_fallback_language":""})
+            );
+            assert_eq!(resolve(ScraperConfig::default()), ["ko"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn preferences_api_saves_only_theme_after_migrating_legacy_admin_languages() {
+        let fixture = Fixture::new("Legacy Preferences");
+        let cookie = fixture.setup_admin_cookie().await;
+        let db_path = fixture.state.config.data_dir.join("arcadock.db");
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute("DELETE FROM app_meta WHERE key = 'system_settings'", [])
+            .unwrap();
+        raw.execute(
+            "UPDATE users SET preferences_json = ?1 WHERE username = 'admin'",
+            [r#"{"theme":"light","metadata_language":"japanese","metadata_fallback_language":"tchinese"}"#],
+        ).unwrap();
+
+        let state = scanned_state((*fixture.state.config).clone());
+        let router = api_router(state);
+        let read = |url| get_with_cookie(router.clone(), url, &cookie);
+        let expected = json!({"metadata_language":"ja","metadata_fallback_language":"zh-Hant"});
         assert_eq!(
-            update(Some(&cookie), disabled).await.status(),
-            StatusCode::OK
+            json_body(read("/api/v1/admin/settings").await, StatusCode::OK).await,
+            expected
         );
-        assert_eq!(resolve(ScraperConfig::default(), None), ["ko"]);
+        assert_eq!(
+            json_body(read("/api/v1/auth/me").await, StatusCode::OK).await["user"]["preferences"],
+            json!({"theme":"light"})
+        );
+
+        let path = "/api/v1/auth/preferences";
+        let update = |cookie, body| request_with_cookie(router.clone(), "PUT", path, cookie, body);
+        let valid = r#"{"theme":"dark"}"#;
+        assert_eq!(update(None, valid).await.status(), StatusCode::UNAUTHORIZED);
+        for invalid in [
+            r#"{"theme":"blue"}"#,
+            r#"{"theme":"light","metadata_language":"ja"}"#,
+            "{}",
+        ] {
+            assert_eq!(
+                update(Some(&cookie), invalid).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        let updated = json_body(update(Some(&cookie), valid).await, StatusCode::OK).await;
+        assert_eq!(updated["user"]["preferences"], json!({"theme":"dark"}));
+        for path in ["/api/v1/auth/status", "/api/v1/auth/me"] {
+            assert_eq!(
+                json_body(read(path).await, StatusCode::OK).await["user"]["preferences"],
+                json!({"theme":"dark"})
+            );
+        }
+        let list = json_body(read("/api/v1/admin/users").await, StatusCode::OK).await;
+        assert_eq!(list["users"][0]["preferences"], json!({"theme":"dark"}));
+        let saved: String = raw
+            .query_row(
+                "SELECT preferences_json FROM users WHERE username = 'admin'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&saved).unwrap(),
+            json!({"theme":"dark"})
+        );
+        let reopened = Db::open(&db_path).unwrap();
+        assert_eq!(json!(reopened.system_settings().unwrap()), expected);
     }
 
     #[tokio::test]
@@ -6097,6 +6142,8 @@ mod tests {
         // Any admin route returns 403 FORBIDDEN.
         for (method, url) in [
             ("GET", "/api/v1/admin/overview"),
+            ("GET", "/api/v1/admin/settings"),
+            ("PUT", "/api/v1/admin/settings"),
             ("GET", "/api/v1/admin/users"),
             ("POST", "/api/v1/admin/rescan"),
             ("GET", "/api/v1/admin/libraries"),

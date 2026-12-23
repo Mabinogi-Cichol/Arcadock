@@ -15,7 +15,7 @@ const gameAsset = (id, slot) => gameUrl(id) + '/assets/' + slot
 function makeUser(id, username, role, display_name = username) {
   return {
     id, username, display_name, role, disabled: false,
-    preferences: { theme: 'system', metadata_language: 'zh-Hans', metadata_fallback_language: 'en' },
+    preferences: { theme: 'system' },
     library_access: { mode: 'all', library_ids: [] },
     created_at: timestamp, updated_at: timestamp,
   }
@@ -114,6 +114,7 @@ export async function installMocks(page, preset, baseUrl) {
       },
     ], { title_lang: 'zh-Hans' }),
   ]
+  let systemSettings = { metadata_language: 'zh-Hans', metadata_fallback_language: 'en' }
   let network = { proxy_url: '', request_timeout_secs: 30 }
   let initialized = preset !== 'uninitialized'
   let user = initialized
@@ -247,7 +248,7 @@ export async function installMocks(page, preset, baseUrl) {
     switch (method + ' ' + path) {
       case 'GET /auth/me': return send({ user })
       case 'PUT /auth/preferences':
-        user = { ...user, preferences: body() }
+        user = { ...user, preferences: { theme: body().theme } }
         users.set(user.id, user)
         return send({ user })
       case 'PUT /auth/password': return send(ok)
@@ -301,6 +302,15 @@ export async function installMocks(page, preset, baseUrl) {
         const account = { ...makeUser('user-' + nextUser++, username, role, display_name), disabled, library_access }
         users.set(account.id, account)
         return send({ user: adminUser(account) }, 201)
+      }
+      case 'GET /admin/settings': return send(systemSettings)
+      case 'PUT /admin/settings': {
+        const { metadata_language, metadata_fallback_language } = body()
+        systemSettings = {
+          metadata_language,
+          metadata_fallback_language: metadata_fallback_language === metadata_language ? '' : metadata_fallback_language,
+        }
+        return send(systemSettings)
       }
       case 'GET /admin/plugins': return send({ plugins, errors: [], network })
       case 'POST /admin/plugins/reload': return send({ plugins, errors: [] })

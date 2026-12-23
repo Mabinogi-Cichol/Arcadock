@@ -41,7 +41,7 @@ local function localized_title(row, ctx)
   for _, lang in ipairs(languages) do
     local best, score
     for _, title in ipairs(row.titles or {}) do
-      if title.lang == lang and nonempty(title.title) then
+      if type(title.lang) == "string" and title.lang:lower() == lang:lower() and nonempty(title.title) then
         local rank = (title.main and 2 or 0) + (title.official and 1 or 0)
         if not best or rank > score then best, score = title.title, rank end
       end

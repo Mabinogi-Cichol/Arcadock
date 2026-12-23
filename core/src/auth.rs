@@ -93,22 +93,10 @@ pub enum Theme {
     Light,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserPreferences {
     pub theme: Theme,
-    pub metadata_language: String,
-    pub metadata_fallback_language: String,
-}
-
-impl Default for UserPreferences {
-    fn default() -> Self {
-        Self {
-            theme: Theme::System,
-            metadata_language: crate::config::DEFAULT_METADATA_LANGUAGE.into(),
-            metadata_fallback_language: crate::config::DEFAULT_METADATA_FALLBACK_LANGUAGE.into(),
-        }
-    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,16 +426,6 @@ impl AuthStore {
     pub fn is_initialized(&self) -> bool {
         let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
         !guard.users.is_empty()
-    }
-
-    pub fn primary_admin_preferences(&self) -> Option<UserPreferences> {
-        self.state
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .users
-            .iter()
-            .find(|user| user.role == UserRole::Admin && !user.disabled)
-            .map(|user| user.preferences.clone())
     }
 
     pub async fn update_preferences(

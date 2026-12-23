@@ -12,10 +12,11 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::auth::{SessionRecord, UserRecord, UserRole};
 use crate::catalog::{LaunchConfig, ScanError, SourceKind, SteamConfig};
-use crate::config::{generate_library_slug, LibraryConfig};
+use crate::config::{generate_library_slug, normalize_language, LibraryConfig, SystemSettings};
 use crate::plugin::settings::{NetworkSettings, PluginSettingsEntry};
 
 const SCHEMA_VERSION: i32 = 2;
+const SYSTEM_SETTINGS: &str = "system_settings";
 const LIBRARIES_SEEDED: &str = "libraries_seeded";
 pub const JOB_HISTORY_LIMIT: u32 = 100;
 
@@ -297,6 +298,7 @@ impl Db {
                 migrate_v2(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
+            initialize_system_settings(&tx)?;
             tx.commit()?;
             Ok(connection)
         };
@@ -323,7 +325,18 @@ impl Db {
             .optional()?)
     }
 
-    #[cfg(test)]
+    pub fn system_settings(&self) -> Result<SystemSettings, DbError> {
+        Ok(self.lock()?.query_row(
+            "SELECT value FROM app_meta WHERE key = ?1",
+            [SYSTEM_SETTINGS],
+            |row| decode_json(row, 0),
+        )?)
+    }
+
+    pub fn set_system_settings(&self, settings: &SystemSettings) -> Result<(), DbError> {
+        self.set_meta(SYSTEM_SETTINGS, &encode_json(settings)?)
+    }
+
     fn set_meta(&self, key: &str, value: &str) -> Result<(), DbError> {
         self.lock()?.execute(
             "INSERT INTO app_meta (key, value) VALUES (?1, ?2)
@@ -1053,6 +1066,53 @@ fn query_all<T>(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+fn initialize_system_settings(connection: &Connection) -> rusqlite::Result<()> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM app_meta WHERE key = ?1)",
+        [SYSTEM_SETTINGS],
+        |row| row.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+
+    // Read legacy language fields before AuthStore can rewrite preferences as theme-only.
+    let legacy: Option<serde_json::Value> = connection
+        .query_row(
+            "SELECT preferences_json FROM users WHERE role = 'admin' AND disabled = 0
+             ORDER BY rowid LIMIT 1",
+            [],
+            |row| decode_json(row, 0),
+        )
+        .optional()?;
+    let mut settings = SystemSettings::default();
+    if let Some(legacy) = legacy {
+        if let Some(language) = legacy["metadata_language"]
+            .as_str()
+            .and_then(normalize_language)
+        {
+            settings.metadata_language = language.into();
+        }
+        match legacy["metadata_fallback_language"].as_str() {
+            Some("") => settings.metadata_fallback_language.clear(),
+            Some(value) => {
+                if let Some(fallback) = normalize_language(value) {
+                    settings.metadata_fallback_language = fallback.into();
+                }
+            }
+            None => {}
+        }
+    }
+    if settings.metadata_language == settings.metadata_fallback_language {
+        settings.metadata_fallback_language.clear();
+    }
+    connection.execute(
+        "INSERT INTO app_meta (key, value) VALUES (?1, ?2)",
+        params![SYSTEM_SETTINGS, encode_json(&settings)?],
+    )?;
+    Ok(())
+}
+
 fn encode_json(value: &impl Serialize) -> rusqlite::Result<String> {
     serde_json::to_string(value)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
@@ -1346,6 +1406,56 @@ mod tests {
                 "sessions",
                 "users"
             ]
+        );
+    }
+
+    #[test]
+    fn system_settings_migrate_only_the_first_enabled_admin() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("arcadock.db");
+        drop(Db::open(&path).unwrap());
+        let raw = Connection::open(&path).unwrap();
+        raw.execute("DELETE FROM app_meta WHERE key = ?1", [SYSTEM_SETTINGS])
+            .unwrap();
+
+        for (id, role, disabled, preferences) in [
+            ("member", "user", false, r#"{"metadata_language":"ko"}"#),
+            ("disabled", "admin", true, r#"{"metadata_language":"ko"}"#),
+            (
+                "first",
+                "admin",
+                false,
+                r#"{"metadata_language":"invalid","metadata_fallback_language":""}"#,
+            ),
+            (
+                "later",
+                "admin",
+                false,
+                r#"{"metadata_language":"ja","metadata_fallback_language":"ja"}"#,
+            ),
+        ] {
+            raw.execute(
+                "INSERT INTO users (id, username, display_name, role, disabled, password_hash,
+                 library_access_json, created_at, updated_at, preferences_json)
+                 VALUES (?1, ?1, ?1, ?2, ?3, 'hash', ?4, ?5, ?5, ?6)",
+                params![
+                    id,
+                    role,
+                    disabled,
+                    encode_json(&LibraryAccess::all()).unwrap(),
+                    CREATED,
+                    preferences
+                ],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            Db::open(&path).unwrap().system_settings().unwrap(),
+            SystemSettings {
+                metadata_language: "zh-Hans".into(),
+                metadata_fallback_language: String::new(),
+            }
         );
     }
 

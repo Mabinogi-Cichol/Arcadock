@@ -3,11 +3,12 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   api, type AdminLibrary, type AdminLibraryPath, type AdminUser, type PluginInfo, type PluginNetworkSettings,
-  type PluginReport,
+  type PluginReport, type SystemSettings,
 } from '../api'
 import { auth } from '../state/auth'
 import { activeScrapeJobs, catalog, errorMessage, jobPercent, refreshCatalog, scanPercent, toast } from '../state/catalog'
 import { formatSize, formatTime } from '../utils/format'
+import { metadataLanguages } from '../utils/language'
 import { gamePath, libraryPath } from '../utils/slug'
 import LibraryCover from '../components/LibraryCover.vue'
 import LibraryScrapeDialog from '../components/LibraryScrapeDialog.vue'
@@ -22,24 +23,27 @@ import FluentIcon from '../components/FluentIcon.vue'
 const route = useRoute()
 const router = useRouter()
 
-const tab = computed<'overview' | 'libraries' | 'users' | 'plugins'>(() => {
+const tab = computed<'overview' | 'libraries' | 'users' | 'plugins' | 'settings'>(() => {
   if (route.query.tab === 'libraries') return 'libraries'
   if (route.query.tab === 'users') return 'users'
   if (route.query.tab === 'plugins') return 'plugins'
+  if (route.query.tab === 'settings') return 'settings'
   return 'overview'
 })
 
 const libraries = ref<AdminLibrary[]>([])
 const users = ref<AdminUser[]>([])
 const usersLoaded = ref(false)
+const settings = ref<SystemSettings | null>(null)
+const settingsBusy = ref(false)
 const scrapingLibrary = ref<AdminLibrary | null>(null)
 const jobLibrary = ref<AdminLibrary | null>(null)
 const pluginReport = ref<PluginReport | null>(null)
 const pluginError = ref('')
 const pluginLoading = ref(false)
 const togglingPluginIds = ref<string[]>([])
-const networkDialogOpen = ref(false)
 const network = ref<PluginNetworkSettings | null>(null)
+const networkLoading = ref(false)
 const proxyInput = ref('')
 const clearProxy = ref(false)
 const timeout = ref<number | string>(15)
@@ -55,18 +59,18 @@ function setNetwork(settings: PluginNetworkSettings) {
   timeout.value = settings.request_timeout_secs
 }
 
-function openNetworkDialog() {
-  if (network.value) {
-    setNetwork(network.value)
+async function loadNetwork() {
+  if (network.value || networkLoading.value) return
+  networkLoading.value = true
+  networkError.value = ''
+  try {
+    const data = await api.getPlugins()
+    setNetwork(data.network)
+  } catch {
+    networkError.value = '无法读取网络配置，请重试。'
+  } finally {
+    networkLoading.value = false
   }
-  networkError.value = ''
-  networkDialogOpen.value = true
-}
-
-function closeNetworkDialog() {
-  if (networkBusy.value) return
-  networkDialogOpen.value = false
-  networkError.value = ''
 }
 
 async function loadPlugins(reload = false) {
@@ -113,7 +117,6 @@ async function saveNetwork() {
   try {
     const data = await api.updatePluginSettings({ proxy_url: proxy, request_timeout_secs: seconds })
     setNetwork(data.network)
-    networkDialogOpen.value = false
     toast('网络配置已保存')
   } catch {
     networkError.value = '无法保存网络配置，请检查代理地址和超时设置。'
@@ -189,6 +192,7 @@ const pageTitle = computed(() => {
   if (tab.value === 'libraries') return '游戏库管理'
   if (tab.value === 'users') return '用户管理'
   if (tab.value === 'plugins') return '插件'
+  if (tab.value === 'settings') return '系统设置'
   return '系统概览'
 })
 
@@ -311,6 +315,40 @@ async function loadUsers() {
   }
 }
 
+async function loadSettings() {
+  if (settingsBusy.value) return
+  settings.value = null
+  settingsBusy.value = true
+  try {
+    settings.value = await api.getSystemSettings()
+  } catch (e) {
+    if (tab.value === 'settings') error.value = errorMessage(e)
+  } finally {
+    settingsBusy.value = false
+  }
+}
+
+function resetDuplicateFallback() {
+  const current = settings.value
+  if (current && current.metadata_language === current.metadata_fallback_language) {
+    current.metadata_fallback_language = ''
+  }
+}
+
+async function saveSettings() {
+  if (!settings.value || settingsBusy.value) return
+  settingsBusy.value = true
+  error.value = ''
+  try {
+    settings.value = await api.updateSystemSettings(settings.value)
+    toast('系统设置已保存')
+  } catch (e) {
+    if (tab.value === 'settings') error.value = errorMessage(e)
+  } finally {
+    settingsBusy.value = false
+  }
+}
+
 watch(
   tab,
   current => {
@@ -320,6 +358,10 @@ watch(
       void loadLibraries()
     }
     if (current === 'users') void loadUsers()
+    if (current === 'settings') {
+      void loadSettings()
+      void loadNetwork()
+    }
     if (current === 'plugins' && !pluginReport.value) {
       void loadPlugins()
     }
@@ -508,13 +550,12 @@ async function removeUser() {
       <h1>{{ pageTitle }}</h1>
       <div class="console-heading-actions">
         <template v-if="tab === 'plugins'">
-          <button
-            type="button"
-            :disabled="!network || pluginLoading"
-            @click="openNetworkDialog"
+          <RouterLink
+            class="button"
+            :to="{ path: '/console', query: { tab: 'settings' } }"
           >
             <FluentIcon name="settings" /> 网络设置
-          </button>
+          </RouterLink>
           <button
             type="button"
             :disabled="!pluginReport || pluginLoading || togglingPluginIds.length > 0"
@@ -860,6 +901,137 @@ async function removeUser() {
       </div>
     </template>
 
+    <template v-else-if="tab === 'settings'">
+      <div class="settings-sections">
+        <section class="settings-group" aria-labelledby="settings-language-heading">
+          <header class="settings-group-head">
+            <h2 id="settings-language-heading">元数据默认语言</h2>
+            <p class="muted small">各游戏库未单独指定语言时，将默认继承以下刮削语言顺序。</p>
+          </header>
+
+          <form v-if="settings" class="surface settings-card" @submit.prevent="saveSettings">
+            <div class="setting-row">
+              <div class="setting-row-copy">
+                <label for="sys-meta-lang">默认首选元数据语言</label>
+                <p class="muted small">刮削游戏标题、简介与元数据时的优先语言。</p>
+              </div>
+              <div class="setting-row-control">
+                <select
+                  id="sys-meta-lang"
+                  v-model="settings.metadata_language"
+                  class="setting-select"
+                  :disabled="settingsBusy"
+                  @change="resetDuplicateFallback"
+                >
+                  <option v-for="(label, code) in metadataLanguages" :key="code" :value="code">{{ label }}</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-row-copy">
+                <label for="sys-meta-fallback">默认第二语言（回退）</label>
+                <p class="muted small">首选语言缺失字段时的自动补全语言。</p>
+              </div>
+              <div class="setting-row-control">
+                <select
+                  id="sys-meta-fallback"
+                  v-model="settings.metadata_fallback_language"
+                  class="setting-select"
+                  :disabled="settingsBusy"
+                >
+                  <option value="">无</option>
+                  <option
+                    v-for="(label, code) in metadataLanguages"
+                    :key="code"
+                    :value="code"
+                    :disabled="code === settings.metadata_language"
+                  >{{ label }}</option>
+                </select>
+              </div>
+            </div>
+
+            <footer class="settings-card-footer">
+              <span></span>
+              <button type="submit" class="primary" :disabled="settingsBusy">保存设置</button>
+            </footer>
+          </form>
+          <p v-else-if="settingsBusy" class="surface settings-card-state muted small" role="status">正在加载系统设置…</p>
+        </section>
+
+        <section class="settings-group" aria-label="通用网络设置">
+          <header class="settings-group-head">
+            <h2>通用网络设置</h2>
+            <p class="muted small">应用于所有需要发起外部请求的刮削插件。</p>
+          </header>
+
+          <form v-if="network" class="surface settings-card" @submit.prevent="saveNetwork">
+            <div class="setting-row">
+              <div class="setting-row-copy">
+                <label for="sys-net-proxy">代理地址（可选）</label>
+                <p v-if="network.proxy_url" class="muted small">
+                  当前地址 {{ network.proxy_url }}。保存时请重新输入完整代理地址，或勾选清空。
+                </p>
+                <p v-else class="muted small">支持 HTTP、HTTPS 或 SOCKS5 代理；留空则直连。</p>
+              </div>
+              <div class="setting-row-control setting-row-control-stack">
+                <input
+                  id="sys-net-proxy"
+                  v-model="proxyInput"
+                  class="setting-input-wide"
+                  type="password"
+                  autocomplete="new-password"
+                  spellcheck="false"
+                  :disabled="networkBusy || clearProxy"
+                  :placeholder="network.proxy_url ? '已配置，请输入完整地址' : 'HTTP、HTTPS 或 SOCKS5'"
+                >
+                <label v-if="network.proxy_url" class="setting-inline-check">
+                  <input v-model="clearProxy" type="checkbox" :disabled="networkBusy">
+                  <span>清空代理</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-row-copy">
+                <label for="sys-net-timeout">请求超时（秒）</label>
+                <p class="muted small">单次外部请求的超时上限（3～60 秒）。</p>
+              </div>
+              <div class="setting-row-control">
+                <div class="setting-number-wrap">
+                  <input
+                    id="sys-net-timeout"
+                    v-model.number="timeout"
+                    class="setting-input-number"
+                    type="number"
+                    required
+                    min="3"
+                    max="60"
+                    step="1"
+                    :disabled="networkBusy"
+                  >
+                  <span class="muted small">秒</span>
+                </div>
+              </div>
+            </div>
+
+            <footer class="settings-card-footer">
+              <span v-if="networkError" class="error small" role="alert">{{ networkError }}</span>
+              <span v-else></span>
+              <button type="submit" class="primary" :disabled="networkBusy">
+                {{ networkBusy ? '正在保存…' : '保存网络配置' }}
+              </button>
+            </footer>
+          </form>
+          <p v-else-if="networkLoading" class="surface settings-card-state muted small" role="status">正在加载网络设置…</p>
+          <div v-else-if="networkError" class="surface settings-card-state error small" role="alert">
+            <span>{{ networkError }}</span>
+            <button type="button" @click="loadNetwork">重试</button>
+          </div>
+        </section>
+      </div>
+    </template>
+
     <template v-else-if="tab === 'plugins'">
       <p v-if="pluginError" class="notice error plugin-notice" role="alert">
         {{ pluginError }}
@@ -993,65 +1165,6 @@ async function removeUser() {
     />
 
     <LibraryJobDialog v-if="jobLibrary" :library="jobLibrary" @close="jobLibrary = null" />
-
-    <div v-if="networkDialogOpen && network" class="modal-overlay" @click.self="closeNetworkDialog">
-      <section class="modal-surface" role="dialog" aria-modal="true" aria-label="通用网络设置">
-        <header class="dialog-heading">
-          <div>
-            <h2>通用网络设置</h2>
-            <p class="muted small">应用于所有需要发起外部请求的插件。</p>
-          </div>
-          <button
-            class="icon-button"
-            type="button"
-            aria-label="关闭"
-            :disabled="networkBusy"
-            @click="closeNetworkDialog"
-          >
-            <FluentIcon name="close" />
-          </button>
-        </header>
-        <form class="scrape-settings" @submit.prevent="saveNetwork">
-          <label>
-            代理地址（可选）
-            <input
-              v-model="proxyInput"
-              type="password"
-              autocomplete="new-password"
-              spellcheck="false"
-              :disabled="networkBusy || clearProxy"
-              :placeholder="network.proxy_url ? '已配置，请输入完整地址' : 'HTTP、HTTPS 或 SOCKS5'"
-            >
-          </label>
-          <template v-if="network.proxy_url">
-            <p class="muted small">当前地址 {{ network.proxy_url }}。保存时请重新输入完整代理地址，或选择清空。</p>
-            <label class="scrape-check">
-              <input v-model="clearProxy" type="checkbox" :disabled="networkBusy">
-              <span>清空代理</span>
-            </label>
-          </template>
-          <label>
-            请求超时（秒）
-            <input
-              v-model.number="timeout"
-              type="number"
-              required
-              min="3"
-              max="60"
-              step="1"
-              :disabled="networkBusy"
-            >
-          </label>
-          <p v-if="networkError" class="error small" role="alert">{{ networkError }}</p>
-          <div class="actions end">
-            <button type="button" :disabled="networkBusy" @click="closeNetworkDialog">取消</button>
-            <button type="submit" class="primary" :disabled="networkBusy">
-              {{ networkBusy ? '正在保存…' : '保存网络配置' }}
-            </button>
-          </div>
-        </form>
-      </section>
-    </div>
 
     <LibraryEditorDialog
       v-if="editor"

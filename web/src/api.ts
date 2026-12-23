@@ -8,8 +8,13 @@ export interface LibraryAccess {
   library_ids: string[]
 }
 
+export type ThemePreference = 'system' | 'dark' | 'light'
+
 export interface UserPreferences {
-  theme: 'system' | 'dark' | 'light'
+  theme: ThemePreference
+}
+
+export interface SystemSettings {
   metadata_language: string
   metadata_fallback_language: string
 }
@@ -458,6 +463,9 @@ const scrapeJobsPath = '/admin/scrape/jobs'
 const scrapeJobPath = (id: string) => `${scrapeJobsPath}/${encodeURIComponent(id)}`
 
 export const api = {
+  getSystemSettings: () => request<SystemSettings>('/admin/settings'),
+  updateSystemSettings: (payload: SystemSettings) =>
+    sendJson<SystemSettings>('/admin/settings', 'PUT', payload),
   getPlugins: () => request<PluginReport & { network: PluginNetworkSettings }>('/admin/plugins'),
   updatePluginSettings: (payload: PluginNetworkSettings) =>
     sendJson<{ network: PluginNetworkSettings }>('/admin/plugins/settings', 'PUT', payload),

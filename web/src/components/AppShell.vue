@@ -4,17 +4,28 @@ import { useRoute, useRouter } from 'vue-router'
 import FluentIcon from './FluentIcon.vue'
 import ChangePasswordDialog from './ChangePasswordDialog.vue'
 import TaskFloatWidget from './TaskFloatWidget.vue'
-import { auth, isAdmin, logout } from '../state/auth'
+import type { ThemePreference } from '../api'
+import { auth, isAdmin, logout, updatePreferences } from '../state/auth'
 import { catalog, clearCatalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
-import { isDarkTheme, toggleTheme } from '../utils/theme'
+import { applyTheme, restoreTheme, themePreference } from '../utils/theme'
 import { libraryPath } from '../utils/slug'
 
 const route = useRoute()
 const router = useRouter()
 
 const menuOpen = ref(false)
+const themeMenuOpen = ref(false)
 const menuRef = ref<HTMLElement | null>(null)
 const showChangePassword = ref(false)
+const themeSaving = ref(false)
+const themes: { value: ThemePreference; label: string; icon: string }[] = [
+  { value: 'system', label: '跟随系统', icon: 'monitor' },
+  { value: 'dark', label: '深色', icon: 'moon' },
+  { value: 'light', label: '浅色', icon: 'sun' },
+]
+const currentThemeOption = computed(() =>
+  themes.find(item => item.value === themePreference.value) ?? themes[0]
+)
 
 const isConsole = computed(() => route.path === '/console' || route.path.startsWith('/console/'))
 const isDetailPage = computed(() => route.path.startsWith('/games/'))
@@ -23,6 +34,7 @@ const consoleTab = computed(() => {
   const tab = route.query.tab
   if (tab === 'libraries') return 'libraries'
   if (tab === 'users') return 'users'
+  if (tab === 'settings') return 'settings'
   return 'overview'
 })
 
@@ -38,28 +50,57 @@ const scanErrorCount = computed(() =>
 const displayName = computed(() => auth.user?.display_name || auth.user?.username || '用户')
 const avatarInitial = computed(() => displayName.value.trim().slice(0, 1).toUpperCase() || '?')
 
+async function saveTheme(theme: ThemePreference) {
+  themeMenuOpen.value = false
+  const user = auth.user
+  if (!user || themeSaving.value || theme === themePreference.value) return
+  themeSaving.value = true
+  applyTheme(theme, false)
+  try {
+    await updatePreferences({ theme })
+  } catch (e) {
+    if (auth.user === user) restoreTheme()
+    toast('主题保存失败：' + errorMessage(e))
+  } finally {
+    themeSaving.value = false
+  }
+}
+
 function closeMenu() {
   menuOpen.value = false
 }
 
+function closeMenus() {
+  menuOpen.value = false
+  themeMenuOpen.value = false
+}
+
+function toggleThemeMenu() {
+  const next = !themeMenuOpen.value
+  closeMenus()
+  themeMenuOpen.value = next
+}
+
 function toggleMenu() {
-  menuOpen.value = !menuOpen.value
+  const next = !menuOpen.value
+  closeMenus()
+  menuOpen.value = next
 }
 
 function onPointerDown(event: PointerEvent) {
-  if (!menuOpen.value) return
+  if (!menuOpen.value && !themeMenuOpen.value) return
   if (menuRef.value && !menuRef.value.contains(event.target as Node)) {
-    closeMenu()
+    closeMenus()
   }
 }
 
 function onKeyDown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && menuOpen.value) {
-    closeMenu()
+  if (event.key === 'Escape' && (menuOpen.value || themeMenuOpen.value)) {
+    closeMenus()
   }
 }
 
-watch(() => route.fullPath, () => closeMenu())
+watch(() => route.fullPath, () => closeMenus())
 
 async function openConsole() {
   closeMenu()
@@ -136,6 +177,12 @@ onUnmounted(() => {
             <span v-if="scanErrorCount" class="badge">{{ scanErrorCount }}</span>
           </RouterLink>
           <RouterLink
+            :to="{ path: '/console', query: { tab: 'settings' } }"
+            :class="{ selected: consoleTab === 'settings' }"
+          >
+            <span><FluentIcon name="settings" /> 系统设置</span>
+          </RouterLink>
+          <RouterLink
             :to="{ path: '/console', query: { tab: 'libraries' } }"
             :class="{ selected: consoleTab === 'libraries' }"
           >
@@ -200,15 +247,41 @@ onUnmounted(() => {
         class="topbar-actions"
         :class="{ 'over-hero': isDetailPage }"
       >
-        <button
-          type="button"
-          class="topbar-icon-btn"
-          :aria-label="isDarkTheme ? '切换浅色主题' : '切换深色主题'"
-          :title="isDarkTheme ? '切换浅色主题' : '切换深色主题'"
-          @click="toggleTheme"
-        >
-          <FluentIcon :name="isDarkTheme ? 'sun' : 'moon'" />
-        </button>
+        <div class="theme-menu-anchor">
+          <button
+            type="button"
+            class="topbar-icon-btn"
+            :aria-label="`外观主题：${currentThemeOption.label}`"
+            :title="`外观主题：${currentThemeOption.label}`"
+            aria-haspopup="menu"
+            :aria-expanded="themeMenuOpen"
+            :disabled="themeSaving"
+            @click="toggleThemeMenu"
+          >
+            <FluentIcon :name="currentThemeOption.icon" />
+          </button>
+
+          <Transition name="fade-scale">
+            <div v-if="themeMenuOpen" class="theme-dropdown modal-surface" role="menu" aria-label="外观主题">
+              <button
+                v-for="{ value, label, icon } in themes"
+                :key="value"
+                type="button"
+                class="dropdown-item theme-dropdown-item"
+                role="menuitemradio"
+                :aria-checked="themePreference === value"
+                :disabled="themeSaving"
+                @click="saveTheme(value)"
+              >
+                <span class="dropdown-item-label">
+                  <FluentIcon :name="icon" />
+                  <span>{{ label }}</span>
+                </span>
+                <FluentIcon v-if="themePreference === value" name="check" />
+              </button>
+            </div>
+          </Transition>
+        </div>
 
         <div class="avatar-menu-anchor">
           <button
@@ -236,13 +309,6 @@ onUnmounted(() => {
               </div>
 
               <div class="dropdown-divider"></div>
-
-              <RouterLink to="/settings" class="button dropdown-item" role="menuitem" @click="closeMenu">
-                <span class="dropdown-item-label">
-                  <FluentIcon name="settings" />
-                  <span>个人设置</span>
-                </span>
-              </RouterLink>
 
               <button
                 v-if="isAdmin && !isConsole"

@@ -1,10 +1,10 @@
 import { ref } from 'vue'
-import type { UserPreferences } from '../api'
+import type { ThemePreference } from '../api'
 
 const THEME_KEY = 'arcadock.theme'
 const systemLight = window.matchMedia('(prefers-color-scheme: light)')
 const saved = localStorage.getItem(THEME_KEY)
-let savedTheme: UserPreferences['theme'] = saved === 'dark' || saved === 'light' ? saved : 'system'
+let savedTheme: ThemePreference = saved === 'dark' || saved === 'light' ? saved : 'system'
 
 export const themePreference = ref(savedTheme)
 export const isDarkTheme = ref(false)
@@ -15,7 +15,7 @@ function renderTheme() {
   document.documentElement.dataset.theme = isDarkTheme.value ? 'dark' : 'light'
 }
 
-export function applyTheme(theme: UserPreferences['theme'], persist = true) {
+export function applyTheme(theme: ThemePreference, persist = true) {
   themePreference.value = theme
   renderTheme()
   if (persist) {
