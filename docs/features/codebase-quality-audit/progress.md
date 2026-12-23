@@ -1,6 +1,6 @@
 # 系统性代码质量重构进度（codebase-quality-audit）
 
-> 当前状态：**进行中（分阶段施工）**
+> 当前状态：**已完成（5 个重构阶段全部验收并提交）**
 > 设计文档：[design.md](design.md)
 > 工作分支：`refactor/codebase-quality-audit`（基于 `main` `559cb25`）
 
@@ -29,12 +29,12 @@
   - [x] 拆分 `core/src/api.rs` → `core/src/api/*.rs` 并收敛元数据/封面单一写通道
   - [x] 拆分 `core/src/catalog.rs` → `core/src/catalog/*.rs` 并移除领域层 `/api/v1/...` 硬编码
   - [x] 测试架构瘦身：将 `api.rs` HTTP 集成测试迁出至 `core/tests/`，重构为表驱动 + 精准字段断言并将纯逻辑下沉轻量单测
-- [ ] **阶段 5：Web 前端架构瘦身、样式解耦与轮询优化**
-  - [ ] 拆分 `ConsoleView.vue` 为 5 个子组件并消除重复 `/admin/libraries` 请求
-  - [ ] 拆分 `fluent.css`（回迁页面私有样式至 `<style scoped>`，补齐 Token 消除硬编码色值）
-  - [ ] 统一 `BaseModal`/`ConfirmDialog`、`useContextMenu`、`useLibraryActions`、`utils/validation`
-  - [ ] 拆分 `api/` 与 `state/{catalog,tasks,toast}.ts`，修复 `bootError` 越界写入
-  - [ ] 展开单行工具文件，移除前端插件/语言硬编码，轮询增加 `document.hidden` 暂停与退避
+- [x] **阶段 5：Web 前端架构瘦身、样式解耦与轮询优化**
+  - [x] 拆分 `ConsoleView.vue` 为 5 个子组件并消除重复 `/admin/libraries` 请求
+  - [x] 拆分 `fluent.css`（回迁页面私有样式至 `<style scoped>`，补齐 Token 消除硬编码色值）
+  - [x] 统一 `BaseModal`/`ConfirmDialog`、`useContextMenu`、`useLibraryActions`、`utils/validation`
+  - [x] 拆分 `api/` 与 `state/{catalog,tasks,toast}.ts`，修复 `bootError` 越界写入
+  - [x] 展开单行工具文件，移除前端插件/语言硬编码，轮询增加 `document.hidden` 暂停与退避
 
 ---
 
@@ -64,3 +64,9 @@
   - 手工编辑与插件刮削统一经 `catalog/meta_io.rs` 单一写通道落盘 `meta.json` 与图片；目录层移除 `/api/v1/...` 路由前缀硬编码。
   - 新建 `core/src/lib.rs` 供 `main.rs` 复用，将 HTTP 集成测试迁出至 `core/tests/http.rs`（4,112 → 3,568 行，净减 544 行 / 13.2%；未为凑 35%–50% 行数目标而删减任何核心、权限矩阵或并发回归覆盖）。
   - 验证通过：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（114 单元 + 64 集成，全绿），以及本地 TCP 二进制冒烟验证（鉴权、404、扫描、写入、资产 URL、ETag 304、SQLite `user_version = 2` 与重启读取）。
+- **2026-12-24**：完成**阶段 5**（Codex `gpt-6.2-sol`，`thread_id`: `01a2a447-9454-7651-a149-bcd5372e81c1`）：
+  - 拆分 `ConsoleView.vue`（1,288 → **28 行**）为 5 个独立子组件（`ConsoleOverview` 260、`ConsoleLibraries` 173、`ConsoleUsers` 279、`ConsolePlugins` 204、`ConsoleSettings` 125，均 `< 280` 行），独立维护状态并消除重复 `/admin/libraries` 请求。
+  - 瘦身 `web/src/styles/fluent.css`（2,931 → **488 行**），私有样式回迁 `<style scoped>`，补齐 `tokens.css` 遮罩与双主题状态色 Token。
+  - 沉淀 `BaseModal`/`ConfirmDialog`、`useContextMenu`/`useLibraryActions`、`utils/validation.ts`；拆分 `api/` 与 `state/{catalog,meta,tasks,toast}.ts`，修复 `bootError` 越界写入；展开 `format.ts`/`steam.ts` 并接入 `GET /api/v1/meta`；后台轮询增加 `document.hidden` 暂停与退避。
+  - 补齐 `web/verify/mocks.mjs` 中缺失的 `GET /meta` Mock 夹具（对应阶段 3 新增接口）。
+  - 验证通过：`pnpm --dir web run typecheck`、`pnpm --dir web run build`（1.59s），以及 `pnpm --dir web verify:ui` 默认 Mock 双主题桌面/移动全量验收（`20` 张截图，`pageErrors: 0`、`consoleErrors: 0`、`failedRequests: 0`、`horizontalOverflows: 0`），并经 `read_file` 人工多模态抽查 9 张核心页面截图通过。
