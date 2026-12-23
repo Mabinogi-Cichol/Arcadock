@@ -1,6 +1,6 @@
 # 统一刮削匹配引擎重构（scraper-unified-matching）施工记录
 
-- **状态**：待实现
+- **状态**：已完成
 - **分支**：`feature/scraper-unified-matching`（基于合并 `refactor/codebase-quality-audit` 后的 `main` 切出）
 - **设计文档**：[design.md](design.md)
 
@@ -10,7 +10,7 @@
 
 - [x] 阶段 1：实现 `shared_core_prefix_score`、`tail_overlap` 并收敛 `MatchScoringConfig` 具名常量
 - [x] 阶段 2：升级 `creator_context_matches` 词边界包含匹配与 `search_best` 竞争消歧护栏（`ambiguous_match`）
-- [ ] 阶段 3：补齐正反例单测与集成测试，完成 `cargo fmt` / `cargo clippy` / `cargo test` 及 `inspect_scrape` 端到端验算
+- [x] 阶段 3：补齐正反例单测与集成测试，完成 `cargo fmt` / `cargo clippy` / `cargo test` 及 `inspect_scrape` 端到端验算
 
 ---
 
@@ -27,3 +27,7 @@
 - 阶段 2 完成（Codex `gpt-6.2-sol`，`thread_id: 01a2a46f-1941-7b93-b4fd-8fe6a4f8d8e1`）：
   - 在 `core/src/plugin/matcher.rs` 新增 `ambiguity_min_margin`、`min_creator_contains_ascii`、`min_creator_contains_cjk` 常量，升级 `creator_context_matches` 支持带防短词门槛的词边界连续子序列包含匹配，升级 `search_best` 在不同 ID 有效候选分差 `< 0.05` 时拒绝自动绑定并标记 `ambiguous_match`（显式 ID 命中不受歧义拦截），并补充对应单元测试。
   - 验证通过：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test --lib plugin`（46 passed, 0 failed）。
+- 阶段 3 完成（Codex `gpt-6.2-sol`，`thread_id: 01a2a472-627f-7910-b49a-9237ee9c9a06`）：
+  - 在 `core/src/plugin/matcher.rs` 补齐 `design.md` 第 7 节验算矩阵缺项（`DISCIPLINE`、`FanDisc` 重叠消歧、同分 `ambiguous_match` 等）。
+  - 在 `core/src/plugin/mod.rs` 新增两条端到端集成测试，通过 `auto_scrape_game` 与 `inspect_scrape` 验证 `GAL / Lilith / 陰陽騎士トワコ Animation` 自动命中 `v13015`（含上下文加成约 `1.0709`、`matched`）以及同开发商双候选竞争时拒绝绑定（`Unmatched`、不生成 `meta.json`、`rejected / ambiguous_match`）。
+  - 全量验证通过：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（`src/lib.rs` 121 passed、`tests/http.rs` 64 passed，共 185 passed, 0 failed；因默认目录 `arcadock.exe` 被占用，Clippy 与测试使用临时 `CARGO_TARGET_DIR` 完成）。
