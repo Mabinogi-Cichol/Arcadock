@@ -9,7 +9,7 @@
 ## 阶段检查表
 
 - [x] 阶段 1：实现 `shared_core_prefix_score`、`tail_overlap` 并收敛 `MatchScoringConfig` 具名常量
-- [ ] 阶段 2：升级 `creator_context_matches` 词边界包含匹配与 `search_best` 竞争消歧护栏（`ambiguous_match`）
+- [x] 阶段 2：升级 `creator_context_matches` 词边界包含匹配与 `search_best` 竞争消歧护栏（`ambiguous_match`）
 - [ ] 阶段 3：补齐正反例单测与集成测试，完成 `cargo fmt` / `cargo clippy` / `cargo test` 及 `inspect_scrape` 端到端验算
 
 ---
@@ -24,3 +24,6 @@
 - 阶段 1 完成（Codex `gpt-6.2-sol`，`thread_id: 01a2a46a-f25c-7402-852e-d0b37c8562f7`）：
   - 在 `core/src/plugin/matcher.rs` 新增 `min_cross_ascii_prefix_length`、`min_cross_cjk_prefix_weight`、`cross_base_score`、`cross_coverage_weight`、`tail_overlap_weight` 常量，实现统一的 `shared_core_prefix_score` 与 `tail_overlap`（Token 级 Dice 系数），移除 `prefix_coverage_score` 与 `candidate_subtitle_prefix_score`，并迁移/补充单测（注：`陰陽騎士トワコ` 实为 7 个 CJK 字符、权重 14，按公式得分约为 `0.821`）。
   - 验证通过：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test --lib plugin::matcher`（16 passed, 0 failed）。
+- 阶段 2 完成（Codex `gpt-6.2-sol`，`thread_id: 01a2a46f-1941-7b93-b4fd-8fe6a4f8d8e1`）：
+  - 在 `core/src/plugin/matcher.rs` 新增 `ambiguity_min_margin`、`min_creator_contains_ascii`、`min_creator_contains_cjk` 常量，升级 `creator_context_matches` 支持带防短词门槛的词边界连续子序列包含匹配，升级 `search_best` 在不同 ID 有效候选分差 `< 0.05` 时拒绝自动绑定并标记 `ambiguous_match`（显式 ID 命中不受歧义拦截），并补充对应单元测试。
+  - 验证通过：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test --lib plugin`（46 passed, 0 failed）。
