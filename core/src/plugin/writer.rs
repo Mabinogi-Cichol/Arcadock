@@ -136,11 +136,9 @@ pub(super) fn build_search_queries(folder_name: &str) -> Vec<String> {
         let main = title[..offset].trim_end();
         let subtitle = &title[offset + delimiter.len_utf8()..];
         if title_letters(main) >= 3
-            && subtitle.match_indices(delimiter).any(|(offset, _)| {
-                let tail = &subtitle[offset + delimiter.len_utf8()..];
-                !subtitle[..offset].trim().is_empty()
-                    && (tail.is_empty() || tail.starts_with(char::is_whitespace))
-            })
+            && subtitle
+                .match_indices(delimiter)
+                .any(|(offset, _)| !subtitle[..offset].trim().is_empty())
         {
             push_query(main);
         }
@@ -563,6 +561,13 @@ mod tests {
             (
                 "主标题～副标题～ 任意未知后缀",
                 vec!["主标题～副标题～ 任意未知后缀", "主标题"],
+            ),
+            (
+                "対魔忍アサギ2～淫謀の東京キングダム～完全版",
+                vec![
+                    "対魔忍アサギ2～淫謀の東京キングダム～完全版",
+                    "対魔忍アサギ2",
+                ],
             ),
             (
                 "Game ~A Story~ Extra + Add-on",

@@ -1008,18 +1008,40 @@ fn starts_with_sequel_number(tail: &str) -> bool {
     rest.is_empty()
 }
 
+fn is_cjk_script(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2A6DF
+    )
+}
+
+fn prefix_char_weight(ch: char) -> usize {
+    if is_cjk_script(ch) {
+        2
+    } else {
+        1
+    }
+}
+
 fn prefix_coverage_score(primary_query: &str, candidate_name: &str) -> Option<f64> {
     let primary = normalize_prefix_title(primary_query);
     let candidate = normalize_prefix_title(candidate_name);
     let mut primary_chars = primary.char_indices().filter(|(_, ch)| !ch.is_whitespace());
-    let mut matched_chars = 0;
+    let mut matched_weight = 0;
     let mut prefix_end = 0;
     for ch in candidate.chars().filter(|ch| !ch.is_whitespace()) {
         let (offset, primary_char) = primary_chars.next()?;
         if ch != primary_char {
             return None;
         }
-        matched_chars += 1;
+        matched_weight += prefix_char_weight(primary_char);
         prefix_end = offset + primary_char.len_utf8();
     }
 
@@ -1044,7 +1066,10 @@ fn prefix_coverage_score(primary_query: &str, candidate_name: &str) -> Option<f6
     } else {
         0.45
     };
-    let ratio = matched_chars as f64 / (matched_chars + primary_chars.count()) as f64;
+    let tail_weight = primary_chars
+        .map(|(_, ch)| prefix_char_weight(ch))
+        .sum::<usize>();
+    let ratio = matched_weight as f64 / (matched_weight + tail_weight) as f64;
     (eligible && ratio >= min_coverage).then_some(0.84 + 0.14 * ratio)
 }
 
@@ -1280,6 +1305,17 @@ fn prefix_coverage_requires_a_complete_title_and_rejects_sequel_numbers() {
     assert!(
         prefix_coverage_score(primary, "Long Official Title: Subtitle").unwrap()
             > prefix_coverage_score(primary, "Long Official Title").unwrap()
+    );
+
+    let score = prefix_coverage_score("堕ちる人妻 Animation", "堕ちる人妻").unwrap();
+    assert!(score >= 0.90, "堕ちる人妻 Animation: {score}");
+    assert_eq!(
+        prefix_coverage_score("堕ちる人妻 Complete Edition", "堕ちる人妻"),
+        None
+    );
+    assert_eq!(
+        prefix_coverage_score("恋する A Very Long Unrelated English Suffix", "恋する"),
+        None
     );
 }
 
