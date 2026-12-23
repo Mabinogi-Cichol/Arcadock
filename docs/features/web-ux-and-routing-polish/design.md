@@ -1,6 +1,6 @@
 # Web 易用性、视觉打磨与可读路由改造
 
-> 状态：已完成（P1～P4 全部完工并通过前后端与 `/web-ui-verify` 多模态验收）
+> 状态：已完成（P1～P5 全部完工并通过前后端与 `/web-ui-verify` 多模态验收）
 > 分支：`feature/web-ux-and-routing-polish`
 > 基准文档：[docs/positioning.md](../../positioning.md)
 
@@ -26,7 +26,7 @@
 | --- | --- | --- |
 | 控制台游戏库卡片墙 | 卡片保持等高清爽；刮削/扫描进度以**封面角落圆形进度环 + 百分比**叠加呈现，明细按需弹窗查看，绝不撑开卡片高度。 | 视觉采用 **Fluent Design 2**（浅/深双主题、Mica/Acrylic），不照搬 Jellyfin 皮肤。 |
 | 扫描与刮削反馈 | 点击「开始扫描」后立即转入后台执行并**自动关闭弹窗**，无需停留在模态框内等待或跳转页面。 | 除控制台卡片角标外，在**游戏库顶部 Banner 内嵌进度条**并在全站右下角提供**轻量悬浮进度胶囊（悬浮球）**，方便单页应用内跨页面实时观测或取消任务。 |
-| 用户级设置与语言 | 提供独立的个人设置入口（`/settings`），支持配置默认元数据语言、回退语言与外观偏好；库级配置默认继承用户级设置。 | 保留库级覆盖能力（支持多语种混合收藏，如日系 Galgame 库单独覆盖为日语/中文），兼顾“开箱即用”与“精细化分库”。 |
+| 系统设置与个人偏好 | 参照 Jellyfin 将全服默认元数据语言、回退语言等服务端配置归口至管理员控制台侧页签「系统设置」（`/console?tab=settings`），库级配置默认继承服务端系统设置；个人偏好（外观主题）归口右上角头像菜单按用户独立保存。 | 保留库级语言覆盖能力（支持多语种混合收藏）；由于当前按用户隔离的偏好仅有外观主题一项，不保留仅含单个下拉框的独立 `/settings` 页面，直接收口至顶栏主题按钮三态下拉菜单（跟随系统 / 深色 / 浅色），头像菜单不重复放置，后续扩展更多个人偏好时再独立成页。 |
 | URL 路由可读性 | 告别纯随机十六进制内部 ID，让链接具备人类可读性。 | 采用 **方案 A（可读 Slug + 稳定标识）**：游戏库 `/libraries/:slug`（兼容旧 `id` 重定向），游戏详情 `/games/:slug~:id`。既保证 URL 可读，又从根因杜绝同名游戏多实例冲突，且游戏改名后旧链接永不失效。 |
 | 单库浏览筛选 | 工具栏紧凑简洁，高频筛选可见、低频项折叠，筛选状态同步至 URL。 | 不引入复杂多维查询构建器，坚持克制轻量。 |
 
@@ -63,49 +63,48 @@
 
 ## 4. 详细技术方案
 
-### 模块 A：用户级设置界面 & 双语言回退继承体系
+### 模块 A：控制台系统设置（双语言回退继承）与个人外观偏好
+
+> 说明：本节在 P1/P2 初版方案（用户级 `/settings` 同时承载外观主题与元数据语言）的基础上完成职责收口修订（对应 P5 阶段）：默认元数据语言属于全服共享的刮削配置，收口至管理员控制台侧页签；个人偏好仅保留按用户隔离的外观主题。
 
 1. **标准语言码统一与兼容映射**
    - 统一采用 BCP 47 风格标准语言码：`zh-Hans`（简体中文）、`zh-Hant`（繁体中文）、`en`（英语）、`ja`（日语）、`ko`（韩语）。
    - 后端提供统一的归一化函数，自动兼容历史配置值（`schinese` → `zh-Hans`、`tchinese` → `zh-Hant`、`english` → `en`、`japanese` → `ja`、`koreana` → `ko`）。
 
-2. **SQLite 数据模型（`SCHEMA_VERSION` 升至 2）**
-   - `users` 表新增列：`preferences_json TEXT NOT NULL DEFAULT '{}'`（启动迁移时通过 `PRAGMA table_info(users)` 检查并安全执行 `ALTER TABLE`）。
-   - `UserPreferences` 结构：
-     ```json
-     {
-       "theme": "system",
-       "metadata_language": "zh-Hans",
-       "metadata_fallback_language": "en"
-     }
-     ```
-   - `theme` 取值：`"system" | "dark" | "light"`；`metadata_fallback_language` 允许为空字符串 `""`（表示禁用回退）。
+2. **服务端系统设置存储（`SystemSettings`）**
+   - 持久化于 SQLite 既有 `app_meta` 表的 `system_settings` 键（JSON：`{"metadata_language":"zh-Hans","metadata_fallback_language":"en"}`），无需新增表或再次升级 Schema 版本。
+   - 首次读取或启动时若 `app_meta` 尚无 `system_settings`，自动从首个主管理员历史 `users.preferences_json` 中的语言字段平滑迁移，确保已有用户配置不丢失。
 
-3. **用户偏好 API**
-   - `GET /api/v1/auth/status`、`GET /api/v1/auth/me` 及管理员用户列表中 `user` 对象返回 `preferences`。
-   - 新增 `PUT /api/v1/auth/preferences`（需登录）：校验并持久化当前登录用户的 `theme`、`metadata_language`、`metadata_fallback_language`，返回更新后的 `{ user }`。
+3. **管理员系统设置 API**
+   - 新增 `GET /api/v1/admin/settings`（需管理员鉴权）：返回 `{ metadata_language, metadata_fallback_language }`。
+   - 新增 `PUT /api/v1/admin/settings`（需管理员鉴权）：校验并归一化语言码（`metadata_fallback_language` 允许 `""` 表示禁用回退，且与首选相同时归一化为 `""`），持久化后返回更新结果。
 
-4. **库级语言继承规则（`ScraperConfig`）**
-   - `core/src/config.rs` 中 `ScraperConfig` 调整为：
-     - `language: Option<String>`（`None` 或省略表示继承用户级默认首选语言）；
-     - `fallback_language: Option<String>`（`None` 或省略表示继承用户级默认第二语言；`Some("")` 表示显式禁用回退）。
-   - **运行时解析优先级**：
+4. **用户偏好模型与 API（`users.preferences_json`）**
+   - `UserPreferences` 精简为仅保留真正按用户生效的 `theme`（`"system" | "dark" | "light"`），反序列化兼容忽略历史 JSON 中残留的旧语言字段（避免老数据反序列化失败）。
+   - `GET /api/v1/auth/status`、`GET /api/v1/auth/me` 及管理员用户列表中 `user` 对象返回精简后的 `preferences`。
+   - `PUT /api/v1/auth/preferences`（需登录）仅校验并持久化 `theme`，返回 `{ user }`。
+
+5. **库级语言继承规则（`ScraperConfig`）**
+   - `core/src/config.rs` 中 `ScraperConfig` 保持：
+     - `language: Option<String>`（`None` 或省略表示继承服务端系统设置首选语言）；
+     - `fallback_language: Option<String>`（`None` 或省略表示继承服务端系统设置第二语言；`Some("")` 表示显式禁用回退）。
+   - **运行时解析优先级**（简化为清晰的两级 + 兜底，彻底解耦操作者身份）：
      1. 库级显式配置（`Some(val)`）
-     2. 触发操作的当前登录用户 `preferences`
-     3. 无用户上下文（如启动/无头 token 调用）时回退主管理员（首个启用 admin）的 `preferences`
-     4. 最终兜底：首选 `zh-Hans`，第二语言 `en`（若与首选相同则不重复回退）。
+     2. 服务端全局系统设置（`SystemSettings`）
+     3. 最终兜底：首选 `zh-Hans`，第二语言 `en`（若与首选相同则不重复回退）。
 
-5. **插件契约与内置插件适配**
+6. **插件契约与内置插件适配**
    - `core/src/plugin/runtime.rs` 中 `PluginContext` 保持 `language: String`（向后兼容旧插件，值为解析后的首选语言，如 Steam Store 自动映射为 `schinese` 或由插件映射表转换），同时新增：
      - `fallback_language: Option<String>`（解析后的第二语言）
      - `languages: Vec<String>`（去重后的有序语言链，例如 `["zh-Hans", "en"]`）
    - `plugins/steam/main.lua`：新增标准语言码到 Steam Store `l` 参数的映射（`zh-Hans` → `schinese` 等）；请求首选语言后，若 `short_description`/`about_the_game` 或标题缺失且存在第二语言，自动补发第二语言 `appdetails` 请求仅补齐缺失字段。
-   - `plugins/vndb/main.lua`：优先读取 `ctx.languages` 顺序匹配 `row.titles`（并在之后以其余常用语言兜底），不再忽略库级/用户级语言配置。
+   - `plugins/vndb/main.lua`：优先读取 `ctx.languages` 顺序匹配 `row.titles`（并在之后以其余常用语言兜底），不再忽略库级/系统级语言配置。
 
-6. **前端个人设置页与库编辑表单**
-   - 右上角头像下拉菜单新增「个人设置」入口，指向新路由 `/settings`（`web/src/views/SettingsView.vue`）。
-   - `/settings` 提供：外观主题选择（跟随系统 / 深色 / 浅色，实时生效并持久化）、默认首选元数据语言（标准 `<select>`）、默认第二语言/回退（标准 `<select>`，含“无”选项，避免与首选重复）。
-   - `LibraryEditorDialog.vue` 彻底移除 `<input list="scraper-languages">` 与 `<datalist>`，改为两个标准 `<select>`（首选元数据语言、第二语言回退），默认首项展示 `默认（跟随用户设置：简体中文）` / `默认（跟随用户设置：英语）`。
+7. **前端控制台「系统设置」页签、头像菜单主题切换与库编辑表单**
+   - `AppShell.vue` 控制台侧栏新增「系统设置」页签（`/console?tab=settings`），与系统概览、游戏库管理、插件、用户管理并列。
+   - `ConsoleView.vue` 新增 `settings` 页签面板，提供全服默认首选元数据语言与默认第二语言（回退）两个标准 `<select>`，保存调用 `PUT /api/v1/admin/settings`。
+   - 移除独立路由 `/settings`、`web/src/views/SettingsView.vue` 及头像菜单中的「个人设置」入口；将顶栏主题按钮改为支持三态下拉菜单（跟随系统 / 深色 / 浅色，点击即时生效并调用 `PUT /api/v1/auth/preferences` 持久化），头像菜单内不重复放置主题切换。
+   - `LibraryEditorDialog.vue` 改为读取系统设置（`GET /api/v1/admin/settings`），彻底移除 `<input list>` 与 `<datalist>`，使用两个标准 `<select>`，默认首项文案更新为 `默认（跟随系统设置：简体中文）` / `默认（跟随系统设置：英语）`。
 
 ---
 
@@ -210,6 +209,7 @@
 | **P2** | 前端个人设置与可读路由：新增 `/settings` 个人设置页与头像菜单入口；库编辑表单改用标准双语言 `<select>`；实现 `/libraries/:slug` 与 `/games/:slug~:id` 规范路由、旧链接自动重定向与 `history.state` 返回上下文 | `web/src/api.ts`、`router.ts`、`state/auth.ts`、`views/SettingsView.vue`、`components/LibraryEditorDialog.vue`、`components/AppShell.vue`、`components/GameCard.vue`、`views/GameDetailView.vue` |
 | **P3** | 前端全局进度体系、控制台卡片重塑与标签折叠：异步扫描弹窗立即关闭并统一三处入口；`catalog.ts` 全局轮询；`LibraryView` Banner 进度条 + 标签折叠 + URL 筛选持久化；`AppShell` 右下角悬浮进度胶囊；`ConsoleView` Jellyfin 圆形角标进度 + 独立明细弹窗 | `web/src/state/catalog.ts`、`components/LibraryScrapeDialog.vue`、`components/ProgressRing.vue`、`components/TaskFloatWidget.vue`、`components/LibraryJobDialog.vue`、`views/HomeView.vue`、`views/LibraryView.vue`、`views/ConsoleView.vue` |
 | **P4** | Fluent 控件统一、视觉/响应式缺陷全面修复与回归验收：修复搜索框特异性冲突、防溢出、Toggle Switch、移动端排版、插件空密钥按钮状态，执行全量前后端检查与 `/web-ui-verify` 多模态验收 | `web/src/styles/fluent.css`、`views/PluginDetailView.vue`、`views/GameDetailView.vue`、`web/verify/*` |
+| **P5** | 信息架构收口：服务端全局 `SystemSettings` 存储与 `/api/v1/admin/settings` 接口、库级语言继承改为系统设置、`UserPreferences` 精简为 `theme`；控制台新增「系统设置」侧页签（`/console?tab=settings`）、移除 `/settings` 空壳页并在头像菜单提供主题持久化、更新库编辑默认项与 `/web-ui-verify` 夹具 | `core/src/{db,auth,config,api}.rs`、`web/src/{api,router}.ts`、`web/src/state/auth.ts`、`web/src/components/{AppShell,LibraryEditorDialog}.vue`、`web/src/views/{ConsoleView,SettingsView}.vue`、`web/verify/*` |
 
 ---
 
@@ -218,10 +218,10 @@
 1. **后端校验**：
    - `cargo fmt --all -- --check`
    - `cargo clippy --all-targets -- -D warnings`
-   - `cargo test`（覆盖 SQLite v2 迁移、语言归一化与继承优先级、插件双语言回退、slug 生成与冲突处理、异步 `rescan` 返回与并发保护）
+   - `cargo test`（覆盖 SQLite v2 迁移、`GET/PUT /api/v1/admin/settings` 与历史主管理员偏好迁移、库级→系统设置两级继承优先级、`PUT /api/v1/auth/preferences` 精简为 `theme`、插件双语言回退、slug 生成与冲突处理、异步 `rescan` 返回与并发保护）
 2. **前端校验**：
    - `pnpm --dir web typecheck && pnpm --dir web build`
 3. **Web UI 多模态视觉验收（`/web-ui-verify`）**：
-   - `default`、`overflow`、`empty` 预设全路由（含新增 `/settings`、`/libraries/:slug`、`/games/:slug~:id`），硬指标必须全 0（特别是清零 `overflow` 预设原有的 4 处横向溢出）；
-   - 自定义交互剧本覆盖：个人设置保存、库编辑双语言 `<select>` 下拉、标签展开/收起、扫描弹窗提交即自动关闭、悬浮进度胶囊展开、控制台封面圆形进度环与明细弹窗；
+   - `default`、`overflow`、`empty` 预设全路由（覆盖 `/console?tab=settings`、`/libraries/:slug`、`/games/:slug~:id` 与头像菜单主题切换，移除 `/settings`），硬指标必须全 0（特别是清零 `overflow` 预设原有的 4 处横向溢出）；
+   - 自定义交互剧本覆盖：控制台系统设置保存、头像菜单外观主题切换与持久化、库编辑双语言 `<select>` 下拉、标签展开/收起、扫描弹窗提交即自动关闭、悬浮进度胶囊展开、控制台封面圆形进度环与明细弹窗；
    - `read_file` 逐张核验暗/亮双主题及桌面/移动双视口截图。

@@ -1,6 +1,6 @@
 # Web 易用性、视觉打磨与可读路由改造 — 施工进度
 
-> 当前状态：**已完成（P1～P4 全部完工并通过前后端与 `/web-ui-verify` 多模态验收）**
+> 当前状态：**已完成（P1～P5 全部完工并通过前后端与 `/web-ui-verify` 多模态验收）**
 > 设计文档：[design.md](design.md)
 > 特性分支：`feature/web-ux-and-routing-polish`
 
@@ -24,6 +24,7 @@
   - [x] **P2**：前端个人设置页（`/settings`）、双语言标准 `<select>` 与可读 Slug 路由重构
   - [x] **P3**：异步扫描弹窗自动关闭、全局任务轮询、Banner 进度条、悬浮进度胶囊、控制台 Jellyfin 圆形角标进度与标签折叠筛选
   - [x] **P4**：Fluent 控件统一（Toggle Switch / `<select>` / 弹窗规范）、视觉与响应式缺陷修复（搜索框、6245px 溢出、移动端布局等）及 `/web-ui-verify` 全量回归验收
+  - [x] **P5**：系统设置收口至控制台侧页签（`/console?tab=settings`）、精简个人偏好为外观主题并移除独立 `/settings` 页面
 
 ---
 
@@ -91,3 +92,51 @@
     - `empty`（16 张）：`pageErrors: 0`、`consoleErrors: 0`、`failedRequests: 0`、`horizontalOverflows: 0`
     - `ux-polish.scenario.mjs`（12 张）：`pageErrors: 0`、`consoleErrors: 0`、`failedRequests: 0`、`horizontalOverflows: 0`
   - `read_file` 看图复验：确认原右下角 Toast 与展开态悬浮进度面板重叠已修复（Toast 自动避让至右上角），深浅双主题与桌面/移动视口均无异常。
+
+---
+
+## 2026-12-24：方案修订（系统设置归口控制台侧页签）
+
+- **修订原因**：初版将默认首选/回退元数据语言与外观主题一并归入用户级 `/settings` 与 `users.preferences_json`，导致全服共享的刮削默认语言错位到个人偏好下（普通用户不可刮削且无独立元数据）。
+- **核心改动点（对应新增 P5 里程碑）**：
+  - 后端新增基于 `app_meta` 表 `system_settings` 键的全局 `SystemSettings` 与 `GET/PUT /api/v1/admin/settings`（首次自动从首个主管理员历史 `users.preferences_json` 平滑迁移）；`ScraperConfig` 语言继承简化为“库级 → 系统设置 → 系统兜底”；`UserPreferences` 精简为仅保留 `theme`（反序列化兼容忽略旧语言字段）。
+  - 前端控制台侧栏新增「系统设置」页签（`/console?tab=settings`）承载全局默认双语言；移除独立 `/settings` 路由与 `SettingsView.vue`；顶栏主题按钮升级为三态下拉菜单（跟随系统 / 深色 / 浅色）并持久化，头像下拉菜单不重复放置主题切换；库编辑弹窗改为读取系统设置。
+- **Codex 会话**：`gpt-6.2-sol` / `thread_id: 01a2a3ab-3bb5-79f3-b66c-13e8499fc742`
+- **已完成**（15 个文件：14 改 + 1 删，均在授权边界内）：
+  - `core/src/{db,auth,config,api}.rs`：在 SQLite 既有 `app_meta` 表的 `system_settings` 键新增全局 `SystemSettings` 持久化（首次自动从首个启用主管理员历史 `users.preferences_json` 平滑迁移）；新增需管理员鉴权的 `GET/PUT /api/v1/admin/settings`；`UserPreferences` 与 `PUT /api/v1/auth/preferences` 精简为仅保留 `theme`（反序列化兼容忽略旧语言字段）；`ScraperConfig` 语言继承简化为“库级 → 系统设置 → 系统兜底”；补充权限、校验、迁移与继承优先级测试。
+  - `web/src/api.ts`、`web/src/router.ts`、`web/src/utils/theme.ts`、`web/src/views/SettingsView.vue`（删除）：接入系统设置 API，移除独立 `/settings` 路由与页面。
+  - `web/src/components/AppShell.vue`、`web/src/views/ConsoleView.vue`、`web/src/components/LibraryEditorDialog.vue`、`web/src/styles/fluent.css`：控制台侧栏新增「系统设置」页签（`/console?tab=settings`）承载全局默认双语言；头像下拉菜单内嵌三态外观主题切换并与顶栏明暗快捷切换同步持久化；库编辑弹窗改为读取服务端系统设置。
+  - `web/verify/{mocks,run,ux-polish.scenario}.mjs`：同步系统设置与精简主题 Mock，将 `/settings` 替换为 `/console?tab=settings` 与头像菜单主题切换剧本。
+- **验证结果**：
+  - `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`：通过
+  - `cargo test --quiet`：**159 项通过，0 失败**
+  - `pnpm --dir web typecheck` 与 `pnpm --dir web build`（本地补跑，1.95s）：均通过
+  - `/web-ui-verify`（Playwright + 本机 Edge）：
+    - `default` 预设（24 张，含 `/console?tab=settings`）：`pageErrors: 0`、`consoleErrors: 0`、`failedRequests: 0`、`horizontalOverflows: 0`
+    - `ux-polish.scenario.mjs`（28 张，含系统设置保存、头像菜单主题切换、库编辑双语言下拉）：`pageErrors: 0`、`consoleErrors: 0`、`failedRequests: 0`、`horizontalOverflows: 0`
+  - `read_file` 看图抽检：桌面/移动端深浅双主题「系统设置」页签、头像菜单三态主题按钮与库编辑「默认（跟随系统设置：日语）」下拉均正常无异常。
+
+---
+
+## 2026-12-24：体验细化（侧栏优先级、20 语种元数据支持与任务弹窗分区）
+
+- **改动内容**：
+  1. **控制台侧栏与网络设置收口**：`AppShell.vue` 将「系统设置」提前至「系统概览」之后（第 2 位）；`ConsoleView.vue` 将「通用网络设置」内联收纳至系统设置页（独立卡片），插件页头部保留跳转至系统设置的快捷入口并移除原弹窗。
+  2. **元数据语言扩展至 20 种常见游戏语种**：前后端与插件统一对齐 BCP-47 语种表（中繁英日韩 + 德/法/西/拉美西/俄/巴西葡/葡/意/波/土/荷/乌/泰/越/印尼）：
+     - `core/src/config.rs` 扩展 `normalize_language` 与单测（含 `zh-cn`/`zh-tw`/`zh-hk`/`korean` 等别名）；
+     - `web/src/utils/language.ts` 同步扩展 `metadataLanguages`；
+     - `plugins/steam/main.lua` 补全 `store_languages` 全 20 语种映射；
+     - `plugins/vndb/main.lua` 将 `title.lang` 比较改为大小写不敏感以兼容 `pt-br` 等小写地区码。
+  3. **任务进度与历史记录弹窗分区重构**：`LibraryJobDialog.vue` 标题改为「任务进度与记录」，拆分为独立的「当前进行中」与「上次刮削记录」两个区块；历史已完成/已取消/失败任务不再渲染满格进度条，扫描进行中时历史明细默认折叠并支持一键展开/收起；`fluent.css` 补充 Fluent 2 分区样式。
+  4. **验收剧本更新**：`web/verify/ux-polish.scenario.mjs` 增加侧栏顺序、新增语种、内联网络设置以及「扫描中 + 历史记录」折叠/展开双态校验。
+- **验证结果**：
+  - `cargo fmt --manifest-path core/Cargo.toml --all -- --check`、`cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings`：通过
+  - `cargo test --manifest-path core/Cargo.toml config::tests`：**15 项通过，0 失败**（含 20 语种标准码及别名校验）
+  - `pnpm --dir web typecheck` 与 `pnpm --dir web build`：均通过（2.02s）
+  - `/web-ui-verify`（Playwright + 本机 Edge）：
+    - `default` 预设（`/console?tab=settings`、`/console?tab=plugins`、`/console?tab=libraries`，12 张）：`pageErrors: 0`、`consoleErrors: 0`、`failedRequests: 0`、`horizontalOverflows: 0`
+    - `ux-polish.scenario.mjs`（18 张，含侧栏第 2 位断言、新增语种与内联网络设置、任务弹窗「当前进行中」与「上次刮削记录」折叠/展开双态）：`pageErrors: 0`、`consoleErrors: 0`、`failedRequests: 0`、`horizontalOverflows: 0`
+  - `read_file` 看图自检：发现并修复 `.library-job-section` 与 `.library-job-status-pill.is-running` 误用未定义/错位 CSS 变量导致深浅主题边框与徽标对比度不足的问题，改用 `tokens.css` 真实变量后复验通过。
+- **系统设置页 Fluent 2 设置行布局优化**：
+  - 按 Windows 11 / Fluent 2 设置行规范重构 `ConsoleView.vue` 的 `tab === 'settings'` 视图与 `fluent.css` 样式：撑宽至 `max-width: 960px`，外置分组标题与说明，卡片内采用「左文（名称 + 说明）右控（克制宽度控件）」行布局与细分割线，底部操作条右对齐保存按钮，移动端自动折为上下堆叠。
+  - 验证：`pnpm --dir web typecheck && pnpm --dir web build` 通过（`2.02s`）；Playwright 默认路由（4 张，`dark,light` × `desktop,mobile`）与 `ux-polish.scenario.mjs`（9 张，`dark` × `desktop`）均为 `pageErrors: 0`、`consoleErrors: 0`、`failedRequests: 0`、`horizontalOverflows: 0`，看图确认桌面与移动端排版、对比度与间距均正常。
