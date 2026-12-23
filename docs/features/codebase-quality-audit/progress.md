@@ -20,11 +20,11 @@
   - [x] 引入 `unicode-normalization` (NFKC) 替代手写假名映射表，收敛 `MatchScoringConfig`
   - [x] 修复 `starts_with_sequel_number` 英文词误判；支持 Scene 点号分隔与 `:`/` - ` 回退
   - [x] 收紧 `classify_directory` 与 `same_game_name` 误判规则
-- [ ] **阶段 3：去 `steam`/`vndb` 特化与插件契约泛化**
-  - [ ] `query_id()` 改为插件 manifest `id_patterns` 声明
-  - [ ] 通用 `tags` 提升至顶层字段（向后兼容旧 `steam.tags`）
-  - [ ] 扩展 `ScrapeMetadata`；`image_extension` 补齐 `ico`/`gif`/`avif`
-  - [ ] 统一语言校验并下发权威语言列表与插件元信息；移除 `SCAN_PREVIEW_SLUG` 路由硬编码
+- [x] **阶段 3：去 `steam`/`vndb` 特化与插件契约泛化**
+  - [x] `query_id()` 改为插件 manifest `id_patterns` 声明
+  - [x] 通用 `tags` 提升至顶层字段（向后兼容旧 `steam.tags`）
+  - [x] 扩展 `ScrapeMetadata`；`image_extension` 补齐 `ico`/`gif`/`avif`
+  - [x] 统一语言校验并下发权威语言列表与插件元信息；移除 `SCAN_PREVIEW_SLUG` 路由硬编码
 - [ ] **阶段 4：后端上帝文件拆分（`api/` 与 `catalog/`）**
   - [ ] 拆分 `core/src/api.rs` → `core/src/api/*.rs` 并收敛元数据/封面单一写通道
   - [ ] 拆分 `core/src/catalog.rs` → `core/src/catalog/*.rs` 并移除领域层 `/api/v1/...` 硬编码
@@ -47,9 +47,9 @@
   - `Catalog::reload_game_meta` 改为 O(1) 增量 ETag，实测（debug 构建，各 30 次均值）：100 款游戏 `3.315 ms -> 79.756 µs`（**41.6×**），1,000 款游戏 `32.451 ms -> 89.266 µs`（**363.5×**）。
   - `AuthStore` 会话 `last_used_at` 改为单条 SQLite `UPDATE`；`LoginRateLimiter` 增加 IP 维度隔离；`PluginRuntime` 缓存预编译 Lua 字节码；修复 `plugins/vndb/main.lua` `title_lang` 与 `jobs.rs` `finish_job` 失败释放占用。
   - 验证通过：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（168 项全绿），以及 HTTP ETag/304、ZIP、双回环 IP `429`/`200` 冒烟验证。
-- **2026-12-24**：完成**阶段 2**（Codex `gpt-6.2-sol`，`thread_id`: `01a2a422-0287-7b02-a888-35ed95f15af7`）：
-  - 新建 `core/src/plugin/matcher.rs`，合并 `plugin/mod.rs` 与 `plugin/writer.rs` 中的标题清洗、评分与筛选逻辑，并将裸 `#[cfg(test)]` 迁入测试区。
-  - 引入 `unicode-normalization` (`0.1.25`) 使用 NFKC 归一化替代手写假名映射表，收敛 `MatchScoringConfig` 具名常量。
-  - 修复 `starts_with_sequel_number` 误伤 `Mix`/`Div`/`Liv`/`I`；支持 Scene 点号命名（如 `Game.Name.v1.0-CODEX`）与 `:`/` - ` 副标题回退。
-  - 收紧 `catalog.rs` 的 `classify_directory`（`.zip`/`.7z`/`www`）与 `same_game_name`（`RPG` 等短分类名不被误折叠）。
-  - 验证通过：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（174 项全绿，含 6 项新增回归），以及 CLI `inspect scan` / `inspect scrape` 夹具验证。
+- **2026-12-24**：完成**阶段 3**（Codex `gpt-6.2-sol`，`thread_id`: `01a2a42a-a5e8-7372-b3cb-3425c130aa59`）：
+  - 移除硬编码 `query_id()`，改为 `plugin.toml` 声明 `id_patterns`（含虚拟插件自定义模式单测），同步最小调整 `matcher.rs`。
+  - 通用 `tags` 提升至 `meta.json` 与 `games` 顶层字段，SQLite Schema 保持 v2 并兼容旧 `steam.tags`/`steam_json` 无损读写。
+  - 扩展 `ScrapeMetadata`（`developers`/`publishers`/`release_date`/`original_title`）；`image_extension` 补齐 `ico`/`gif`/`avif`。
+  - 统一 `config.rs` 与 `api.rs` 语言校验，下沉 `scan-preview` 保留字至 API 层，新增只读 `GET /api/v1/meta`（返回 `languages`、`default_plugins`、`plugins`）。
+  - 验证通过：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（177 项全绿），以及隔离服务 HTTP 验证（`GET /api/v1/meta`、`PUT` 405、旧 `steam.tags` 重启后可读回）。
