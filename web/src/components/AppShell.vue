@@ -1,21 +1,26 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useContextMenu } from '../composables/useContextMenu'
 import { useRoute, useRouter } from 'vue-router'
 import FluentIcon from './FluentIcon.vue'
 import ChangePasswordDialog from './ChangePasswordDialog.vue'
 import TaskFloatWidget from './TaskFloatWidget.vue'
 import type { ThemePreference } from '../api'
 import { auth, isAdmin, logout, updatePreferences } from '../state/auth'
-import { catalog, clearCatalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
+import { catalog, clearCatalog, refreshCatalog } from '../state/catalog'
+import { errorMessage } from '../utils/validation'
+import { toast } from '../state/toast'
 import { applyTheme, restoreTheme, themePreference } from '../utils/theme'
 import { libraryPath } from '../utils/slug'
 
 const route = useRoute()
 const router = useRouter()
 
-const menuOpen = ref(false)
-const themeMenuOpen = ref(false)
 const menuRef = ref<HTMLElement | null>(null)
+const { openMenu, toggle, close: closeMenus } =
+  useContextMenu<'account' | 'theme'>(target => Boolean(menuRef.value?.contains(target)))
+const menuOpen = computed(() => openMenu.value === 'account')
+const themeMenuOpen = computed(() => openMenu.value === 'theme')
 const showChangePassword = ref(false)
 const themeSaving = ref(false)
 const themes: { value: ThemePreference; label: string; icon: string }[] = [
@@ -51,7 +56,7 @@ const displayName = computed(() => auth.user?.display_name || auth.user?.usernam
 const avatarInitial = computed(() => displayName.value.trim().slice(0, 1).toUpperCase() || '?')
 
 async function saveTheme(theme: ThemePreference) {
-  themeMenuOpen.value = false
+  closeMenus()
   const user = auth.user
   if (!user || themeSaving.value || theme === themePreference.value) return
   themeSaving.value = true
@@ -66,54 +71,20 @@ async function saveTheme(theme: ThemePreference) {
   }
 }
 
-function closeMenu() {
-  menuOpen.value = false
-}
-
-function closeMenus() {
-  menuOpen.value = false
-  themeMenuOpen.value = false
-}
-
-function toggleThemeMenu() {
-  const next = !themeMenuOpen.value
-  closeMenus()
-  themeMenuOpen.value = next
-}
-
-function toggleMenu() {
-  const next = !menuOpen.value
-  closeMenus()
-  menuOpen.value = next
-}
-
-function onPointerDown(event: PointerEvent) {
-  if (!menuOpen.value && !themeMenuOpen.value) return
-  if (menuRef.value && !menuRef.value.contains(event.target as Node)) {
-    closeMenus()
-  }
-}
-
-function onKeyDown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && (menuOpen.value || themeMenuOpen.value)) {
-    closeMenus()
-  }
-}
-
 watch(() => route.fullPath, () => closeMenus())
 
 async function openConsole() {
-  closeMenu()
+  closeMenus()
   await router.push('/console')
 }
 
 function openChangePassword() {
-  closeMenu()
+  closeMenus()
   showChangePassword.value = true
 }
 
 async function handleLogout() {
-  closeMenu()
+  closeMenus()
   try {
     await logout()
   } catch (e) {
@@ -133,24 +104,20 @@ function blur() {
 }
 
 function retry() {
-  refreshCatalog().catch(e => {
-    catalog.bootError = errorMessage(e)
+  refreshCatalog().then(() => { auth.bootError = '' }).catch(e => {
+    auth.bootError = errorMessage(e)
   })
 }
 
 onMounted(() => {
   window.addEventListener('focus', focus)
   window.addEventListener('blur', blur)
-  document.addEventListener('pointerdown', onPointerDown)
-  document.addEventListener('keydown', onKeyDown)
   if (!document.hasFocus()) blur()
 })
 
 onUnmounted(() => {
   window.removeEventListener('focus', focus)
   window.removeEventListener('blur', blur)
-  document.removeEventListener('pointerdown', onPointerDown)
-  document.removeEventListener('keydown', onKeyDown)
   focus()
 })
 </script>
@@ -256,7 +223,7 @@ onUnmounted(() => {
             aria-haspopup="menu"
             :aria-expanded="themeMenuOpen"
             :disabled="themeSaving"
-            @click="toggleThemeMenu"
+            @click="toggle('theme')"
           >
             <FluentIcon :name="currentThemeOption.icon" />
           </button>
@@ -290,7 +257,7 @@ onUnmounted(() => {
             :aria-expanded="menuOpen"
             aria-haspopup="menu"
             :aria-label="`${displayName} 账户菜单`"
-            @click="toggleMenu"
+            @click="toggle('account')"
           >
             <span class="avatar-circle" aria-hidden="true">{{ avatarInitial }}</span>
             <FluentIcon name="chevron-down" class="avatar-caret" />
@@ -354,8 +321,8 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div v-if="catalog.bootError" class="boot-error" role="alert">
-        <span>服务连接失败：{{ catalog.bootError }}</span>
+      <div v-if="auth.bootError" class="boot-error" role="alert">
+        <span>服务连接失败：{{ auth.bootError }}</span>
         <button @click="retry">重试</button>
       </div>
 
@@ -366,3 +333,300 @@ onUnmounted(() => {
     <TaskFloatWidget v-if="auth.user" />
   </div>
 </template>
+
+<style scoped>
+.shell {
+  min-height: 100vh; position: relative;
+}
+.sidebar {
+  background: var(--sidebar-bg);
+  border-right: 1px solid var(--stroke-subtle);
+  transition: background-color var(--dur-normal) ease;
+  position: fixed;
+  inset: 0 auto 0 0;
+  width: 240px;
+  padding: 28px 14px 18px;
+  display: flex;
+  flex-direction: column;
+  z-index: 5;
+}
+:root[data-window-inactive] .sidebar { background: var(--bg-mica); }
+.brand {
+  padding: 0 12px 35px;
+}
+.brand strong {
+  font-size: 21px;
+}
+.brand small {
+  display: block;
+  color: var(--muted);
+  margin: 8px 0 0 29px;
+  font-size: 11px;
+}
+.nav-label {
+  font-size: 10px;
+  letter-spacing: .14em;
+  font-weight: 700;
+  color: var(--muted);
+}
+.nav-label {
+  padding: 0 12px 10px;
+}
+.library-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.library-nav a, .nav-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.library-nav .selected {
+  background: var(--accent-subtle);
+}
+.dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  background: var(--attention-dot);
+  border-radius: 50%;
+}
+.nav-bottom {
+  margin-top: auto;
+}
+.nav-item {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+.main {
+  margin-left: 240px;
+  min-width: 0;
+  position: relative;
+}
+@media(max-width:1023px) {
+  .sidebar {
+    position: relative;
+    width: 100%;
+    padding: 14px 18px;
+    display: grid;
+    grid-template-columns: 1fr auto;
+  }
+  .brand {
+    padding: 0;
+  }
+  .brand small, .nav-label {
+    display: none;
+  }
+  .nav-bottom {
+    display: flex;
+    grid-column: 2;
+    grid-row: 1;
+    margin: 0;
+  }
+  .nav-item {
+    width: auto;
+    font-size: 12px;
+  }
+  .library-nav {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    overflow-x: auto;
+    margin-top: 14px;
+    padding-bottom: 3px;
+  }
+  .library-nav a {
+    white-space: nowrap;
+    background: var(--bg);
+  }
+  .main {
+    margin: 0;
+  }
+}
+@media(max-width:560px) {
+  .brand strong {
+    font-size: 17px;
+  }
+  .nav-item {
+    padding: 8px 5px;
+  }
+}
+.brand strong, .library-nav a > span:first-child, .nav-item > span:first-child { display: inline-flex; align-items: center; gap: 9px; }
+.library-nav a, .nav-item { position: relative; }
+.library-nav a::before, .nav-item::before { content: ''; position: absolute; left: 0; top: 25%; width: 3px; height: 50%; border-radius: 3px; background: var(--accent); opacity: 0; transform: scaleY(.4); transition: transform 180ms var(--ease-out-fast), opacity 180ms var(--ease-out-fast); }
+.library-nav a.selected::before, .nav-item.selected::before { opacity: 1; transform: scaleY(1); }
+.nav-item.selected { background: var(--accent-subtle); }
+@media (hover: hover) and (pointer: fine) {
+  .library-nav a:hover, .nav-item:hover { background: var(--control-hover); }
+}
+.nav-item { background: transparent; box-shadow: none; }
+@media (max-width:1023px) { .sidebar > .nav-item { grid-column: 1 / -1; } }
+
+.topbar-actions {
+  position: fixed;
+  top: 18px;
+  right: clamp(18px, 3vw, 32px);
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 999px;
+}
+
+.topbar-actions::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--acrylic-bg);
+  backdrop-filter: blur(20px) saturate(160%);
+  border: 1px solid var(--stroke-subtle);
+  box-shadow: var(--shadow);
+  z-index: -1;
+  pointer-events: none;
+}
+
+.topbar-actions.over-hero .topbar-icon-btn {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.avatar-menu-anchor {
+  position: relative;
+}
+
+.avatar-trigger {
+  height: 36px;
+  padding: 2px 10px 2px 3px;
+  border-radius: 999px;
+  gap: 6px;
+  background: var(--card-fill);
+  border: 1px solid var(--stroke-subtle);
+  color: var(--text-primary);
+}
+
+.topbar-actions.over-hero .avatar-trigger {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.avatar-circle {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.avatar-caret {
+  width: 14px;
+  height: 14px;
+  color: var(--text-secondary);
+}
+
+.avatar-dropdown {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 240px;
+  padding: 8px;
+  border-radius: 12px;
+  z-index: 25;
+}
+
+.avatar-dropdown-header {
+  padding: 8px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.avatar-dropdown-name {
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.avatar-dropdown-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.theme-menu-anchor {
+  position: relative;
+}
+
+.theme-dropdown {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  min-width: 148px;
+  padding: 6px;
+  border-radius: 10px;
+  z-index: 60;
+}
+
+.theme-dropdown-item[aria-checked="true"] {
+  color: var(--accent);
+  background: var(--accent-subtle);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .topbar-icon-btn:hover, .avatar-trigger:hover {
+    background: var(--control-hover);
+  }
+}
+
+@supports not (backdrop-filter: blur(1px)) {
+  .topbar-actions::before {
+    background: var(--acrylic-fallback);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .topbar-actions::before {
+    background: var(--acrylic-fallback);
+    backdrop-filter: none;
+  }
+}
+
+@media (max-width: 1023px) {
+  .topbar-actions {
+    top: 12px;
+    right: 16px;
+  }
+  .sidebar-back {
+    margin-top: 10px;
+  }
+}
+
+.nav-group {
+  margin-bottom: 18px;
+}
+
+.nav-label-spaced {
+  margin-top: 4px;
+}
+.sidebar-back + .nav-label { margin-top: 18px; }
+@media (max-width: 1023px) {
+  .nav-group { margin-top: 6px; margin-bottom: 4px; }
+  .library-nav { mask-image: linear-gradient(to right, currentColor calc(100% - 24px), transparent); padding-right: 24px; }
+}
+</style>

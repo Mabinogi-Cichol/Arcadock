@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import BaseModal from './BaseModal.vue'
+import { computed, ref, watch } from 'vue'
 import { api, type ScrapeItemStatus, type ScrapeJob, type ScrapeJobDetail } from '../api'
-import { cancelScrapeJob, catalog, errorMessage, isActiveJob, latestLibraryJob, scanPercent, scanStatusText } from '../state/catalog'
+import { cancelScrapeJob, isActiveJob, latestLibraryJob, scanPercent, scanStatusText, tasks } from '../state/tasks'
+import { catalog } from '../state/catalog'
+import { errorMessage } from '../utils/validation'
 import { formatTime } from '../utils/format'
 import { gamePath } from '../utils/slug'
 import FluentIcon from './FluentIcon.vue'
@@ -9,7 +12,6 @@ import TaskProgressBar from './TaskProgressBar.vue'
 
 const props = defineProps<{ library: { id: string; name: string } }>()
 const emit = defineEmits<{ close: [] }>()
-const dialog = ref<HTMLDialogElement>()
 const detail = ref<ScrapeJobDetail | null>(null)
 const error = ref('')
 const scanningLibrary = computed(() => catalog.libraries.find(lib => lib.id === props.library.id && lib.scanning) ?? null)
@@ -54,22 +56,14 @@ watch(
   { immediate: true }
 )
 
-onMounted(() => dialog.value?.showModal())
-
-function closeOnBackdrop(event: MouseEvent) {
-  const rect = dialog.value!.getBoundingClientRect()
-  if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) close()
-}
-
 function close() {
-  if (job.value && catalog.cancellingJobs.includes(job.value.id)) return
-  dialog.value?.close()
+  if (job.value && tasks.cancellingJobs.includes(job.value.id)) return
   emit('close')
 }
 </script>
 
 <template>
-  <dialog ref="dialog" class="modal-surface library-job-dialog" aria-label="任务进度与记录" @cancel.prevent="close" @click.self="closeOnBackdrop">
+  <BaseModal class="library-job-dialog" aria-label="任务进度与记录" @close="close">
     <header class="dialog-heading">
       <div>
         <h2>任务进度与记录</h2>
@@ -103,10 +97,10 @@ function close() {
           </div>
           <button
             type="button"
-            :disabled="catalog.cancellingJobs.includes(activeJob.id)"
+            :disabled="tasks.cancellingJobs.includes(activeJob.id)"
             @click="cancelScrapeJob(activeJob)"
           >
-            {{ catalog.cancellingJobs.includes(activeJob.id) ? '取消中…' : '取消任务' }}
+            {{ tasks.cancellingJobs.includes(activeJob.id) ? '取消中…' : '取消任务' }}
           </button>
         </div>
         <TaskProgressBar :value="activeJob.processed" :max="activeJob.total || 1" label="刮削进度" />
@@ -172,5 +166,90 @@ function close() {
     </section>
 
     <p v-if="!scanningLibrary && !job" class="muted small">暂无扫描或刮削记录。</p>
-  </dialog>
+  </BaseModal>
 </template>
+
+<style scoped>
+.modal-surface.library-job-dialog {
+  position: fixed;
+  margin: auto;
+  max-width: calc(100vw - 40px);
+  max-height: calc(100dvh - 40px);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.library-job-dialog .task-bar { margin-block: 10px 4px; }
+.library-job-section {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--stroke-elevation);
+  background: var(--card-fill);
+}
+.library-job-section + .library-job-section { margin-top: 12px; }
+.library-job-section.is-active {
+  border-color: var(--accent);
+}
+.library-job-section.is-history {
+  background: var(--layer-default);
+  border-color: var(--stroke-subtle);
+}
+.library-job-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.library-job-section-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.library-job-section-head h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.library-job-status-text { margin: 0; }
+.library-job-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  background: var(--control-rest);
+  border: 1px solid var(--control-border);
+}
+.library-job-status-pill.is-running {
+  color: var(--accent);
+  background: var(--accent-subtle);
+  border-color: transparent;
+}
+.library-job-status-pill.is-failed {
+  color: var(--danger);
+}
+.library-job-counts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin-block: 2px;
+}
+.library-job-history-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  justify-self: start;
+  padding: 4px 10px;
+  font-size: 12px;
+  min-height: 28px;
+}
+.library-job-items { margin: 0; padding-inline-start: 20px; }
+.library-job-items li + li { margin-top: 8px; }
+</style>

@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ApiError } from '../api'
 import { login } from '../state/auth'
-import { errorMessage, refreshCatalog } from '../state/catalog'
+import { accountError } from '../utils/validation'
+import { refreshCatalog } from '../state/catalog'
 import { isDarkTheme, toggleTheme } from '../utils/theme'
 import FluentIcon from '../components/FluentIcon.vue'
 
@@ -41,21 +41,7 @@ async function submit() {
     await refreshCatalog()
     await router.replace(resolveRedirect())
   } catch (e) {
-    if (e instanceof ApiError) {
-      if (e.code === 'INVALID_CREDENTIALS' || e.status === 401) {
-        error.value = '用户名或密码错误'
-        return
-      }
-      if (e.code === 'USER_DISABLED') {
-        error.value = '该账号已被管理员禁用'
-        return
-      }
-      if (e.code === 'RATE_LIMITED' || e.status === 429) {
-        error.value = '登录失败次数过多，请稍后再试'
-        return
-      }
-    }
-    error.value = errorMessage(e)
+    error.value = accountError(e, undefined, true)
   } finally {
     busy.value = false
   }
@@ -124,3 +110,5 @@ async function submit() {
     </div>
   </div>
 </template>
+
+<style scoped src="./auth.css"></style>

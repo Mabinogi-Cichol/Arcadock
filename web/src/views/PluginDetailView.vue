@@ -2,7 +2,8 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api, type PluginInfo, type PluginSettingValue, type PluginTestResult } from '../api'
-import { toast } from '../state/catalog'
+import { refreshServiceMeta } from '../state/meta'
+import { toast } from '../state/toast'
 import FluentIcon from '../components/FluentIcon.vue'
 
 const route = useRoute()
@@ -101,6 +102,7 @@ async function savePlugin(enabled?: boolean) {
       enabled === undefined ? { values: payloadValues } : { enabled }
     )
     target.settings = data.settings
+    if (enabled !== undefined) void refreshServiceMeta()
     if (enabled === undefined) {
       for (const field of target.manifest.settings) {
         if (field.type === 'secret') values.value[field.key] = ''

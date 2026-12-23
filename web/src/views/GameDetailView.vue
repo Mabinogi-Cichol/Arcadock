@@ -3,7 +3,8 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, type Detail } from '../api'
 import { isAdmin } from '../state/auth'
-import { catalog, errorMessage } from '../state/catalog'
+import { catalog } from '../state/catalog'
+import { errorMessage } from '../utils/validation'
 import { formatNumber, formatSize } from '../utils/format'
 import { gamePath, libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
@@ -299,6 +300,127 @@ const backLabel = computed(() => {
 </template>
 
 <style scoped>
+.detail-tags {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 24px;
+}
+.detail-page {
+  position: relative;
+}
+.back-link {
+  position: absolute;
+  z-index: 1;
+  top: 26px;
+  left: clamp(24px,4vw,64px);
+  font-size: 13px; padding: 8px 12px; border-radius: 999px; background: var(--card-fill); border: 1px solid var(--stroke-subtle); color: var(--text-primary);
+}
+.detail-hero {
+  min-height: 530px;
+  background: var(--detail-hero-placeholder);
+  background-size: cover;
+  background-position: center;
+}
+.detail-intro {
+  padding: 150px clamp(24px,4vw,64px) 30px;
+  display: flex;
+  align-items: end;
+  gap: 36px;
+}
+.detail-cover {
+  width: 210px;
+  flex: none;
+}
+.detail-copy {
+  min-width: 0;
+  padding-bottom: 8px;
+}
+.detail-copy h1 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 42px;
+}
+.game-logo {
+  max-width: min(360px,100%);
+  max-height: 130px;
+  object-fit: contain;
+  object-position: left bottom;
+}
+.game-icon {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  vertical-align: middle;
+  margin-right: 8px;
+}
+.metadata {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 13px;
+  margin: 18px 0;
+}
+.hint {
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.about {
+  padding: 30px clamp(24px,4vw,64px);
+  max-width: 1000px;
+}
+.summary {
+  white-space: pre-wrap;
+  line-height: 1.7;
+}
+@media(max-width:1023px) {
+  .detail-intro {
+    padding: 120px 20px 25px;
+    gap: 20px;
+  }
+  .detail-cover {
+    width: 30%;
+    max-width: 180px;
+  }
+  .detail-copy h1 {
+    font-size: 30px;
+  }
+  .about {
+    padding: 25px 20px;
+  }
+  .back-link {
+    left: 20px;
+  }
+}
+@media(max-width:560px) {
+  .detail-intro {
+    align-items: start;
+    flex-direction: column;
+  }
+  .detail-cover {
+    width: 130px;
+  }
+  .detail-hero {
+    min-height: 0;
+  }
+  .detail-copy {
+    width: 100%;
+  }
+  .detail-copy .actions .button {
+    flex: 1 1 auto;
+    white-space: nowrap;
+  }
+  .detail-copy .actions .primary {
+    flex-basis: 100%;
+  }
+}
+.back-link { display: inline-flex; align-items: center; gap: 9px; }
+.metadata { font-variant-numeric: tabular-nums; }
+
+.steam-coming-soon { color: var(--muted); }
+
 .category-breadcrumb,
 .component-info,
 .component-row {

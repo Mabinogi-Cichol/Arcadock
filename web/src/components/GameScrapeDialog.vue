@@ -1,18 +1,21 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import BaseModal from './BaseModal.vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import {
-  api, scrapeModeLabels, type Detail, type PluginInfo, type ScrapeApplyResult,
+  api, scrapeModeLabels, type Detail, type ScrapeApplyResult,
   type ScrapeAutoResult, type ScrapeCandidate, type ScrapeMode,
 } from '../api'
-import { refreshCatalog, toast } from '../state/catalog'
+import { loadServiceMeta, serviceMeta } from '../state/meta'
+import { refreshCatalog } from '../state/catalog'
+import { toast } from '../state/toast'
 import FluentIcon from './FluentIcon.vue'
 
 const props = defineProps<{ game: Detail }>()
 const emit = defineEmits<{ close: []; applied: [game: Detail] }>()
 
-const dialog = ref<HTMLDialogElement>()
 const body = ref<HTMLElement>()
-const plugins = ref<PluginInfo[]>([])
+const fallbackPlugins = ref<{ id: string; name: string; enabled: boolean }[]>([])
+const plugins = computed(() => (serviceMeta.value?.plugins ?? fallbackPlugins.value).filter(plugin => plugin.enabled))
 const query = ref('')
 const mode = ref<ScrapeMode>('fill_missing')
 const searchResult = ref<Awaited<ReturnType<typeof api.scrapeSearch>> | null>(null)
@@ -49,27 +52,33 @@ function filterBy(id: string) {
 }
 
 function pluginName(id: string) {
-  return plugins.value.find(plugin => plugin.manifest.id === id)?.manifest.name ?? id
+  return plugins.value.find(plugin => plugin.id === id)?.name ?? id
 }
 
+let mounted = true
+onUnmounted(() => { mounted = false })
+
 onMounted(async () => {
-  dialog.value?.showModal()
   try {
-    const [report, libraries] = await Promise.all([api.getPlugins(), api.adminLibraries()])
+    const [meta, libraries] = await Promise.all([loadServiceMeta(), api.adminLibraries()])
+    if (!meta) {
+      const { plugins } = await api.getPlugins()
+      fallbackPlugins.value = plugins.map(({ manifest, settings }) => ({
+        id: manifest.id, name: manifest.name, enabled: settings.enabled,
+      }))
+    }
     const config = libraries.libraries.find(library => library.id === props.game.library_id)?.scraper
-    plugins.value = report.plugins.filter(plugin => plugin.settings.enabled)
     if (config) mode.value = config.default_mode
   } catch {
     error.value = '无法读取刮削配置，请关闭弹窗后重试。'
   } finally {
     busy.value = null
   }
-  if (!error.value && dialog.value?.open) await search()
+  if (!error.value && mounted) await search()
 })
 
 function close() {
   if (busy.value === 'apply' || busy.value === 'auto') return
-  dialog.value?.close()
   emit('close')
 }
 
@@ -117,7 +126,7 @@ async function apply(candidate?: ScrapeCandidate) {
 </script>
 
 <template>
-  <dialog ref="dialog" class="modal-surface scrape-modal" aria-label="在线刮削" @cancel.stop.prevent="close">
+  <BaseModal class="scrape-modal" aria-label="在线刮削" @close="close">
     <header class="dialog-heading">
       <div>
         <h2>在线刮削</h2>
@@ -130,7 +139,7 @@ async function apply(candidate?: ScrapeCandidate) {
 
     <div v-if="plugins.length" class="scrape-controls">
       <form class="scrape-form" role="search" @submit.prevent="search">
-        <input v-model="query" type="search" aria-label="搜索词" :disabled="!!busy" placeholder="游戏名、Steam AppID 或 VNDB ID">
+        <input v-model="query" type="search" aria-label="搜索词" :disabled="!!busy" placeholder="游戏名或插件支持的外部 ID">
         <button type="submit" :disabled="!!busy">
           <FluentIcon name="search" /> {{ busy === 'search' ? '正在搜索…' : '搜索' }}
         </button>
@@ -221,7 +230,7 @@ async function apply(candidate?: ScrapeCandidate) {
       </div>
       <p v-if="mode === 'replace_all'" class="small warning">插件返回的内容可能覆盖已有元数据与艺术图。</p>
     </footer>
-  </dialog>
+  </BaseModal>
 </template>
 
 <style scoped>
@@ -238,7 +247,6 @@ async function apply(candidate?: ScrapeCandidate) {
   flex-direction: column;
   gap: 16px;
 }
-.scrape-modal::backdrop { background: rgba(0, 0, 0, .38); }
 .dialog-heading h2, .dialog-heading p { margin: 0; }
 .dialog-heading p { margin-top: 4px; overflow-wrap: anywhere; }
 .scrape-controls, .scrape-footer, .dialog-heading { flex: none; }

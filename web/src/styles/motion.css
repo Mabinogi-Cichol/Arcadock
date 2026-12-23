@@ -22,12 +22,11 @@ button:active:not(:disabled), .button:active, .chip:active { transform: scale(.9
 .game-card .poster img.loaded { opacity: 1; }
 .game-card:active { transform: scale(.985); }
 .skeleton { position: relative; overflow: hidden; }
-.skeleton::after { content: ''; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(255,255,255,.06), transparent); animation: shimmer 2s linear infinite; }
+.skeleton::after { content: ''; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, var(--skeleton-highlight), transparent); animation: shimmer 2s linear infinite; }
 @keyframes shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
 @keyframes spin { to { transform: rotate(360deg); } }
 .spinning { animation: spin 1s linear infinite; }
 @media (hover: hover) and (pointer: fine) {
-  button:hover, .button:hover { background: var(--control-hover); }
   .game-card:hover { transform: translateY(-3px); }
   .game-card:hover .poster img { transform: scale(1.03); }
   tbody tr:hover { background: var(--layer-secondary); }

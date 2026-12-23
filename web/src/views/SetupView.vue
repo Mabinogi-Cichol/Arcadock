@@ -3,7 +3,9 @@ import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ApiError } from '../api'
 import { setup } from '../state/auth'
-import { errorMessage, refreshCatalog, toast } from '../state/catalog'
+import { accountError, usernameHint, validUsername, validPassword, passwordHint } from '../utils/validation'
+import { refreshCatalog } from '../state/catalog'
+import { toast } from '../state/toast'
 import { isDarkTheme, toggleTheme } from '../utils/theme'
 import FluentIcon from '../components/FluentIcon.vue'
 
@@ -19,12 +21,12 @@ const error = ref('')
 async function submit() {
   error.value = ''
   const trimmedUser = username.value.trim()
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{1,31}$/.test(trimmedUser)) {
-    error.value = '用户名须为 2–32 位字母、数字、点、下划线或连字符，且以字母或数字开头。'
+  if (!validUsername(trimmedUser)) {
+    error.value = usernameHint
     return
   }
-  if (password.value.length < 8 || password.value.length > 128) {
-    error.value = '密码长度须在 8–128 位之间。'
+  if (!validPassword(password.value)) {
+    error.value = passwordHint
     return
   }
   if (password.value !== confirmPassword.value) {
@@ -43,22 +45,12 @@ async function submit() {
     toast('超级管理员账户已创建')
     await router.replace('/')
   } catch (e) {
-    if (e instanceof ApiError) {
-      if (e.code === 'ALREADY_INITIALIZED') {
-        error.value = '实例已完成初始化，正在跳转登录页…'
-        await router.replace('/login')
-        return
-      }
-      if (e.code === 'INVALID_USERNAME') {
-        error.value = '用户名格式无效，请检查后重试。'
-        return
-      }
-      if (e.code === 'INVALID_PASSWORD') {
-        error.value = '密码长度须在 8–128 位之间。'
-        return
-      }
+    if (e instanceof ApiError && e.code === 'ALREADY_INITIALIZED') {
+      error.value = '实例已完成初始化，正在跳转登录页…'
+      await router.replace('/login')
+      return
     }
-    error.value = errorMessage(e)
+    error.value = accountError(e, { INVALID_USERNAME: '用户名格式无效，请检查后重试。' })
   } finally {
     busy.value = false
   }
@@ -148,3 +140,5 @@ async function submit() {
     </div>
   </div>
 </template>
+
+<style scoped src="./auth.css"></style>

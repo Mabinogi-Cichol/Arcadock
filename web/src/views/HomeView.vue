@@ -1,9 +1,14 @@
 <script setup lang="ts">
+import { useContextMenu } from '../composables/useContextMenu'
+import { useLibraryActions } from '../composables/useLibraryActions'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, type AdminLibrary, type Game, type Library } from '../api'
 import { isAdmin } from '../state/auth'
-import { activeScrapeJobs, catalog, errorMessage, jobPercent, refreshCatalog, scanPercent, toast } from '../state/catalog'
+import { activeScrapeJobs, jobPercent, scanPercent } from '../state/tasks'
+import { catalog } from '../state/catalog'
+import { errorMessage } from '../utils/validation'
+import { toast } from '../state/toast'
 import { formatSize } from '../utils/format'
 import { libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
@@ -17,11 +22,13 @@ import ProgressRing from '../components/ProgressRing.vue'
 const SHELF_LIMIT = 12
 
 const router = useRouter()
+const libraryActions = useLibraryActions()
 
 const games = ref<Game[]>([])
 const hasLoaded = ref(false)
 const error = ref('')
-const openMenuId = ref<string | null>(null)
+const { openMenu: openMenuId, toggle: toggleCardMenu, close: closeCardMenu } =
+  useContextMenu<string>(target => Boolean(target.closest('.card-menu-anchor')))
 const loadingScanLibrary = ref(false)
 const scrapingLibrary = ref<AdminLibrary | null>(null)
 const scanningAll = ref(false)
@@ -140,27 +147,6 @@ function isScanning(id: string) {
   return Boolean(catalog.libraries.find(lib => lib.id === id)?.scanning)
 }
 
-function toggleCardMenu(id: string) {
-  openMenuId.value = openMenuId.value === id ? null : id
-}
-
-function closeCardMenu() {
-  openMenuId.value = null
-}
-
-function onDocumentPointerDown(event: PointerEvent) {
-  if (!openMenuId.value) return
-  const target = event.target as HTMLElement | null
-  if (target?.closest('.card-menu-anchor')) return
-  closeCardMenu()
-}
-
-function onDocumentKeyDown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && openMenuId.value) {
-    closeCardMenu()
-  }
-}
-
 function goLibrary(lib: Library) {
   router.push(libraryPath(lib))
 }
@@ -194,8 +180,7 @@ async function rescanAll() {
   if (scanningAll.value) return
   scanningAll.value = true
   try {
-    const data = await api.rescan()
-    await refreshCatalog()
+    const data = await libraryActions.scanAll()
     toast(`扫描完成：耗时 ${data.duration_ms} ms · ${data.scan_errors.length} 条异常`)
   } catch (e) {
     toast(`扫描失败：${errorMessage(e)}`)
@@ -204,27 +189,13 @@ async function rescanAll() {
   }
 }
 
-async function coverUpdated(coverUrl: string | null) {
-  if (imageEditing.value) {
-    imageEditing.value = { ...imageEditing.value, cover_url: coverUrl }
-  }
-  toast(coverUrl ? '游戏库封面已更新' : '已恢复自动拼贴封面')
-  try {
-    await refreshCatalog()
-  } catch (e) {
-    toast(`刷新失败：${errorMessage(e)}`)
-  }
-}
+const coverUpdated = (url: string | null) => libraryActions.coverUpdated(imageEditing, url)
 
 onMounted(() => {
-  document.addEventListener('pointerdown', onDocumentPointerDown)
-  document.addEventListener('keydown', onDocumentKeyDown)
   window.addEventListener('resize', updateAllScrollStates)
 })
 
 onUnmounted(() => {
-  document.removeEventListener('pointerdown', onDocumentPointerDown)
-  document.removeEventListener('keydown', onDocumentKeyDown)
   window.removeEventListener('resize', updateAllScrollStates)
 })
 </script>
@@ -483,3 +454,222 @@ onUnmounted(() => {
     />
   </div>
 </template>
+
+<style scoped>
+.home-section + .home-section {
+  margin-top: 40px;
+}
+
+.home-heading {
+  margin-bottom: 20px;
+}
+
+.home-library-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 18px;
+}
+
+.home-library-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  cursor: pointer;
+  border-radius: var(--radius-card);
+  outline: none;
+  transition: transform 220ms var(--ease-out-expo);
+}
+
+.home-library-card.is-menu-open {
+  z-index: 12;
+}
+
+.home-library-card:focus-visible .home-library-media {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.home-library-media {
+  position: relative;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--stroke-subtle);
+  box-shadow: var(--shadow);
+  background: var(--surface2);
+}
+
+.home-library-media > .library-cover {
+  border-radius: calc(var(--radius-card) - 1px);
+}
+
+.home-card-menu {
+  opacity: 0;
+  transition: opacity var(--dur-fast) ease;
+}
+
+.home-library-card:hover .home-card-menu,
+.home-library-card:focus-within .home-card-menu,
+.home-library-card.is-menu-open .home-card-menu {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .home-card-menu {
+    opacity: 1;
+  }
+}
+
+.home-library-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 2px;
+}
+
+.home-library-name {
+  font-size: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.shelf-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+
+.shelf-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.shelf-title-group h2 {
+  margin: 0;
+  font-size: 20px;
+}
+
+.shelf-more-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  padding: 4px 6px;
+  border-radius: 6px;
+  transition: color var(--dur-fast) ease, background-color var(--dur-fast) ease;
+}
+
+.shelf-more-link:hover {
+  color: var(--accent);
+  background: var(--accent-subtle);
+}
+
+.shelf-more-link .fluent-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.shelf-viewport {
+  position: relative;
+}
+
+.shelf-track {
+  display: flex;
+  gap: 18px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px 2px 10px;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+}
+
+.shelf-track::-webkit-scrollbar {
+  display: none;
+}
+
+.shelf-card {
+  flex: 0 0 164px;
+  scroll-snap-align: start;
+}
+
+.shelf-arrow {
+  position: absolute;
+  top: 38%;
+  transform: translateY(-50%);
+  z-index: 4;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 999px;
+  background: var(--acrylic-fallback);
+  border: 1px solid var(--stroke-elevation);
+  box-shadow: var(--shadow);
+  opacity: 0;
+  transition: opacity var(--dur-fast) ease, background-color var(--dur-fast) ease;
+}
+
+.shelf-arrow-left {
+  left: -12px;
+}
+
+.shelf-arrow-right {
+  right: -12px;
+}
+
+.shelf-viewport:hover .shelf-arrow, .shelf-arrow:focus-visible {
+  opacity: 1;
+}
+
+.home-shelf-skeleton {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(140px, 1fr));
+  gap: 18px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .home-library-card:hover :deep(.library-cover-img.loaded) {
+    transform: scale(1.03);
+  }
+  .home-library-card:hover {
+    transform: translateY(-3px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-library-card, .shelf-arrow {
+    transition-duration: 100ms !important;
+  }
+  .home-library-card:hover :deep(.library-cover-img.loaded), .home-library-card:hover {
+    transform: none !important;
+  }
+}
+
+@media (max-width: 820px) {
+  .shelf-arrow {
+    display: none;
+  }
+  .home-shelf-skeleton {
+    grid-template-columns: repeat(3, minmax(120px, 1fr));
+  }
+}
+
+.home-library-skeleton {
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-card);
+}
+
+.home-library-media > .library-job-badge {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+}
+</style>

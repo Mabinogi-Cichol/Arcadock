@@ -1,9 +1,13 @@
 <script setup lang="ts">
+import { useLibraryActions } from '../composables/useLibraryActions'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 import { api, type AdminLibrary, type Game } from '../api'
 import { isAdmin } from '../state/auth'
-import { activeScrapeJobs, cancelScrapeJob, catalog, errorMessage, jobPercent, refreshCatalog, scanPercent, scanStatusText, toast } from '../state/catalog'
+import { activeScrapeJobs, cancelScrapeJob, jobPercent, scanPercent, scanStatusText, tasks } from '../state/tasks'
+import { catalog, refreshCatalog } from '../state/catalog'
+import { errorMessage } from '../utils/validation'
+import { toast } from '../state/toast'
 import { formatSize } from '../utils/format'
 import { libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
@@ -46,6 +50,7 @@ function writeStorage(key: string, value: string) {
 
 const route = useRoute()
 const router = useRouter()
+const libraryActions = useLibraryActions()
 
 const games = ref<Game[]>([]),
   hasLoaded = ref(false),
@@ -331,17 +336,7 @@ async function onLibrarySaved() {
   }
 }
 
-async function onCoverUpdated(coverUrl: string | null) {
-  if (imageEditing.value) {
-    imageEditing.value = { ...imageEditing.value, cover_url: coverUrl }
-  }
-  toast(coverUrl ? '游戏库封面已更新' : '已恢复自动拼贴封面')
-  try {
-    await refreshCatalog()
-  } catch (e) {
-    toast(`刷新失败：${errorMessage(e)}`)
-  }
-}
+const onCoverUpdated = (url: string | null) => libraryActions.coverUpdated(imageEditing, url)
 </script>
 
 <template>
@@ -400,9 +395,9 @@ async function onCoverUpdated(coverUrl: string | null) {
               <button
                 type="button"
                 class="text-button"
-                :disabled="catalog.cancellingJobs.includes(activeJob.id)"
+                :disabled="tasks.cancellingJobs.includes(activeJob.id)"
                 @click="cancelScrapeJob(activeJob)"
-              >{{ catalog.cancellingJobs.includes(activeJob.id) ? '取消中…' : '取消' }}</button>
+              >{{ tasks.cancellingJobs.includes(activeJob.id) ? '取消中…' : '取消' }}</button>
             </div>
           </div>
           <TaskProgressBar
@@ -681,6 +676,216 @@ async function onCoverUpdated(coverUrl: string | null) {
 </template>
 
 <style scoped>
+.filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 26px;
+}
+.game-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill,minmax(160px,1fr));
+  gap: 30px 20px;
+}
+@media(max-width:1023px) {
+  .game-grid {
+    grid-template-columns: repeat(2,minmax(0,1fr));
+    gap: 24px 14px;
+  }
+}
+.library-banner {
+  position: relative;
+  border-radius: 16px;
+  overflow: hidden;
+  margin-bottom: 24px;
+  min-height: 164px;
+  border: 1px solid var(--stroke-subtle);
+  display: flex;
+  align-items: flex-end;
+  isolation: isolate; margin-top: 48px;
+}
+
+.library-banner-bg {
+  position: absolute;
+  inset: -16px;
+  z-index: 0;
+  filter: blur(22px) saturate(1.15);
+  opacity: 0.52;
+  transform: scale(1.06);
+}
+
+.library-banner-bg .library-cover {
+  height: 100%;
+  aspect-ratio: auto;
+}
+
+.library-banner-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background: var(--library-banner-scrim);
+}
+
+.library-banner-content {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  padding: 26px 28px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+
+.library-banner-info h1 {
+  font-size: clamp(26px, 3vw, 34px);
+}
+
+.library-banner-meta {
+  margin: 8px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.library-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.library-simple-heading {
+  margin-bottom: 20px;
+}
+.browse-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.toolbar-search {
+  flex: 1 1 260px;
+  max-width: 380px;
+}
+
+.toolbar-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sort-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sort-select {
+  width: auto;
+  min-width: 120px;
+  padding: 8px 12px;
+  background: var(--surface);
+}
+
+.sort-dir-btn {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+}
+
+.segmented-control {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--control-rest);
+  border: 1px solid var(--stroke-subtle);
+  gap: 2px;
+}
+
+.segmented-btn {
+  width: 34px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text-secondary);
+}
+
+.segmented-btn.active {
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
+.library-filters {
+  display: flex;
+  align-items: center;
+  gap: 12px 18px;
+  flex-wrap: wrap;
+  margin-bottom: 22px;
+}
+
+.filter-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.game-grid-wide {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 24px 20px;
+  transition: opacity var(--dur-fast) ease;
+}
+
+.game-grid-wide.is-fetching, .game-list.is-fetching {
+  opacity: 0.72;
+}
+
+.game-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: opacity var(--dur-fast) ease;
+}
+
+@media (max-width: 560px) {
+  .library-banner-content {
+    padding: 20px;
+  }
+  .toolbar-search {
+    max-width: none;
+  }
+}
+
+.library-banner-task {
+  flex: 0 0 100%;
+  display: grid;
+  gap: 6px;
+}
+
+.library-filters input.tag-filter-input {
+  width: min(138px, 100%);
+  min-height: 28px;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
+.library-filters .tag-count {
+  opacity: .72;
+  font-variant-numeric: tabular-nums;
+}
+
 .category-select {
   max-width: min(280px, 100%);
 }

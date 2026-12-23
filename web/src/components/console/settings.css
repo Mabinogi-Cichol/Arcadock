@@ -1,0 +1,157 @@
+.settings-sections {
+  display: grid;
+  gap: 28px;
+  max-width: 960px;
+}
+
+.settings-group {
+  display: grid;
+  gap: 10px;
+}
+
+.settings-group-head {
+  display: grid;
+  gap: 4px;
+  padding-inline: 2px;
+}
+
+.settings-group-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.settings-group-head p {
+  margin: 0;
+}
+
+.settings-card {
+  border-radius: var(--radius-card);
+  overflow: hidden;
+  padding: 0;
+}
+
+.settings-card-state {
+  padding: 18px 20px;
+  border-radius: var(--radius-card);
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px 24px;
+  padding: 16px 20px;
+}
+
+.setting-row + .setting-row {
+  border-top: 1px solid var(--stroke-subtle);
+}
+
+.setting-row-copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.setting-row-copy label {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.setting-row-copy p {
+  margin: 0;
+  line-height: 1.45;
+}
+
+.setting-row-control {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.setting-row-control-stack {
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.settings-card input, .settings-card select {
+  margin-top: 0;
+}
+
+.setting-select {
+  width: 220px;
+}
+
+.setting-input-wide {
+  width: 280px;
+}
+
+.setting-number-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.setting-input-number {
+  width: 96px;
+  text-align: right;
+}
+
+.setting-inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.setting-inline-check input {
+  width: auto;
+  margin: 0;
+}
+
+.settings-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--stroke-subtle);
+  background: var(--layer-default);
+}
+
+@media (max-width: 680px) {
+  .setting-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 14px 16px;
+  }
+
+  .setting-row-control, .setting-row-control-stack {
+    align-items: stretch;
+    justify-content: flex-start;
+  }
+
+  .setting-select, .setting-input-wide {
+    width: 100%;
+  }
+
+  .settings-card-footer {
+    padding: 12px 16px;
+  }
+}

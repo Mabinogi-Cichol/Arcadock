@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import BaseModal from './BaseModal.vue'
+import { computed, ref } from 'vue'
 import { api } from '../api'
-import { errorMessage } from '../state/catalog'
+import { errorMessage } from '../utils/validation'
 import FluentIcon from './FluentIcon.vue'
 import LibraryCover from './LibraryCover.vue'
 
@@ -45,20 +46,6 @@ function handleClose() {
   if (busy.value) return
   emit('close')
 }
-
-function onKeyDown(event: KeyboardEvent) {
-  if (event.key === 'Escape') {
-    handleClose()
-  }
-}
-
-onMounted(() => {
-  document.addEventListener('keydown', onKeyDown)
-})
-
-onUnmounted(() => {
-  document.removeEventListener('keydown', onKeyDown)
-})
 
 function validateFile(file: File): string {
   const typeValid = file.type ? ALLOWED_TYPES.has(file.type) : false
@@ -152,87 +139,152 @@ async function resetCover() {
 </script>
 
 <template>
-  <div class="modal-overlay" @click.self="handleClose">
-    <section
-      class="modal-surface library-image-dialog"
-      role="dialog"
-      aria-modal="true"
-      :aria-label="`修改封面图 — ${library.name}`"
-    >
-      <div class="dialog-heading">
-        <div>
-          <h2>修改封面图</h2>
-          <p class="muted small">{{ library.name }}</p>
-        </div>
-        <button
-          type="button"
-          class="icon-button dialog-close-btn"
-          aria-label="关闭弹窗"
-          :disabled="busy"
-          @click="handleClose"
-        >
-          <FluentIcon name="close" />
-        </button>
+  <BaseModal class="library-image-dialog" :aria-label="`修改封面图 — ${library.name}`" @close="handleClose">
+    <div class="dialog-heading">
+      <div>
+        <h2>修改封面图</h2>
+        <p class="muted small">{{ library.name }}</p>
       </div>
-
-      <div class="image-dialog-preview">
-        <LibraryCover
-          :library-id="library.id"
-          :name="library.name"
-          :cover-url="currentCoverUrl"
-          :preview-covers="library.preview_covers"
-        />
-      </div>
-
-      <div class="image-source-row">
-        <span class="muted small">当前来源</span>
-        <span :class="['status-badge', sourceBadgeClass]">{{ sourceLabel }}</span>
-      </div>
-
-      <div
-        class="upload-dropzone"
-        :class="{ 'is-dragover': dragOver, 'is-disabled': busy }"
-        role="button"
-        tabindex="0"
-        :aria-disabled="busy"
-        aria-label="拖拽图片到此处，或点击选择文件上传"
-        @click="openFilePicker"
-        @keydown.enter.prevent="openFilePicker"
-        @keydown.space.prevent="openFilePicker"
-        @dragenter="onDragEnter"
-        @dragover="onDragOver"
-        @dragleave="onDragLeave"
-        @drop="onDrop"
+      <button
+        type="button"
+        class="icon-button dialog-close-btn"
+        aria-label="关闭弹窗"
+        :disabled="busy"
+        @click="handleClose"
       >
-        <input
-          ref="fileInputRef"
-          type="file"
-          class="sr-only"
-          accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
-          :disabled="busy"
-          @change="onFileChange"
-        >
-        <FluentIcon :name="busy ? 'refresh' : 'upload'" :class="{ spinning: busy }" />
-        <strong>{{ busy ? '正在处理图片…' : '拖拽图片到此处，或点击选择文件' }}</strong>
-        <span class="muted small">支持 PNG / JPG / WebP，上限 10 MiB</span>
-      </div>
+        <FluentIcon name="close" />
+      </button>
+    </div>
 
-      <p v-if="error" class="error image-dialog-error" role="alert">{{ error }}</p>
+    <div class="image-dialog-preview">
+      <LibraryCover
+        :library-id="library.id"
+        :name="library.name"
+        :cover-url="currentCoverUrl"
+        :preview-covers="library.preview_covers"
+      />
+    </div>
 
-      <div class="actions image-dialog-actions">
-        <button
-          v-if="currentCoverUrl"
-          type="button"
-          class="danger-button"
-          :disabled="busy"
-          @click="resetCover"
-        >
-          恢复自动拼贴
-        </button>
-        <button type="button" class="close-push" :disabled="busy" @click="handleClose">
-          关闭
-        </button>
-      </div>
-    </section>
-  </div>
+    <div class="image-source-row">
+      <span class="muted small">当前来源</span>
+      <span :class="['status-badge', sourceBadgeClass]">{{ sourceLabel }}</span>
+    </div>
+
+    <div
+      class="upload-dropzone"
+      :class="{ 'is-dragover': dragOver, 'is-disabled': busy }"
+      role="button"
+      tabindex="0"
+      :aria-disabled="busy"
+      aria-label="拖拽图片到此处，或点击选择文件上传"
+      @click="openFilePicker"
+      @keydown.enter.prevent="openFilePicker"
+      @keydown.space.prevent="openFilePicker"
+      @dragenter="onDragEnter"
+      @dragover="onDragOver"
+      @dragleave="onDragLeave"
+      @drop="onDrop"
+    >
+      <input
+        ref="fileInputRef"
+        type="file"
+        class="sr-only"
+        accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp"
+        :disabled="busy"
+        @change="onFileChange"
+      >
+      <FluentIcon :name="busy ? 'refresh' : 'upload'" :class="{ spinning: busy }" />
+      <strong>{{ busy ? '正在处理图片…' : '拖拽图片到此处，或点击选择文件' }}</strong>
+      <span class="muted small">支持 PNG / JPG / WebP，上限 10 MiB</span>
+    </div>
+
+    <p v-if="error" class="error image-dialog-error" role="alert">{{ error }}</p>
+
+    <div class="actions image-dialog-actions">
+      <button
+        v-if="currentCoverUrl"
+        type="button"
+        class="danger-button"
+        :disabled="busy"
+        @click="resetCover"
+      >
+        恢复自动拼贴
+      </button>
+      <button type="button" class="close-push" :disabled="busy" @click="handleClose">
+        关闭
+      </button>
+    </div>
+  </BaseModal>
 </template>
+
+<style scoped>
+.library-image-dialog {
+  width: min(640px, 92vw);
+  padding: 28px 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.image-dialog-preview {
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--stroke-subtle);
+}
+
+.image-source-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.upload-dropzone {
+  border: 1.5px dashed var(--stroke-elevation);
+  border-radius: 10px;
+  padding: 26px 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  text-align: center;
+  cursor: pointer;
+  background: var(--layer-default);
+  transition: border-color var(--dur-fast) ease, background-color var(--dur-fast) ease;
+}
+
+.upload-dropzone .fluent-icon {
+  width: 24px;
+  height: 24px;
+  color: var(--accent);
+}
+
+.upload-dropzone.is-dragover, .upload-dropzone:hover:not(.is-disabled) {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+}
+
+.upload-dropzone.is-disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.image-dialog-error {
+  margin: 0;
+  font-size: 13px;
+}
+
+.image-dialog-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+@media (max-width: 560px) {
+  .library-image-dialog {
+    padding: 22px 18px;
+  }
+}
+</style>

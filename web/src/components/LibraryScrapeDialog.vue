@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import BaseModal from './BaseModal.vue'
+import { ref } from 'vue'
 import {
-  api,
   libraryScanModeLabels,
   type AdminLibrary,
   type LibraryScanMode,
 } from '../api'
-import { errorMessage, scanAccepted, toast } from '../state/catalog'
+import { errorMessage } from '../utils/validation'
+import { useLibraryActions } from '../composables/useLibraryActions'
+import { toast } from '../state/toast'
 import FluentIcon from './FluentIcon.vue'
+
+const { scanLibrary } = useLibraryActions()
 
 const props = defineProps<{
   library: AdminLibrary
@@ -16,21 +20,12 @@ const emit = defineEmits<{
   close: []
 }>()
 
-const dialog = ref<HTMLDialogElement>()
 const mode = ref<LibraryScanMode>('incremental')
 const busy = ref(false)
 const error = ref('')
 
-onMounted(() => dialog.value?.showModal())
-
-function closeOnBackdrop(event: MouseEvent) {
-  const rect = dialog.value!.getBoundingClientRect()
-  if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) close()
-}
-
 function close() {
   if (busy.value) return
-  dialog.value?.close()
   emit('close')
 }
 
@@ -39,7 +34,7 @@ async function start() {
   busy.value = true
   error.value = ''
   try {
-    scanAccepted(await api.rescanLibrary(props.library.id, { mode: mode.value }))
+    await scanLibrary(props.library.id, { mode: mode.value })
   } catch (e) {
     error.value = `扫描失败：${errorMessage(e)}`
     return
@@ -52,7 +47,7 @@ async function start() {
 </script>
 
 <template>
-  <dialog ref="dialog" class="modal-surface scrape-modal" aria-label="扫描游戏库" @cancel.prevent="close" @click.self="closeOnBackdrop">
+  <BaseModal class="scrape-modal" aria-label="扫描游戏库" @close="close">
     <header class="dialog-heading">
       <div>
         <h2>扫描游戏库</h2>
@@ -83,7 +78,7 @@ async function start() {
         </button>
       </div>
     </form>
-  </dialog>
+  </BaseModal>
 </template>
 
 <style scoped>
@@ -94,5 +89,4 @@ async function start() {
   color: var(--text-primary);
   overscroll-behavior: contain;
 }
-.scrape-modal::backdrop { background: rgba(0, 0, 0, .38); }
 </style>

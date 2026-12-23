@@ -247,6 +247,19 @@ export async function installMocks(page, preset, baseUrl) {
 
     switch (method + ' ' + path) {
       case 'GET /auth/me': return send({ user })
+      case 'GET /meta':
+        return send({
+          languages: ['zh-CN', 'zh-TW', 'en', 'ja'],
+          default_plugins: ['steam', 'vndb'],
+          plugins: plugins.map(({ id, name, enabled, external_id_key, capabilities }) => ({
+            id,
+            name,
+            enabled,
+            external_id_key,
+            capabilities,
+            id_patterns: [],
+          })),
+        })
       case 'PUT /auth/preferences':
         user = { ...user, preferences: { theme: body().theme } }
         users.set(user.id, user)

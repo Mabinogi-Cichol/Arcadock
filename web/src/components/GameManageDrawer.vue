@@ -4,8 +4,11 @@ import { isAdmin } from '../state/auth'
 import GameScrapeDialog from './GameScrapeDialog.vue'
 import FluentIcon from './FluentIcon.vue'
 import { api, type Detail, type Executable, type Meta, type Slot } from '../api'
-import { catalog, errorMessage, refreshCatalog, toast } from '../state/catalog'
-import { buildLaunchOptions, copyText } from '../utils/steam'
+import { catalog, refreshCatalog } from '../state/catalog'
+import { errorMessage } from '../utils/validation'
+import { toast } from '../state/toast'
+import { copyText } from '../utils/format'
+import { buildLaunchOptions } from '../utils/steam'
 
 const props = defineProps<{ game: Detail; stamp: number }>()
 const emit = defineEmits<{ close: []; updated: [game: Detail] }>()
@@ -364,3 +367,130 @@ onUnmounted(() => {
     @applied="emit('updated', $event)"
   />
 </template>
+
+<style scoped>
+:global(body.drawer-open) {
+  overflow: hidden;
+}
+.drawer-overlay {
+  background: var(--overlay-bg);
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  justify-content: end;
+}
+.drawer {
+  width: min(580px,100%);
+  height: 100%;
+  overflow: auto;
+}
+.drawer-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  padding: 24px;
+  border-bottom: 1px solid var(--line); background: var(--acrylic-fallback);
+}
+.drawer-header h2 {
+  margin: 0 0 5px;
+}
+.drawer-body {
+  padding: 24px;
+}
+.drawer-body>label, .drawer-section>label {
+  margin-bottom: 15px;
+}
+.copy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  margin: 12px 0;
+  overflow-wrap: anywhere;
+}
+.copy-row button, .asset-actions .button, .asset-actions button {
+  padding: 6px 9px;
+  font-size: 12px;
+}
+.drawer-section {
+  border-top: 1px solid var(--line);
+  margin-top: 24px;
+  padding-top: 24px;
+}
+.drawer-section h3 { color: var(--text); letter-spacing: 0;
+}
+.drawer-section h3 span {
+  color: var(--text);
+  letter-spacing: 0;
+  margin-left: 8px;
+}
+.env-row {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.env-row input {
+  flex: 1;
+}
+.drawer pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg);
+  padding: 14px;
+  border-radius: 8px;
+  font-size: 12px;
+  min-height: 50px;
+}
+.asset-row {
+  display: flex;
+  gap: 15px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--line);
+}
+.asset-preview {
+  width: 84px;
+  height: 66px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  background: var(--bg);
+  overflow: hidden;
+  font-size: 11px;
+  color: var(--muted);
+}
+.asset-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.asset-content {
+  display: grid;
+  gap: 5px;
+}
+.asset-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.upload {
+  cursor: pointer;
+}
+.upload input {
+  display: none;
+}
+@media(max-width:560px) {
+  .drawer-body {
+    padding: 18px;
+  }
+}
+.drawer { background: var(--acrylic-bg); }
+@media (prefers-reduced-transparency: reduce) { .drawer { background: var(--acrylic-fallback); } }
+@supports not (backdrop-filter: blur(1px)) { .drawer { background: var(--acrylic-fallback); } }
+.upload.disabled { opacity: .5; cursor: not-allowed; }
+</style>

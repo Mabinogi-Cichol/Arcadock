@@ -18,3 +18,47 @@ defineProps<{ percent?: number }>()
     <text v-if="percent !== undefined" x="22" y="22">{{ percent }}%</text>
   </svg>
 </template>
+
+<style scoped>
+.task-ring {
+  display: block;
+  width: 100%;
+  height: 100%;
+  fill: none;
+}
+
+.task-ring-track, .task-ring-arc {
+  stroke-width: 3;
+}
+
+.task-ring-track { stroke: var(--control-highlight); }
+
+.task-ring-arc {
+  stroke: var(--accent);
+  stroke-linecap: round;
+  transform: rotate(-90deg);
+  transform-origin: center;
+  transition: stroke-dasharray var(--dur-normal) var(--ease-out-fast);
+}
+
+.task-ring-arc.is-indeterminate {
+  animation: task-ring-spin 1s linear infinite;
+  will-change: transform;
+}
+
+.task-ring text {
+  fill: currentColor;
+  font-size: 11px;
+  font-weight: 600;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+
+@keyframes task-ring-spin {
+  to { transform: rotate(270deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .task-ring-arc { animation: none; transition: none; }
+}
+</style>

@@ -2,7 +2,8 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import type { Library } from '../api'
 import { isAdmin } from '../state/auth'
-import { activeScrapeJobs, activeTaskCount, cancelScrapeJob, catalog, jobPercent, scanPercent, scanStatusText } from '../state/catalog'
+import { activeScrapeJobs, activeTaskCount, cancelScrapeJob, jobPercent, scanPercent, scanStatusText, tasks } from '../state/tasks'
+import { catalog } from '../state/catalog'
 import { libraryPath } from '../utils/slug'
 import FluentIcon from './FluentIcon.vue'
 import LibraryJobDialog from './LibraryJobDialog.vue'
@@ -65,7 +66,7 @@ function toggle() {
             <FluentIcon name="close" />
           </button>
         </header>
-        <p v-if="catalog.taskError" class="error small" role="alert">{{ catalog.taskError }}</p>
+        <p v-if="tasks.taskError" class="error small" role="alert">{{ tasks.taskError }}</p>
         <div v-for="{ library, job } in rows" :key="library.id" class="task-float-row">
           <div class="task-progress-row">
             <RouterLink :to="libraryPath(library)" @click="open = false">{{ library.name }}</RouterLink>
@@ -88,9 +89,9 @@ function toggle() {
               <button
                 type="button"
                 class="text-button"
-                :disabled="catalog.cancellingJobs.includes(job.id)"
+                :disabled="tasks.cancellingJobs.includes(job.id)"
                 @click="cancelScrapeJob(job)"
-              >{{ catalog.cancellingJobs.includes(job.id) ? '取消中…' : '取消' }}</button>
+              >{{ tasks.cancellingJobs.includes(job.id) ? '取消中…' : '取消' }}</button>
             </div>
           </template>
         </div>
@@ -110,3 +111,45 @@ function toggle() {
     <LibraryJobDialog v-if="selectedLibrary" :library="selectedLibrary" @close="selectedLibrary = null" />
   </Teleport>
 </template>
+
+<style scoped>
+.task-float {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 21;
+  display: grid;
+  justify-items: end;
+  gap: 10px;
+}
+
+.task-float > .task-float-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: auto;
+  padding: 5px 14px 5px 6px;
+  border-radius: 999px;
+  font-size: 13px;
+}
+
+.task-float-trigger .task-ring {
+  width: 36px;
+  height: 36px;
+}
+
+.task-float > .task-float-panel {
+  width: min(360px, calc(100vw - 48px));
+  max-height: calc(100dvh - 110px);
+  padding: 14px 16px;
+  overflow-wrap: anywhere;
+}
+
+.task-float-row {
+  display: grid;
+  gap: 6px;
+  border-top: 1px solid var(--stroke-subtle);
+  padding-top: 8px;
+  margin-top: 8px;
+}
+</style>

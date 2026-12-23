@@ -1,6 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { auth, checkAuthStatus, isAdmin, isAuthenticated } from './state/auth'
-import { toast } from './state/catalog'
+import { toast } from './state/toast'
 import { libraryPath } from './utils/slug'
 import HomeView from './views/HomeView.vue'
 import LibraryView from './views/LibraryView.vue'

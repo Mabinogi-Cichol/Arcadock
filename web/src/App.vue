@@ -5,8 +5,14 @@ import AppShell from './components/AppShell.vue'
 import ToastHost from './components/ToastHost.vue'
 import { setUnauthorizedHandler } from './api'
 import { auth, checkAuthStatus, clearAuth, isAuthenticated } from './state/auth'
-import { catalog, clearCatalog, errorMessage, refreshCatalog, toast } from './state/catalog'
+import { catalog, clearCatalog, refreshCatalog, refreshOverview } from './state/catalog'
+import { errorMessage } from './utils/validation'
+import { toast } from './state/toast'
+import { clearServiceMeta, loadServiceMeta } from './state/meta'
+import { useTaskPolling } from './state/tasks'
 import './utils/theme'
+
+useTaskPolling(refreshOverview)
 
 const route = useRoute()
 const router = useRouter()
@@ -41,22 +47,31 @@ async function retryBoot() {
       return
     }
     await refreshCatalog()
+    auth.bootError = ''
     if (route.path === '/login' || route.path === '/setup') {
       await router.replace('/')
     }
   } catch (e) {
-    catalog.bootError = errorMessage(e)
+    auth.bootError = errorMessage(e)
   }
 }
 
 watch(
   isAuthenticated,
-  async authed => {
-    if (authed && !catalog.libraries.length && !catalog.overview) {
+  async (authed, _, onCleanup) => {
+    if (!authed) {
+      clearServiceMeta()
+      return
+    }
+    void loadServiceMeta()
+    let current = true
+    onCleanup(() => { current = false })
+    if (!catalog.libraries.length && !catalog.overview) {
       try {
         await refreshCatalog()
+        if (current) auth.bootError = ''
       } catch (e) {
-        catalog.bootError = errorMessage(e)
+        if (current) auth.bootError = errorMessage(e)
       }
     }
   },
@@ -65,7 +80,7 @@ watch(
 </script>
 
 <template>
-  <div v-if="auth.bootError" class="boot-error" role="alert">
+  <div v-if="isBare && auth.bootError" class="boot-error" role="alert">
     <span>服务连接失败：{{ auth.bootError }}</span>
     <button @click="retryBoot">重试</button>
   </div>

@@ -1,4 +1,7 @@
-export const metadataLanguages = {
+import { computed } from 'vue'
+import { serviceMeta } from '../state/meta'
+
+const languageLabels: Record<string, string> = {
   'zh-Hans': '简体中文',
   'zh-Hant': '繁体中文',
   en: '英语',
@@ -19,8 +22,12 @@ export const metadataLanguages = {
   th: '泰语',
   vi: '越南语',
   id: '印尼语',
-} as const
+}
 
 export function metadataLanguageName(code: string) {
-  return code ? metadataLanguages[code as keyof typeof metadataLanguages] ?? code : '无'
+  return code ? languageLabels[code] ?? code : '无'
 }
+
+export const metadataLanguages = computed(() => Object.fromEntries(
+  (serviceMeta.value?.languages ?? ['zh-Hans', 'en', 'ja']).map(code => [code, metadataLanguageName(code)])
+))

@@ -133,3 +133,170 @@ watch(imageSrc, (next, prev) => {
     </template>
   </RouterLink>
 </template>
+
+<style scoped>
+.game-card {
+  min-width: 0;
+}
+.poster {
+  aspect-ratio: 2/3;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--surface2);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.poster img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.poster-placeholder {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 12px;
+  padding: 18px;
+  background: var(--poster-placeholder-bg);
+  color: var(--media-text);
+  overflow-wrap: anywhere;
+}
+.poster-placeholder small {
+  opacity: .7;
+}
+.initial {
+  font-size: 52px;
+  font-weight: 700;
+  opacity: .45;
+}
+.card-info {
+  padding: 13px 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12px;
+}
+.card-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.library-badge {
+  align-self: start;
+}
+.card-info { font-variant-numeric: tabular-nums; }
+
+.poster.is-wide {
+  aspect-ratio: 16 / 9;
+}
+
+.game-card.variant-list {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--card-fill);
+  border: 1px solid var(--stroke-subtle);
+}
+
+.list-thumb {
+  width: 44px;
+  aspect-ratio: 2 / 3;
+  border-radius: 6px;
+  overflow: hidden;
+  flex: none;
+  background: var(--surface2);
+  border: 1px solid var(--stroke-subtle);
+}
+
+.list-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  opacity: 0;
+  transition: opacity 200ms ease;
+}
+
+.list-thumb img.loaded {
+  opacity: 1;
+}
+
+.list-thumb-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.list-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.list-sub {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.list-folder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 280px;
+  opacity: 0.78;
+}
+
+.list-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+
+.list-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.list-tag-chip {
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
+.list-status-badge {
+  flex: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .game-card.variant-list:hover {
+    transform: none;
+    background: var(--layer-secondary);
+    border-color: var(--stroke-elevation);
+  }
+}
+
+@media (max-width: 820px) {
+  .list-tags, .list-folder {
+    display: none;
+  }
+}
+</style>
