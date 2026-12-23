@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use unicode_normalization::UnicodeNormalization;
 
 use crate::catalog;
@@ -20,6 +22,11 @@ struct MatchScoringConfig {
     cjk_char_weight: usize,
     other_char_weight: usize,
     subtitle_score: f64,
+    min_cross_ascii_prefix_length: usize,
+    min_cross_cjk_prefix_weight: usize,
+    cross_base_score: f64,
+    cross_coverage_weight: f64,
+    tail_overlap_weight: f64,
     creator_min_score: f64,
     creator_bonus: f64,
     min_creator_length: usize,
@@ -40,6 +47,11 @@ const DEFAULT_MATCH_SCORING: MatchScoringConfig = MatchScoringConfig {
     cjk_char_weight: 2,
     other_char_weight: 1,
     subtitle_score: 0.90,
+    min_cross_ascii_prefix_length: 6,
+    min_cross_cjk_prefix_weight: 8,
+    cross_base_score: 0.76,
+    cross_coverage_weight: 0.10,
+    tail_overlap_weight: 0.08,
     creator_min_score: 0.65,
     creator_bonus: 0.25,
     min_creator_length: 2,
@@ -272,34 +284,6 @@ fn normalize_title(title: &str) -> String {
         .join(" ")
 }
 
-fn title_prefix_end(title: &str, prefix: &str, ignore_spacing: bool) -> Option<usize> {
-    let mut title_chars = title
-        .char_indices()
-        .filter(|(_, ch)| !ignore_spacing || !ch.is_whitespace())
-        .flat_map(|(offset, ch)| {
-            let end = offset + ch.len_utf8();
-            ch.to_lowercase().map(move |ch| (end, ch))
-        })
-        .peekable();
-    let mut end = 0;
-    for ch in prefix
-        .chars()
-        .filter(|ch| !ignore_spacing || !ch.is_whitespace())
-        .flat_map(char::to_lowercase)
-    {
-        let (offset, title_char) = title_chars.next()?;
-        if ch != title_char {
-            return None;
-        }
-        end = offset;
-    }
-    // A lowercase expansion must match in full before slicing the original title.
-    title_chars
-        .peek()
-        .is_none_or(|(offset, _)| *offset != end)
-        .then_some(end)
-}
-
 fn prefix_boundary(ch: char) -> bool {
     ch.is_whitespace()
         || ch.is_ascii_punctuation()
@@ -379,21 +363,90 @@ fn eligible_prefix(title: &str) -> bool {
     }
 }
 
-fn prefix_coverage_score(primary_query: &str, candidate_name: &str) -> Option<f64> {
+fn shared_core_prefix_score(primary_query: &str, candidate_name: &str) -> Option<f64> {
+    fn lowercase_chars(title: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+        title
+            .char_indices()
+            .filter(|(_, ch)| !ch.is_whitespace())
+            .flat_map(|(offset, ch)| {
+                let end = offset + ch.len_utf8();
+                ch.to_lowercase().map(move |lower| (end, lower))
+            })
+    }
+
     let primary = normalize_title(primary_query);
     let candidate = normalize_title(candidate_name);
-    if !eligible_prefix(&candidate) {
-        return None;
+    let mut q_chars = lowercase_chars(&primary).peekable();
+    let mut c_chars = lowercase_chars(&candidate).peekable();
+    let mut cut = None;
+    while let (Some((q_pos, q_ch)), Some((c_pos, c_ch))) = (q_chars.next(), c_chars.next()) {
+        if q_ch != c_ch {
+            break;
+        }
+        // Keep each lowercase expansion intact before slicing the normalized title.
+        if q_chars.peek().is_some_and(|&(end, _)| end == q_pos)
+            || c_chars.peek().is_some_and(|&(end, _)| end == c_pos)
+        {
+            continue;
+        }
+
+        let tail_q = &primary[q_pos..];
+        let tail_c = &candidate[c_pos..];
+        let aligned = match (tail_q.is_empty(), tail_c.is_empty()) {
+            (true, true) => return None,
+            (true, false) => tail_c.starts_with(prefix_boundary),
+            (false, true) => tail_q.starts_with(prefix_boundary),
+            // Leave shared opening punctuation in both tails.
+            (false, false) => {
+                tail_q.starts_with(prefix_boundary)
+                    && tail_c.starts_with(prefix_boundary)
+                    && !primary[..q_pos].ends_with(prefix_boundary)
+                    && !candidate[..c_pos].ends_with(prefix_boundary)
+            }
+        };
+        if aligned {
+            cut = Some((q_pos, c_pos));
+        }
     }
-    let prefix_end = title_prefix_end(&primary, &candidate, true)?;
-    let (matched, tail) = primary.split_at(prefix_end);
-    if !tail.starts_with(prefix_boundary) || starts_with_sequel_number(tail) {
+
+    let (q_pos, c_pos) = cut?;
+    let (matched_q, tail_q) = primary.split_at(q_pos);
+    let tail_c = &candidate[c_pos..];
+    if !eligible_prefix(matched_q) {
         return None;
     }
 
     let config = &DEFAULT_MATCH_SCORING;
-    let min_coverage = if title_letters(&candidate) >= config.min_extended_prefix_letters
-        && candidate
+    let matched_weight = prefix_weight(matched_q);
+    if !tail_q.is_empty() && !tail_c.is_empty() {
+        let eligible = if matched_q.is_ascii() {
+            matched_q.bytes().filter(u8::is_ascii_alphanumeric).count()
+                >= config.min_cross_ascii_prefix_length
+        } else {
+            matched_weight >= config.min_cross_cjk_prefix_weight
+        };
+        if !eligible {
+            return None;
+        }
+    }
+    if starts_with_sequel_number(tail_q) || starts_with_sequel_number(tail_c) {
+        return None;
+    }
+    if !tail_c.is_empty()
+        && (!tail_c
+            .trim_start()
+            .starts_with(['-', ':', '~', '～', '—', '–', '(', '[', '【', '「'])
+            || tail_c.trim_start_matches(prefix_boundary).is_empty())
+    {
+        return None;
+    }
+    if tail_q.is_empty() {
+        return Some(config.subtitle_score);
+    }
+
+    let ratio_q = matched_weight as f64 / (matched_weight + prefix_weight(tail_q)) as f64;
+    let min_coverage = if title_letters(matched_q) >= config.min_extended_prefix_letters
+        && matched_q
             .chars()
             .any(|ch| !ch.is_ascii() && ch.is_alphabetic() && !ch.is_numeric())
     {
@@ -401,10 +454,53 @@ fn prefix_coverage_score(primary_query: &str, candidate_name: &str) -> Option<f6
     } else {
         config.min_coverage
     };
-    let matched_weight = prefix_weight(matched);
-    let ratio = matched_weight as f64 / (matched_weight + prefix_weight(tail)) as f64;
-    (ratio >= min_coverage)
-        .then_some(config.prefix_base_score + config.prefix_coverage_weight * ratio)
+    if ratio_q < min_coverage {
+        return None;
+    }
+    if tail_c.is_empty() {
+        return Some(config.prefix_base_score + config.prefix_coverage_weight * ratio_q);
+    }
+    Some(
+        config.cross_base_score
+            + config.cross_coverage_weight * ratio_q
+            + config.tail_overlap_weight * tail_overlap(tail_q, tail_c),
+    )
+}
+
+fn tail_overlap(tail_q: &str, tail_c: &str) -> f64 {
+    fn tokens(tail: &str) -> HashSet<String> {
+        let normalized = normalize_title(tail).to_lowercase();
+        let mut tokens = HashSet::new();
+        for mut word in normalized.split(|ch: char| !ch.is_alphanumeric()) {
+            while let Some(first) = word.chars().next() {
+                let ascii = first.is_ascii();
+                let end = word
+                    .find(|ch: char| ch.is_ascii() != ascii)
+                    .unwrap_or(word.len());
+                let (run, rest) = word.split_at(end);
+                if ascii {
+                    if run.len() >= 2 {
+                        tokens.insert(run.to_owned());
+                    }
+                } else if run.len() == first.len_utf8() {
+                    tokens.insert(run.to_owned());
+                } else {
+                    for (left, right) in run.chars().zip(run.chars().skip(1)) {
+                        tokens.insert(String::from_iter([left, right]));
+                    }
+                }
+                word = rest;
+            }
+        }
+        tokens
+    }
+
+    let q = tokens(tail_q);
+    let c = tokens(tail_c);
+    if q.is_empty() || c.is_empty() {
+        return 0.0;
+    }
+    2.0 * q.intersection(&c).count() as f64 / (q.len() + c.len()) as f64
 }
 
 fn match_rejection(query: &str, score: f64) -> Option<&'static str> {
@@ -418,22 +514,6 @@ fn match_rejection(query: &str, score: f64) -> Option<&'static str> {
     } else {
         (score < config.threshold).then_some("low_confidence")
     }
-}
-
-fn candidate_subtitle_prefix_score(query: &str, candidate_name: &str) -> Option<f64> {
-    let query = normalize_title(query);
-    if !eligible_prefix(&query) {
-        return None;
-    }
-    let candidate = normalize_title(candidate_name);
-    let end = title_prefix_end(&candidate, &query, false)?;
-    let tail = candidate[end..].trim_start();
-    if !tail.starts_with(['-', ':', '~', '—', '–', '(', '[', '【']) {
-        return None;
-    }
-    let subtitle = tail.trim_start_matches(prefix_boundary);
-    (!subtitle.is_empty() && !starts_with_sequel_number(subtitle))
-        .then_some(DEFAULT_MATCH_SCORING.subtitle_score)
 }
 
 fn creator_context_matches(category_path: &[String], candidate: &SearchCandidate) -> bool {
@@ -479,8 +559,7 @@ pub(super) fn effective_score(
         .chain(&candidate.aliases)
         .map(|name| {
             match_score(query, name)
-                .max(prefix_coverage_score(primary_query, name).unwrap_or(0.0))
-                .max(candidate_subtitle_prefix_score(query, name).unwrap_or(0.0))
+                .max(shared_core_prefix_score(primary_query, name).unwrap_or(0.0))
         })
         .fold(0.0, f64::max);
     let creator_match = title_score >= DEFAULT_MATCH_SCORING.creator_min_score
@@ -594,26 +673,31 @@ mod tests {
 
     #[test]
     fn sequel_detection_distinguishes_roman_numerals_from_words() {
-        for word in ["Mix", "Div", "Liv", "I", "mix", "div", "liv"] {
+        for word in ["Mix", "Div", "Liv", "Civil", "I", "mix", "div", "liv"] {
             assert!(!starts_with_sequel_number(word), "{word}");
-            assert!(prefix_coverage_score(&format!("Long Title {word}"), "Long Title").is_some());
+            assert!(
+                shared_core_prefix_score(&format!("Long Title {word}"), "Long Title").is_some()
+            );
             assert_eq!(
-                candidate_subtitle_prefix_score("Long Title", &format!("Long Title: {word}")),
+                shared_core_prefix_score("Long Title", &format!("Long Title: {word}")),
                 Some(0.90)
             );
         }
         for number in ["II", "IV", "VI", "XII", "2", "3rd"] {
             assert!(starts_with_sequel_number(number), "{number}");
             assert_eq!(
-                prefix_coverage_score(&format!("Long Title {number}"), "Long Title"),
+                shared_core_prefix_score(&format!("Long Title {number}"), "Long Title"),
                 None
             );
             assert_eq!(
-                candidate_subtitle_prefix_score("Long Title", &format!("Long Title: {number}")),
+                shared_core_prefix_score("Long Title", &format!("Long Title: {number}")),
                 None
             );
         }
-        assert_eq!(prefix_coverage_score("Long Title: Ⅳ", "Long Title"), None);
+        assert_eq!(
+            shared_core_prefix_score("Long Title: Ⅳ", "Long Title"),
+            None
+        );
     }
 
     #[test]
@@ -630,7 +714,7 @@ mod tests {
             assert_eq!(match_score(left, right), 1.0, "{left}");
         }
         assert_eq!(
-            candidate_subtitle_prefix_score("Café Noir", "Cafe\u{301} Noir：異聞"),
+            shared_core_prefix_score("Café Noir", "Cafe\u{301} Noir：異聞"),
             Some(0.90)
         );
     }
@@ -639,13 +723,13 @@ mod tests {
     fn prefix_coverage_counts_cjk_characters_twice() {
         assert_eq!(prefix_weight("幻想録"), 6);
         assert_eq!(prefix_weight("Story"), 5);
-        let score = prefix_coverage_score("幻想録 Story", "幻想録").unwrap();
+        let score = shared_core_prefix_score("幻想録 Story", "幻想録").unwrap();
         assert_eq!(score, 0.84 + 0.14 * (6.0 / 11.0));
         assert_eq!(
-            prefix_coverage_score("Story 幻想録", "Story"),
+            shared_core_prefix_score("Story 幻想録", "Story"),
             Some(0.84 + 0.14 * (5.0 / 11.0))
         );
-        assert_eq!(prefix_coverage_score("Story 幻想物語", "Story"), None);
+        assert_eq!(shared_core_prefix_score("Story 幻想物語", "Story"), None);
     }
 
     #[test]
@@ -742,31 +826,31 @@ mod tests {
     #[test]
     fn prefix_coverage_aligns_different_internal_spacing() {
         let primary = "裏教師～背徳の淫悦授業～ インモラルエディション";
-        let score = prefix_coverage_score(primary, "裏教師 ～背徳の淫悦授業～").unwrap();
+        let score = shared_core_prefix_score(primary, "裏教師 ～背徳の淫悦授業～").unwrap();
         assert_eq!(
             Some(score),
-            prefix_coverage_score(primary, "裏教師～背徳の淫悦授業～")
+            shared_core_prefix_score(primary, "裏教師～背徳の淫悦授業～")
         );
         assert_eq!(
-            prefix_coverage_score(
+            shared_core_prefix_score(
                 "裏教師～背徳の淫悦授業～追加内容",
                 "裏教師 ～背徳の淫悦授業～"
             ),
             None
         );
 
-        let score = prefix_coverage_score(
+        let score = shared_core_prefix_score(
             "牝教師 ～淫辱の教室～ 追加収録と 未公開資料の同梱版",
             "牝教師～淫辱の教室～",
         )
         .unwrap();
         assert!((0.84 + 0.14 * 0.38..0.84 + 0.14 * 0.45).contains(&score));
         assert_eq!(
-            prefix_coverage_score("ABCDEF 未公開資料の同梱版", "ABCDEF"),
+            shared_core_prefix_score("ABCDEF 未公開資料の同梱版", "ABCDEF"),
             None
         );
         assert_eq!(
-            prefix_coverage_score("幻想物語 未公開資料の同梱版", "幻想物語"),
+            shared_core_prefix_score("幻想物語 未公開資料の同梱版", "幻想物語"),
             None
         );
     }
@@ -783,7 +867,7 @@ mod tests {
             ),
             ("Long Title: Civil", "Long Title"),
         ] {
-            let score = prefix_coverage_score(primary, title).unwrap();
+            let score = shared_core_prefix_score(primary, title).unwrap();
             assert!((0.90..0.98).contains(&score), "{primary}: {score}");
         }
         for (primary, title) in [
@@ -803,29 +887,29 @@ mod tests {
             ("Title a very long unrelated suffix", "Title"),
             ("UKIE", "Yukie"),
         ] {
-            assert_eq!(prefix_coverage_score(primary, title), None, "{primary}");
+            assert_eq!(shared_core_prefix_score(primary, title), None, "{primary}");
         }
 
         let primary = "牝教師2 ～淫従の螺旋～ 任意後綴";
-        assert_eq!(prefix_coverage_score(primary, "牝教師"), None);
+        assert_eq!(shared_core_prefix_score(primary, "牝教師"), None);
         assert!(
-            prefix_coverage_score(primary, "牝教師2 ～淫従の螺旋～").unwrap()
-                > prefix_coverage_score(primary, "牝教師2 ～淫従の螺旋").unwrap_or_default()
+            shared_core_prefix_score(primary, "牝教師2 ～淫従の螺旋～").unwrap()
+                > shared_core_prefix_score(primary, "牝教師2 ～淫従の螺旋").unwrap_or_default()
         );
         let primary = "Long Official Title: Subtitle Unknown";
         assert!(
-            prefix_coverage_score(primary, "Long Official Title: Subtitle").unwrap()
-                > prefix_coverage_score(primary, "Long Official Title").unwrap()
+            shared_core_prefix_score(primary, "Long Official Title: Subtitle").unwrap()
+                > shared_core_prefix_score(primary, "Long Official Title").unwrap()
         );
 
-        let score = prefix_coverage_score("堕ちる人妻 Animation", "堕ちる人妻").unwrap();
+        let score = shared_core_prefix_score("堕ちる人妻 Animation", "堕ちる人妻").unwrap();
         assert!(score >= 0.90, "堕ちる人妻 Animation: {score}");
         assert_eq!(
-            prefix_coverage_score("堕ちる人妻 Complete Edition", "堕ちる人妻"),
+            shared_core_prefix_score("堕ちる人妻 Complete Edition", "堕ちる人妻"),
             None
         );
         assert_eq!(
-            prefix_coverage_score("恋する A Very Long Unrelated English Suffix", "恋する"),
+            shared_core_prefix_score("恋する A Very Long Unrelated English Suffix", "恋する"),
             None
         );
     }
@@ -899,10 +983,7 @@ mod tests {
             "ＤＩＳＣＩＰＬＩＮＥ：The Record of a Crusade",
             "Discipline【The Record of a Crusade】",
         ] {
-            assert_eq!(
-                candidate_subtitle_prefix_score("Discipline", name),
-                Some(0.90)
-            );
+            assert_eq!(shared_core_prefix_score("Discipline", name), Some(0.90));
         }
         for (query, name) in [
             ("Discipline", "Discipline LS"),
@@ -916,11 +997,96 @@ mod tests {
             ("Game", "Game: A Story"),
             ("物語", "物語：異聞"),
         ] {
-            assert_eq!(candidate_subtitle_prefix_score(query, name), None, "{name}");
+            assert_eq!(shared_core_prefix_score(query, name), None, "{name}");
         }
         assert_eq!(
-            candidate_subtitle_prefix_score("幻想録", "幻想録 ～異聞～"),
+            shared_core_prefix_score("幻想録", "幻想録 ～異聞～"),
             Some(0.90)
+        );
+        assert_eq!(
+            shared_core_prefix_score("幻想録", "幻想録「異聞」"),
+            Some(0.90)
+        );
+    }
+
+    #[test]
+    fn shared_prefix_scores_cross_subtitles() {
+        for (primary, candidate, expected) in [
+            (
+                "陰陽騎士トワコ Animation",
+                "陰陽騎士トワコ～蛇神の淫魔調教～",
+                0.76 + 0.10 * (14.0 / 23.0),
+            ),
+            ("Sekiro Repack", "Sekiro: Shadows Die Twice", 0.81),
+            ("Control Ultimate", "Control: Ultimate Edition", 0.86),
+        ] {
+            let score = shared_core_prefix_score(primary, candidate).unwrap();
+            assert!((score - expected).abs() < 1e-12, "{primary}: {score}");
+            let result = serde_json::from_value(json!({
+                "id": "v1", "title": "Localized title", "aliases": [candidate]
+            }))
+            .unwrap();
+            assert_eq!(
+                effective_score("Fallback", primary, &[], &result),
+                (score, false)
+            );
+        }
+    }
+
+    #[test]
+    fn shared_prefix_preserves_opening_delimiters_and_scores_tail_overlap() {
+        for delimiter in [":", " -", "～"] {
+            let primary = format!("Control{delimiter} Trials");
+            let candidate = format!("Control{delimiter} Shadows");
+            assert_eq!(shared_core_prefix_score(&primary, &candidate), Some(0.81));
+        }
+
+        let primary = "陰陽騎士トワコ FanDisc";
+        let score = shared_core_prefix_score(primary, "陰陽騎士トワコ～FanDisc～").unwrap();
+        let unrelated =
+            shared_core_prefix_score(primary, "陰陽騎士トワコ～蛇神の淫魔調教～").unwrap();
+        assert!((score - unrelated - 0.08).abs() < 1e-12);
+        assert_eq!(
+            tail_overlap(
+                "ＥＤＩＴＩＯＮ edition 22東京都 猫 A",
+                "edition 東京犬 猫 B 22"
+            ),
+            0.8
+        );
+        assert_eq!(tail_overlap("A : -", "A : -"), 0.0);
+    }
+
+    #[test]
+    fn shared_prefix_rejects_short_cross_titles_and_sequel_numbers_on_either_side() {
+        for (primary, candidate) in [
+            ("Story A", "Story: The Beginning"),
+            ("幻想録 未知", "幻想録：異聞"),
+            ("Long Title: 2 Extra", "Long Title: Subtitle"),
+            ("Long Title: Extra", "Long Title: (Ⅳ) Subtitle"),
+            ("Long Title II Extra", "Long Title: 3 Subtitle"),
+            ("Long Title Extra", "Long Title Subtitle"),
+            ("Long Title Extra", "Long Title: -"),
+        ] {
+            assert_eq!(
+                shared_core_prefix_score(primary, candidate),
+                None,
+                "{primary} / {candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_prefix_aligns_full_lowercase_expansions() {
+        assert_eq!(shared_core_prefix_score("ＳＥＫＩ ＲＯ", "Sekiro"), None);
+        assert_eq!(match_score("ＳＥＫＩ ＲＯ", "Sekiro"), 1.0);
+        assert!(shared_core_prefix_score("Long Titlİ Extra", "Long Titli\u{307}").is_some());
+        assert_eq!(
+            shared_core_prefix_score("Long Titlİ Extra", "Long Titli"),
+            None
+        );
+        assert_eq!(
+            shared_core_prefix_score("Long Titli", "Long Titlİ: Extra"),
+            None
         );
     }
 
