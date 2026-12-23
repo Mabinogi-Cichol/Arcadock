@@ -401,6 +401,15 @@ fn image_extension(body: &[u8]) -> Option<&'static str> {
         Some("jpg")
     } else if body.starts_with(b"RIFF") && body.get(8..12) == Some(b"WEBP") {
         Some("webp")
+    } else if body.starts_with(b"\x00\x00\x01\x00") {
+        Some("ico")
+    } else if body.starts_with(b"GIF87a") || body.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if body
+        .get(4..12)
+        .is_some_and(|brand| brand == b"ftypavif" || brand == b"ftypavis")
+    {
+        Some("avif")
     } else {
         None
     }
@@ -499,6 +508,12 @@ mod tests {
         assert_eq!(image_extension(b"\x89PNG\r\n\x1a\n"), Some("png"));
         assert_eq!(image_extension(b"\xff\xd8\xff"), Some("jpg"));
         assert_eq!(image_extension(b"RIFF\0\0\0\0WEBP"), Some("webp"));
+        assert_eq!(image_extension(b"\0\0\x01\0\x01\0"), Some("ico"));
+        assert_eq!(image_extension(b"GIF87a"), Some("gif"));
+        assert_eq!(image_extension(b"GIF89a"), Some("gif"));
+        assert_eq!(image_extension(b"\0\0\0\x18ftypavif"), Some("avif"));
+        assert_eq!(image_extension(b"\0\0\0\x18ftypavis"), Some("avif"));
+        assert_eq!(image_extension(b"\0\0\0\x18ftypheic"), None);
         assert_eq!(image_extension(b"RIFF\0\0\0\0WAVE"), None);
         assert_eq!(image_extension(b"RIFF"), None);
     }

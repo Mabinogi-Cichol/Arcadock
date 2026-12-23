@@ -11,7 +11,9 @@ use rusqlite::{params, Connection, OptionalExtension, Params, Row, TransactionBe
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::auth::{SessionRecord, UserRecord, UserRole};
-use crate::catalog::{LaunchConfig, ScanError, SourceKind, SteamConfig};
+use crate::catalog::{
+    GameMetadataFields, LaunchConfig, ScanError, SourceKind, SteamConfig, SteamMetadata,
+};
 use crate::config::{generate_library_slug, normalize_language, LibraryConfig, SystemSettings};
 use crate::plugin::settings::{NetworkSettings, PluginSettingsEntry};
 
@@ -226,7 +228,30 @@ pub struct StoredGameMetadata {
     pub summary: Option<String>,
     pub launch: LaunchConfig,
     pub steam: SteamConfig,
+    pub tags: Vec<String>,
+    pub details: GameMetadataFields,
     pub external_ids: BTreeMap<String, String>,
+}
+
+// Keep the schema v2 JSON column readable by older versions.
+#[derive(Deserialize, Serialize)]
+struct GameMetadataJson {
+    #[serde(flatten)]
+    steam: SteamMetadata,
+    #[serde(default)]
+    details: GameMetadataFields,
+}
+
+impl StoredGameMetadata {
+    fn encode_steam_json(&self) -> rusqlite::Result<String> {
+        encode_json(&GameMetadataJson {
+            steam: SteamMetadata {
+                config: self.steam.clone(),
+                tags: self.tags.clone(),
+            },
+            details: self.details.clone(),
+        })
+    }
 }
 
 pub struct StoredNetworkSettings {
@@ -525,7 +550,7 @@ impl Db {
                     game.size_bytes,
                     game.file_count,
                     encode_json(&metadata.launch)?,
-                    encode_json(&metadata.steam)?,
+                    metadata.encode_steam_json()?,
                     encode_json(&metadata.external_ids)?,
                     game.updated_at
                 ])?;
@@ -551,7 +576,7 @@ impl Db {
                  launch_json = ?7, steam_json = ?8, external_ids_json = ?9, updated_at = ?10
              WHERE id = ?1 AND library_id = ?11",
             params![id, metadata.has_metadata, metadata.title, metadata.sort_title, metadata.version,
-                metadata.summary, encode_json(&metadata.launch)?, encode_json(&metadata.steam)?,
+                metadata.summary, encode_json(&metadata.launch)?, metadata.encode_steam_json()?,
                 encode_json(&metadata.external_ids)?, updated_at, library_id],
         )?;
         if changed == 0 {
@@ -1146,6 +1171,7 @@ fn read_game(row: &Row<'_>) -> rusqlite::Result<StoredGame> {
         "directory" => SourceKind::Directory,
         value => return Err(invalid_text_value(6, "source_kind", value)),
     };
+    let metadata: GameMetadataJson = decode_json(row, 15)?;
     Ok(StoredGame {
         id: row.get(0)?,
         library_id: row.get(1)?,
@@ -1163,7 +1189,9 @@ fn read_game(row: &Row<'_>) -> rusqlite::Result<StoredGame> {
             version: row.get(10)?,
             summary: row.get(11)?,
             launch: decode_json(row, 14)?,
-            steam: decode_json(row, 15)?,
+            steam: metadata.steam.config,
+            tags: metadata.steam.tags,
+            details: metadata.details,
             external_ids: decode_json(row, 16)?,
         },
         updated_at: row.get(17)?,
@@ -1304,10 +1332,9 @@ mod tests {
                     args: "-windowed".into(),
                     working_dir: ".".into(),
                 },
-                steam: SteamConfig {
-                    tags: vec!["冒险".into()],
-                    ..Default::default()
-                },
+                tags: vec!["冒险".into()],
+                details: GameMetadataFields::default(),
+                steam: SteamConfig::default(),
                 external_ids: BTreeMap::from([("steam".into(), "123456".into())]),
             },
             updated_at: CREATED.into(),
@@ -1581,6 +1608,47 @@ mod tests {
     }
 
     #[test]
+    fn schema_v2_steam_json_round_trips_legacy_tags() {
+        let (_temp, db) = open_db();
+        db.insert_library(&library("a"), CREATED).unwrap();
+        let games = [game("game-a", "a")];
+        db.replace_library_scan("a", &stats(&games, &[]), &games, &[], CREATED)
+            .unwrap();
+        let legacy = json!({
+            "tags": ["冒险", " Deck ", "冒险"],
+            "proton": {"tool": "GE", "env": {"LANG": "ja_JP.UTF-8"}, "launch_options": "%command%"},
+        });
+        db.lock()
+            .unwrap()
+            .execute("UPDATE games SET steam_json = ?1", [legacy.to_string()])
+            .unwrap();
+
+        let mut stored = db.list_games(Some("a")).unwrap().remove(0);
+        assert_eq!(json!(stored.metadata.tags), legacy["tags"]);
+        assert_eq!(json!(stored.metadata.steam.proton), legacy["proton"]);
+        stored.metadata.details.original_title = Some("原題".into());
+        db.update_game_metadata("a", "game-a", &stored.metadata, &[], UPDATED)
+            .unwrap();
+        assert_eq!(
+            db.list_games(Some("a")).unwrap()[0].metadata,
+            stored.metadata
+        );
+        let connection = db.lock().unwrap();
+        let wire: String = connection
+            .query_row("SELECT steam_json FROM games", [], |row| row.get(0))
+            .unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(wire["tags"], legacy["tags"]);
+        assert_eq!(wire["proton"], legacy["proton"]);
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
     fn catalog_reads_replaces_updates_and_cascades_per_library() {
         let (_temp, db) = open_db();
         let mut library_a = library("a");
@@ -1637,6 +1705,7 @@ mod tests {
         expected.metadata.version = None;
         expected.metadata.launch = LaunchConfig::default();
         expected.metadata.steam = SteamConfig::default();
+        expected.metadata.tags.clear();
         expected.metadata.external_ids.clear();
         expected.updated_at = UPDATED.into();
         db.update_game_metadata("a", "game-a", &expected.metadata, &[], UPDATED)

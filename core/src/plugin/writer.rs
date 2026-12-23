@@ -36,6 +36,16 @@ fn merge_meta(
         ("sort_title", &mut local.sort_title, incoming.sort_title),
         ("summary", &mut local.summary, incoming.summary),
         ("version", &mut local.version, incoming.version),
+        (
+            "release_date",
+            &mut local.details.release_date,
+            incoming.details.release_date,
+        ),
+        (
+            "original_title",
+            &mut local.details.original_title,
+            incoming.details.original_title,
+        ),
     ] {
         if let Some(source) = source.filter(|value| !value.trim().is_empty()) {
             if (replace
@@ -49,17 +59,32 @@ fn merge_meta(
             }
         }
     }
-    let tags: Vec<_> = incoming
-        .tags
-        .into_iter()
-        .filter(|tag| !tag.trim().is_empty())
-        .collect();
-    if !tags.is_empty()
-        && (replace || local.steam.tags.iter().all(|tag| tag.trim().is_empty()))
-        && local.steam.tags != tags
-    {
-        local.steam.tags = tags;
-        updated.push("steam.tags".into());
+    local.promote_tags();
+    let tags = local.tags.as_mut().unwrap();
+    for (name, target, source) in [
+        ("steam.tags", tags, incoming.tags),
+        (
+            "developers",
+            &mut local.details.developers,
+            incoming.details.developers,
+        ),
+        (
+            "publishers",
+            &mut local.details.publishers,
+            incoming.details.publishers,
+        ),
+    ] {
+        let source: Vec<_> = source
+            .into_iter()
+            .filter(|value| !value.trim().is_empty())
+            .collect();
+        if !source.is_empty()
+            && (replace || target.iter().all(|value| value.trim().is_empty()))
+            && *target != source
+        {
+            *target = source;
+            updated.push(name.into());
+        }
     }
     let id_count = local.external_ids.len();
     if replace {
@@ -276,10 +301,16 @@ pub(super) async fn merge_and_write_meta(
             mode,
             &mut updated_fields,
         );
-        if create_meta || !updated_fields.is_empty() {
+        let migrate_tags = document["tags"].is_null() != document["steam"]["tags"].is_null();
+        let write_tags = migrate_tags || updated_fields.iter().any(|field| field == "steam.tags");
+        if create_meta || !updated_fields.is_empty() || migrate_tags {
             // Patch only scraper-owned fields, retaining the original local configuration verbatim as JSON values.
             let mut merged = serde_json::to_value(local)?;
-            for field in &updated_fields {
+            if write_tags {
+                document["tags"] = merged["tags"].take();
+                document["steam"]["tags"] = document["tags"].clone();
+            }
+            for field in updated_fields.iter().filter(|field| *field != "steam.tags") {
                 if let Some((section, key)) = field.split_once('.') {
                     document[section][key] = merged[section][key].take();
                 } else {
@@ -369,7 +400,8 @@ mod tests {
     fn payload(version: &str) -> ScrapePayload {
         serde_json::from_value(json!({
             "external_id":"20",
-            "metadata":{"title":"Source title","sort_title":"Source sort","summary":"New summary","tags":["New tag"],"version":version},
+            "metadata":{"title":"Source title","sort_title":"Source sort","summary":"New summary","tags":["New tag"],"version":version,
+                "developers":["Studio"],"publishers":["Publisher"],"release_date":"2020-01-02","original_title":"原題"},
             "assets":{
                 "cover_p":["https://example.org/corrupt","https://example.org/jpg"],
                 "hero":"https://example.org/fail"
@@ -443,15 +475,31 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(fill.updated_fields, ["sort_title", "summary"]);
+        assert_eq!(
+            fill.updated_fields,
+            [
+                "sort_title",
+                "summary",
+                "release_date",
+                "original_title",
+                "developers",
+                "publishers",
+            ]
+        );
         assert!(fill.updated_assets.is_empty());
         assert_eq!(fill.game.title, "Local title");
         assert_eq!(fill.game.version.as_deref(), Some("1.2"));
-        assert_eq!(fill.game.steam.tags, ["Local tag"]);
+        assert_eq!(fill.game.tags, ["Local tag"]);
         assert_eq!(fill.game.external_ids["steam"], "10");
         assert_eq!(fill.game.external_ids["vndb"], "v17");
         let disk: serde_json::Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
         assert_eq!(disk["external_ids"], json!({"steam":"10","vndb":"v17"}));
+        assert_eq!(disk["tags"], json!(["Local tag"]));
+        assert_eq!(disk["steam"]["tags"], disk["tags"]);
+        assert_eq!(disk["developers"], json!(["Studio"]));
+        assert_eq!(disk["publishers"], json!(["Publisher"]));
+        assert_eq!(disk["release_date"], "2020-01-02");
+        assert_eq!(disk["original_title"], "原題");
         assert_eq!(fs::read(assets.join("cover_p.png")).unwrap(), b"old cover");
 
         let replace = merge_and_write_meta(
@@ -468,7 +516,7 @@ mod tests {
         assert_eq!(replace.warnings.len(), 1);
         assert_eq!(replace.game.title, "Source title");
         assert_eq!(replace.game.version.as_deref(), Some("1.2"));
-        assert_eq!(replace.game.steam.tags, ["New tag"]);
+        assert_eq!(replace.game.tags, ["New tag"]);
         assert_eq!(replace.game.launch, fill.game.launch);
         assert_eq!(replace.game.steam.proton, fill.game.steam.proton);
         assert_eq!(replace.game.external_ids["steam"], "20");
@@ -476,6 +524,8 @@ mod tests {
         assert!(replace.updated_fields.contains(&"external_ids".into()));
         let disk: serde_json::Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
         assert_eq!(disk["external_ids"], json!({"steam":"20"}));
+        assert_eq!(disk["tags"], json!(["New tag"]));
+        assert_eq!(disk["steam"]["tags"], disk["tags"]);
         assert!(!assets.join("cover_p.png").exists());
         assert_eq!(
             fs::read(assets.join("cover_p.jpg")).unwrap(),

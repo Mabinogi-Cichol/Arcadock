@@ -6,6 +6,7 @@ description = "使用 VNDB 获取视觉小说元数据、封面与截图。"
 author = "Arcadock"
 capabilities = ["metadata", "artwork"]
 external_id_key = "vndb"
+id_patterns = [{ prefix = "v", include_prefix = true }]
 allowed_hosts = ["api.vndb.org", "t.vndb.org"]
 
 [[settings]]

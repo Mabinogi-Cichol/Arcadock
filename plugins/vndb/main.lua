@@ -58,6 +58,15 @@ local function allowed_image(ctx, image)
     and type(image.violence) == "number" and image.violence <= tonumber(ctx.settings.max_violence_level)
 end
 
+local function developer_names(row)
+  local names, seen = {}, {}
+  for _, developer in ipairs(row.developers or {}) do
+    add_name(names, seen, developer.name)
+    add_name(names, seen, developer.original)
+  end
+  return #names > 0 and names or nil
+end
+
 function M.search(ctx, term)
   local id = term:lower():match("^v%d+$") or normalized_id(ctx.external_ids.vndb)
   local filter = id and { "id", "=", id } or { "search", "=", term }
@@ -67,14 +76,10 @@ function M.search(ctx, term)
     local released = nonempty(row.released)
     local year = released and released:match("^%d%d%d%d")
     local original = nonempty(row.alttitle) or row.title
-    local developers, seen_developers = {}, {}
-    for _, developer in ipairs(row.developers or {}) do
-      add_name(developers, seen_developers, developer.name)
-      add_name(developers, seen_developers, developer.original)
-    end
+    local developers = developer_names(row)
     local subtitle = {}
     if year then subtitle[#subtitle + 1] = year end
-    if developers[1] then subtitle[#subtitle + 1] = developers[1] end
+    if developers then subtitle[#subtitle + 1] = developers[1] end
     if original ~= title then subtitle[#subtitle + 1] = original end
     local aliases, seen = {}, {}
     add_name(aliases, seen, row.title)
@@ -82,7 +87,7 @@ function M.search(ctx, term)
     for _, entry in ipairs(row.titles or {}) do add_name(aliases, seen, entry.title) end
     results[#results + 1] = {
       id = row.id, title = title, aliases = aliases, year = year,
-      developers = #developers > 0 and developers or nil,
+      developers = developers,
       subtitle = #subtitle > 0 and table.concat(subtitle, " · ") or nil,
       thumb_url = allowed_image(ctx, row.image) and row.image.url or nil,
       confidence = id and 1 or nil,
@@ -158,6 +163,9 @@ function M.fetch(ctx, req)
       title = localized_title(row, ctx),
       summary = clean_summary(row.description),
       tags = filtered_tags(ctx, row),
+      developers = developer_names(row),
+      release_date = nonempty(row.released),
+      original_title = nonempty(row.alttitle) or nonempty(row.title),
     },
     assets = req.want_artwork and artwork(ctx, req, row) or nil,
   }

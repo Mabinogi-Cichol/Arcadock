@@ -11,6 +11,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use super::http::{HttpOptions, PluginHttpClient};
 use super::manifest::{PluginManifest, PluginSettingType};
 use super::settings::NetworkSettings;
+use crate::catalog::GameMetadataFields;
 
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const HOOK_TIMEOUT: Duration = Duration::from_secs(45);
@@ -75,6 +76,8 @@ pub struct ScrapeMetadata {
     #[serde(default)]
     pub tags: Vec<String>,
     pub version: Option<String>,
+    #[serde(flatten)]
+    pub details: GameMetadataFields,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

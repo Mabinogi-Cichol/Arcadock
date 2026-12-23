@@ -27,8 +27,9 @@ use crate::auth::{
 };
 use crate::catalog::{self, AssetSlot, Catalog, GameRecord, LibrarySnapshot, RawMetaFile};
 use crate::config::{
-    normalize_language, validate_scan_config, validate_scraper_config, AppConfig, ConfigError,
-    LibraryConfig, ScanConfig, ScrapeMode, ScraperConfig, SystemSettings,
+    self, normalize_fallback_language, normalize_language, validate_scan_config,
+    validate_scraper_config, AppConfig, ConfigError, LibraryConfig, ScanConfig, ScrapeMode,
+    ScraperConfig, SystemSettings,
 };
 use crate::db::{Db, DbError, LibraryScanStats};
 use crate::distribution::{self, DistributionError, ZipLimits};
@@ -374,6 +375,12 @@ impl AppState {
     }
 }
 
+const SCAN_PREVIEW_SLUG: &str = "scan-preview";
+
+pub(crate) fn reserved_library_slug(slug: &str) -> bool {
+    slug == SCAN_PREVIEW_SLUG
+}
+
 pub fn api_router(state: AppState) -> Router {
     let public_routes = Router::new()
         .route("/api/v1/health", get(health))
@@ -383,6 +390,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/v1/auth/logout", post(auth_logout));
 
     let authed_routes = Router::new()
+        .route("/api/v1/meta", get(api_meta))
         .route("/api/v1/auth/me", get(auth_me))
         .route("/api/v1/auth/preferences", put(auth_update_preferences))
         .route("/api/v1/auth/password", put(auth_change_password))
@@ -409,7 +417,10 @@ pub fn api_router(state: AppState) -> Router {
             "/api/v1/admin/libraries",
             get(admin_libraries).post(create_library),
         )
-        .route("/api/v1/admin/libraries/scan-preview", post(scan_preview))
+        .route(
+            &format!("/api/v1/admin/libraries/{SCAN_PREVIEW_SLUG}"),
+            post(scan_preview),
+        )
         .route(
             "/api/v1/admin/libraries/{id}",
             get(admin_get_library)
@@ -1274,11 +1285,7 @@ async fn list_games(
                     search.as_ref().is_none_or(|q| {
                         game.title.to_lowercase().contains(q)
                             || game.folder_name.to_lowercase().contains(q)
-                            || game
-                                .steam
-                                .tags
-                                .iter()
-                                .any(|tag| tag.to_lowercase().contains(q))
+                            || game.tags.iter().any(|tag| tag.to_lowercase().contains(q))
                     })
                 })
                 .map(|game| {
@@ -1292,7 +1299,7 @@ async fn list_games(
                         "size_bytes": game.size_bytes,
                         "file_count": game.file_count,
                         "has_metadata": game.has_metadata,
-                        "tags": game.steam.tags,
+                        "tags": game.tags,
                         "assets": asset_urls(game),
                     })
                 })
@@ -1384,7 +1391,7 @@ fn game_details(game: &GameRecord) -> Value {
         "file_count": game.file_count,
         "download_url": format!("/api/v1/games/{}/download", game.id),
         "launch": game.launch,
-        "steam": game.steam,
+        "steam": {"tags": game.tags, "proton": game.steam.proton},
         "external_ids": game.external_ids,
         "assets": asset_urls(game),
     })
@@ -1609,6 +1616,14 @@ async fn admin_overview(State(state): State<AppState>) -> Response {
     json_response(body)
 }
 
+async fn api_meta(State(state): State<AppState>) -> Response {
+    json_response(json!({
+        "languages": config::metadata_languages().collect::<Vec<_>>(),
+        "default_plugins": config::DEFAULT_SCRAPER_PROVIDERS,
+        "plugins": state.scraper.plugin_capabilities(),
+    }))
+}
+
 async fn admin_get_settings(State(state): State<AppState>) -> Result<Response, ApiError> {
     let settings = tokio::task::spawn_blocking(move || state.db.system_settings())
         .await
@@ -1624,13 +1639,9 @@ async fn admin_update_settings(
         payload.map_err(|_| ApiError::BadRequest("invalid system settings payload"))?;
     let language = normalize_language(&request.metadata_language)
         .ok_or(ApiError::BadRequest("unsupported metadata_language"))?;
-    let fallback = if request.metadata_fallback_language.is_empty() {
-        ""
-    } else {
-        normalize_language(&request.metadata_fallback_language).ok_or(ApiError::BadRequest(
-            "unsupported metadata_fallback_language",
-        ))?
-    };
+    let fallback = normalize_fallback_language(&request.metadata_fallback_language).ok_or(
+        ApiError::BadRequest("unsupported metadata_fallback_language"),
+    )?;
     tokio::task::spawn_blocking(move || {
         let settings = SystemSettings {
             metadata_language: language.into(),
@@ -2560,7 +2571,7 @@ async fn put_meta(
         .as_object_mut()
         .ok_or(ApiError::InvalidMeta)?
         .insert("schema_version".into(), json!(1));
-    let metadata: RawMetaFile =
+    let mut metadata: RawMetaFile =
         serde_json::from_value(payload).map_err(|_| ApiError::InvalidMeta)?;
     if metadata
         .launch
@@ -2571,6 +2582,7 @@ async fn put_meta(
     {
         return Err(ApiError::InvalidMeta);
     }
+    metadata.steam.tags = metadata.promote_tags().clone();
     let content = serde_json::to_vec_pretty(&metadata).map_err(|_| ApiError::Internal)?;
     edit_game(
         state,
@@ -5754,6 +5766,58 @@ mod tests {
             after
         );
         assert_eq!(fs::read_dir(images).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn metadata_api_reports_authoritative_languages_and_plugins() {
+        let fixture = AdminFixture::new();
+        let state = fixture.state(true, false);
+        state.scraper.reload().await.unwrap();
+        let router = crate::build_app(state);
+        let url = "/api/v1/meta";
+        let body = json_body(
+            get_with_auth(router.clone(), url, TOKEN).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(
+            body["languages"],
+            json!(config::metadata_languages().collect::<Vec<_>>())
+        );
+        assert_eq!(
+            body["default_plugins"],
+            json!(config::DEFAULT_SCRAPER_PROVIDERS)
+        );
+        let plugins = body["plugins"].as_array().unwrap();
+        let steam = plugins
+            .iter()
+            .find(|plugin| plugin["id"] == "steam")
+            .unwrap();
+        assert_eq!(
+            *steam,
+            json!({
+                "id": "steam",
+                "name": "Steam",
+                "enabled": true,
+                "capabilities": ["metadata", "artwork"],
+                "external_id_key": "steam",
+                "id_patterns": [{"prefix": "appid", "separators": [":", "="], "include_prefix": false}],
+            })
+        );
+        let vndb = plugins
+            .iter()
+            .find(|plugin| plugin["id"] == "vndb")
+            .unwrap();
+        assert_eq!(
+            vndb["id_patterns"],
+            json!([{"prefix": "v", "include_prefix": true}])
+        );
+        assert_eq!(
+            admin_request(router, "PUT", url, Some(TOKEN), "{}")
+                .await
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
     }
 
     #[tokio::test]

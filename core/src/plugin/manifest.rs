@@ -15,9 +15,21 @@ pub struct PluginManifest {
     pub author: Option<String>,
     pub capabilities: Vec<PluginCapability>,
     pub external_id_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub id_patterns: Vec<IdPattern>,
     pub allowed_hosts: Vec<String>,
     #[serde(default)]
     pub settings: Vec<PluginSettingSchema>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdPattern {
+    prefix: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    separators: Vec<char>,
+    #[serde(default)]
+    include_prefix: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -88,6 +100,17 @@ impl PluginManifest {
         {
             return Err("allowed_hosts must contain valid domain patterns".into());
         }
+        if manifest.id_patterns.iter().any(|pattern| {
+            pattern.prefix.is_empty()
+                || !pattern.prefix.bytes().all(|b| b.is_ascii_alphanumeric())
+                || pattern
+                    .separators
+                    .iter()
+                    .any(|ch| !ch.is_ascii_punctuation())
+                || (pattern.include_prefix && !pattern.separators.is_empty())
+        }) {
+            return Err("id_patterns require an ASCII alphanumeric prefix and optional punctuation separators; include_prefix requires no separators".into());
+        }
         let mut keys = HashSet::new();
         for setting in &manifest.settings {
             if setting.key.trim().is_empty() || !keys.insert(&setting.key) {
@@ -105,6 +128,37 @@ impl PluginManifest {
             }
         }
         Ok(manifest)
+    }
+
+    // A pattern matches a case-insensitive prefix followed by ASCII digits.
+    // With separators, whitespace around the separator is allowed.
+    pub(super) fn explicit_id<'a>(&self, query: &'a str) -> Option<&'a str> {
+        let query = query.trim();
+        self.id_patterns.iter().find_map(|pattern| {
+            let (prefix, rest) = if pattern.separators.is_empty() {
+                (
+                    query.get(..pattern.prefix.len())?,
+                    query.get(pattern.prefix.len()..)?,
+                )
+            } else {
+                let (prefix, digits) = query.split_once(pattern.separators.as_slice())?;
+                (prefix.trim_end(), digits.trim_start())
+            };
+            (prefix.eq_ignore_ascii_case(&pattern.prefix)
+                && !rest.is_empty()
+                && rest.bytes().all(|byte| byte.is_ascii_digit()))
+            .then_some(if pattern.include_prefix { query } else { rest })
+        })
+    }
+
+    pub(super) fn match_queries<'a>(
+        &self,
+        queries: &'a [String],
+    ) -> Vec<(&'a str, Option<&'a str>)> {
+        queries
+            .iter()
+            .map(|query| (query.as_str(), self.explicit_id(query)))
+            .collect()
     }
 }
 

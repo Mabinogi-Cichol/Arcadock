@@ -348,7 +348,15 @@ fn hash_game(digest: &mut Sha256, game: &GameRecord) {
             &game.external_ids,
         ),
     );
-    hash_json(digest, &(&game.category_path, &game.components));
+    hash_json(
+        digest,
+        &(
+            &game.category_path,
+            &game.components,
+            &game.tags,
+            &game.details,
+        ),
+    );
     digest.update(game.asset_digest);
     hash_json(digest, &game.root_path.as_os_str().as_encoded_bytes());
     for component in &game.components {
@@ -416,7 +424,7 @@ pub enum AssetSlot {
 }
 
 impl AssetSlot {
-    pub const EXTENSIONS: [&str; 4] = ["png", "webp", "jpg", "jpeg"];
+    pub const EXTENSIONS: [&str; 7] = ["png", "webp", "jpg", "jpeg", "ico", "gif", "avif"];
     pub const ALL: [Self; 5] = [
         Self::CoverP,
         Self::CoverWide,
@@ -458,6 +466,8 @@ pub struct GameRecord {
     pub file_count: u64,
     pub launch: LaunchConfig,
     pub steam: SteamConfig,
+    pub tags: Vec<String>,
+    pub details: GameMetadataFields,
     pub external_ids: BTreeMap<String, String>,
     pub assets: BTreeMap<AssetSlot, PathBuf>,
     asset_digest: [u8; 32],
@@ -505,8 +515,28 @@ pub struct LaunchConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SteamConfig {
-    pub tags: Vec<String>,
     pub proton: ProtonConfig,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct SteamMetadata {
+    #[serde(flatten)]
+    pub(crate) config: SteamConfig,
+    pub(crate) tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct GameMetadataFields {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub developers: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub publishers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_title: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -536,9 +566,20 @@ pub(crate) struct RawMetaFile {
     #[serde(default)]
     pub launch: LaunchConfig,
     #[serde(default)]
-    pub(crate) steam: SteamConfig,
+    pub(crate) steam: SteamMetadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) tags: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub(crate) details: GameMetadataFields,
     #[serde(default)]
     pub(crate) external_ids: BTreeMap<String, String>,
+}
+
+impl RawMetaFile {
+    pub(crate) fn promote_tags(&mut self) -> &mut Vec<String> {
+        self.tags
+            .get_or_insert_with(|| std::mem::take(&mut self.steam.tags))
+    }
 }
 
 pub fn normalize_path(path: &Path) -> String {
@@ -1325,6 +1366,8 @@ pub fn from_storage(
                 summary: stored.metadata.summary,
                 launch: stored.metadata.launch,
                 steam: stored.metadata.steam,
+                tags: stored.metadata.tags,
+                details: stored.metadata.details,
                 external_ids: stored.metadata.external_ids,
                 assets: BTreeMap::new(),
                 asset_digest: [0; 32],
@@ -1390,6 +1433,8 @@ impl GameRecord {
             summary: self.summary.clone(),
             launch: self.launch.clone(),
             steam: self.steam.clone(),
+            tags: self.tags.clone(),
+            details: self.details.clone(),
             external_ids: self.external_ids.clone(),
         }
     }
@@ -1509,6 +1554,8 @@ fn scan_game(
         summary: None,
         launch: LaunchConfig::default(),
         steam: SteamConfig::default(),
+        tags: Vec::new(),
+        details: GameMetadataFields::default(),
         external_ids: BTreeMap::new(),
         assets: BTreeMap::new(),
         asset_digest: [0; 32],
@@ -1530,7 +1577,7 @@ pub fn read_game_meta(game: &mut GameRecord, data_dir: &Path, scan_errors: &mut 
         None
     });
     let has_metadata = metadata.is_some();
-    let mut metadata = metadata.unwrap_or_default();
+    let metadata = metadata.unwrap_or_default();
     let title = metadata
         .title
         .filter(|title| !title.trim().is_empty())
@@ -1539,9 +1586,9 @@ pub fn read_game_meta(game: &mut GameRecord, data_dir: &Path, scan_errors: &mut 
         .sort_title
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| title.clone());
-    metadata.steam.tags = metadata
-        .steam
+    game.tags = metadata
         .tags
+        .unwrap_or(metadata.steam.tags)
         .iter()
         .map(|tag| tag.trim())
         .filter(|tag| !tag.is_empty())
@@ -1554,7 +1601,8 @@ pub fn read_game_meta(game: &mut GameRecord, data_dir: &Path, scan_errors: &mut 
     game.version = metadata.version;
     game.summary = metadata.summary;
     game.launch = metadata.launch;
-    game.steam = metadata.steam;
+    game.steam = metadata.steam.config;
+    game.details = metadata.details;
     game.external_ids = metadata.external_ids;
     read_game_assets(game, data_dir);
 }
@@ -2432,7 +2480,7 @@ mod tests {
         assert_eq!(game.launch.exe.as_deref(), Some("bin/Game.exe"));
         assert_eq!(game.launch.args, "--test");
         assert_eq!(game.launch.working_dir, "bin");
-        assert_eq!(game.steam.tags, ["Action", "Deck"]);
+        assert_eq!(game.tags, ["Action", "Deck"]);
         assert_eq!(
             game.steam.proton.tool.as_deref(),
             Some("proton_experimental")

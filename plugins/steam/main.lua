@@ -190,7 +190,17 @@ function M.fetch(ctx, req)
     end
   end
   if summary then summary = arcadock.html.strip_tags(summary) end
-  local result = { external_id = req.id, metadata = { title = nonempty(data.name), summary = summary, tags = tags } }
+  local result = {
+    external_id = req.id,
+    metadata = {
+      title = nonempty(data.name),
+      summary = summary,
+      tags = tags,
+      developers = type(data.developers) == "table" and #data.developers > 0 and data.developers or nil,
+      publishers = type(data.publishers) == "table" and #data.publishers > 0 and data.publishers or nil,
+      release_date = type(data.release_date) == "table" and nonempty(data.release_date.date) or nil,
+    },
+  }
   if req.want_artwork then
     local slots, assets = {}, steam_artwork(data, req.id)
     for _, slot in ipairs(req.slots) do slots[slot] = true end

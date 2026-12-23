@@ -173,29 +173,49 @@ impl LibraryConfig {
 pub const DEFAULT_METADATA_LANGUAGE: &str = "zh-Hans";
 pub const DEFAULT_METADATA_FALLBACK_LANGUAGE: &str = "en";
 
+const METADATA_LANGUAGES: &[(&str, &[&str])] = &[
+    ("zh-Hans", &["schinese", "zh-cn"]),
+    ("zh-Hant", &["tchinese", "zh-tw", "zh-hk"]),
+    ("en", &["english"]),
+    ("ja", &["japanese"]),
+    ("ko", &["koreana", "korean"]),
+    ("de", &["german"]),
+    ("fr", &["french"]),
+    ("es", &["spanish"]),
+    ("es-419", &["latam"]),
+    ("ru", &["russian"]),
+    ("pt-BR", &["brazilian"]),
+    ("pt", &["portuguese"]),
+    ("it", &["italian"]),
+    ("pl", &["polish"]),
+    ("tr", &["turkish"]),
+    ("nl", &["dutch"]),
+    ("uk", &["ukrainian"]),
+    ("th", &["thai"]),
+    ("vi", &["vietnamese"]),
+    ("id", &["indonesian"]),
+];
+
+pub(crate) fn metadata_languages() -> impl Iterator<Item = &'static str> {
+    METADATA_LANGUAGES.iter().map(|&(language, _)| language)
+}
+
 pub fn normalize_language(value: &str) -> Option<&'static str> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "zh-hans" | "schinese" | "zh-cn" => Some("zh-Hans"),
-        "zh-hant" | "tchinese" | "zh-tw" | "zh-hk" => Some("zh-Hant"),
-        "en" | "english" => Some("en"),
-        "ja" | "japanese" => Some("ja"),
-        "ko" | "koreana" | "korean" => Some("ko"),
-        "de" | "german" => Some("de"),
-        "fr" | "french" => Some("fr"),
-        "es" | "spanish" => Some("es"),
-        "es-419" | "latam" => Some("es-419"),
-        "ru" | "russian" => Some("ru"),
-        "pt-br" | "brazilian" => Some("pt-BR"),
-        "pt" | "portuguese" => Some("pt"),
-        "it" | "italian" => Some("it"),
-        "pl" | "polish" => Some("pl"),
-        "tr" | "turkish" => Some("tr"),
-        "nl" | "dutch" => Some("nl"),
-        "uk" | "ukrainian" => Some("uk"),
-        "th" | "thai" => Some("th"),
-        "vi" | "vietnamese" => Some("vi"),
-        "id" | "indonesian" => Some("id"),
-        _ => None,
+    let value = value.trim();
+    METADATA_LANGUAGES.iter().find_map(|&(language, aliases)| {
+        (language.eq_ignore_ascii_case(value)
+            || aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(value)))
+        .then_some(language)
+    })
+}
+
+pub(crate) fn normalize_fallback_language(value: &str) -> Option<&'static str> {
+    if value.is_empty() {
+        Some("")
+    } else {
+        normalize_language(value)
     }
 }
 
@@ -242,11 +262,16 @@ fn deserialize_metadata_language<'de, D: Deserializer<'de>>(
         .map(|value| normalize_language(&value).map_or(value, str::to_owned)))
 }
 
+pub(crate) const DEFAULT_SCRAPER_PROVIDERS: &[&str] = &["steam", "vndb"];
+
 impl Default for ScraperConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            providers: vec!["steam".into(), "vndb".into()],
+            providers: DEFAULT_SCRAPER_PROVIDERS
+                .iter()
+                .map(|&id| id.into())
+                .collect(),
             default_mode: ScrapeMode::FillMissing,
             language: None,
             fallback_language: None,
@@ -554,9 +579,6 @@ pub(crate) fn valid_config_id(value: &str) -> bool {
         && bytes.all(|b| alphanumeric(b) || matches!(b, b'_' | b'-'))
 }
 
-// This static admin route takes precedence over a library path parameter.
-const SCAN_PREVIEW_SLUG: &str = "scan-preview";
-
 pub fn generate_library_slug(name: &str, id: &str, reserved: &HashSet<String>) -> String {
     let mut base = String::new();
     let mut separator = false;
@@ -574,7 +596,7 @@ pub fn generate_library_slug(name: &str, id: &str, reserved: &HashSet<String>) -
     if base.is_empty() {
         return id.to_owned();
     }
-    if base != SCAN_PREVIEW_SLUG && (base == id || !reserved.contains(&base)) {
+    if !crate::api::reserved_library_slug(&base) && (base == id || !reserved.contains(&base)) {
         return base;
     }
     (2..)
@@ -587,7 +609,7 @@ pub fn assign_library_slugs(libraries: &mut [LibraryConfig]) -> Result<(), Confi
     let mut reserved: HashSet<_> = libraries.iter().map(|library| library.id.clone()).collect();
     for library in libraries.iter() {
         if let Some(slug) = library.slug.as_deref() {
-            if (slug == SCAN_PREVIEW_SLUG && slug != library.id)
+            if (crate::api::reserved_library_slug(slug) && slug != library.id)
                 || !slug.starts_with(char::is_alphanumeric)
                 || !slug
                     .chars()
@@ -657,14 +679,9 @@ pub(crate) fn validate_scraper_config(
         *language = normalize_language(value).unwrap_or(value).into();
     }
     if let Some(fallback) = &mut scraper.fallback_language {
-        let value = fallback.trim();
-        if !value.is_empty() {
-            *fallback = normalize_language(value)
-                .ok_or_else(|| invalid("unsupported fallback_language".into()))?
-                .into();
-        } else {
-            fallback.clear();
-        }
+        *fallback = normalize_fallback_language(fallback.trim())
+            .ok_or_else(|| invalid("unsupported fallback_language".into()))?
+            .into();
     }
     let mut seen = HashSet::new();
     scraper.providers.retain(|id| seen.insert(id.clone()));

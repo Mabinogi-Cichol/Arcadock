@@ -3,7 +3,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::catalog;
 
 use super::runtime::{PluginContext, PluginRuntime, SearchCandidate};
-use super::{query_id, ScoredCandidate};
+use super::ScoredCandidate;
 
 struct MatchScoringConfig {
     threshold: f64,
@@ -500,21 +500,19 @@ pub(super) async fn search_best(
     provider: &str,
     runtime: &PluginRuntime,
     ctx: &PluginContext,
-    queries: &[String],
+    queries: &[(&str, Option<&str>)],
     category_path: &[String],
     scored: &mut Vec<ScoredCandidate>,
 ) -> Result<Option<usize>, String> {
-    let Some(primary_query) = queries.first() else {
+    let Some(&(primary_query, _)) = queries.first() else {
         return Ok(None);
     };
-    for query in queries {
+    for &(query, explicit_id) in queries {
         let start = scored.len();
         for candidate in runtime.call_search(ctx, query).await? {
             let (mut score, creator_match) =
                 effective_score(query, primary_query, category_path, &candidate);
-            let explicit = query_id(query).is_some_and(|(source, id)| {
-                source == provider && id.eq_ignore_ascii_case(&candidate.id)
-            });
+            let explicit = explicit_id.is_some_and(|id| id.eq_ignore_ascii_case(&candidate.id));
             let mut rejection = if explicit || creator_match {
                 None
             } else {
@@ -528,7 +526,7 @@ pub(super) async fn search_best(
             }
             scored.push(ScoredCandidate {
                 provider: provider.into(),
-                query: query.clone(),
+                query: query.to_owned(),
                 external_id: candidate.id,
                 title: candidate.title,
                 score,
@@ -859,7 +857,7 @@ mod tests {
                 "vndb",
                 &runtime,
                 &ctx,
-                &["UKIE".into()],
+                &[("UKIE", None)],
                 &[],
                 &mut candidates
             )
@@ -873,7 +871,7 @@ mod tests {
             "vndb",
             &runtime,
             &ctx,
-            &["UKIE".into()],
+            &[("UKIE", None)],
             &["Studio".into()],
             &mut candidates,
         )
@@ -883,6 +881,7 @@ mod tests {
         assert_eq!(candidates[matched].score, 1.05);
         assert!(candidates[matched].accepted);
         let queries = build_search_queries("妻蜜ねぶり～蒸れた柔肌に恋して…～ 任意后缀");
+        let queries: Vec<_> = queries.iter().map(|query| (query.as_str(), None)).collect();
         let matched = search_best("vndb", &runtime, &ctx, &queries, &[], &mut candidates)
             .await
             .unwrap()

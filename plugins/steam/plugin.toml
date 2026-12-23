@@ -6,6 +6,7 @@ description = "开箱免 Key 获取 Steam Store 元数据与官方封面，可�
 author = "Arcadock"
 capabilities = ["metadata", "artwork"]
 external_id_key = "steam"
+id_patterns = [{ prefix = "appid", separators = [":", "="] }]
 allowed_hosts = [
   "store.steampowered.com",
   "cdn.akamai.steamstatic.com",

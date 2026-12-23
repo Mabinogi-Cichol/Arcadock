@@ -443,6 +443,25 @@ impl ScraperManager {
             .collect()
     }
 
+    pub(crate) fn plugin_capabilities(&self) -> Vec<Value> {
+        let registry = self.registry();
+        registry
+            .plugins
+            .values()
+            .map(|plugin| {
+                let manifest = &plugin.manifest;
+                serde_json::json!({
+                    "id": manifest.id,
+                    "name": manifest.name,
+                    "capabilities": manifest.capabilities,
+                    "external_id_key": manifest.external_id_key,
+                    "id_patterns": manifest.id_patterns,
+                    "enabled": registry.settings.effective_plugin(manifest).enabled,
+                })
+            })
+            .collect()
+    }
+
     pub fn plugin_report(&self, include_network: bool) -> Value {
         let registry = self.registry();
         let mut report = serde_json::json!({
@@ -627,10 +646,16 @@ impl ScraperManager {
         query: Option<&str>,
     ) -> Result<AggregatedSearchResult, ScrapeError> {
         let game = self.game(item_id)?;
-        let explicit_id = query.and_then(|term| query_id(term.trim())).is_some();
+        let query_override = query;
         let query = interactive_query(&game, query);
         let external_ids = interactive_external_ids(&game, &query);
         let registry = self.registry();
+        let explicit_id = query_override.is_some_and(|term| {
+            registry
+                .plugins
+                .values()
+                .any(|plugin| plugin.manifest.explicit_id(term).is_some())
+        });
         let enabled = |plugin: &&Arc<LoadedPlugin>| {
             registry.settings.effective_plugin(&plugin.manifest).enabled
         };
@@ -803,7 +828,7 @@ impl ScraperManager {
                         id,
                         &runtime,
                         &ctx,
-                        &queries,
+                        &plugin.manifest.match_queries(&queries),
                         &game.category_path,
                         &mut candidates,
                     )
@@ -905,18 +930,6 @@ fn interactive_external_ids(game: &GameRecord, query: &str) -> BTreeMap<String, 
     }
 }
 
-fn query_id(query: &str) -> Option<(&'static str, &str)> {
-    let is_digits =
-        |digits: &str| !digits.is_empty() && digits.bytes().all(|ch| ch.is_ascii_digit());
-    if query.strip_prefix(['v', 'V']).is_some_and(is_digits) {
-        return Some(("vndb", query));
-    }
-    let (prefix, digits) = query.split_once([':', '='])?;
-    let digits = digits.trim();
-    (prefix.trim_end().eq_ignore_ascii_case("appid") && is_digits(digits))
-        .then_some(("steam", digits))
-}
-
 pub async fn inspect_scrape(
     data_dir: &Path,
     library: &LibraryConfig,
@@ -937,7 +950,13 @@ pub async fn inspect_scrape(
         .await?;
         for id in &library.scraper.providers {
             let invocation = registry.plugin(id).and_then(|plugin| {
-                plugin.invocation(&registry.settings, &library.scraper, BTreeMap::new(), true)
+                let (runtime, ctx) = plugin.invocation(
+                    &registry.settings,
+                    &library.scraper,
+                    BTreeMap::new(),
+                    true,
+                )?;
+                Ok((runtime, ctx, plugin.manifest.clone()))
             });
             providers.push((id, invocation));
         }
@@ -964,12 +983,12 @@ pub async fn inspect_scrape(
         } else {
             for (id, invocation) in &providers {
                 match invocation {
-                    Ok((runtime, ctx)) => {
+                    Ok((runtime, ctx, manifest)) => {
                         match search_best(
                             id,
                             runtime,
                             ctx,
-                            &queries,
+                            &manifest.match_queries(&queries),
                             &item.category_path,
                             &mut candidates,
                         )
@@ -1260,6 +1279,48 @@ mod tests {
                 assert_eq!(game.summary.as_deref(), Some("Supplemental summary"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn custom_manifest_marks_explicit_ids_for_matching() {
+        let manifest = PluginManifest::parse(
+            &manifest::tests::MANIFEST
+                .replace("steam", "virtual")
+                .replace(
+                    "[[settings]]",
+                    "id_patterns = [{ prefix = \"game\", separators = [\"#\"] }]\n[[settings]]",
+                ),
+            Some("virtual"),
+        )
+        .unwrap();
+        let runtime = PluginRuntime::new(
+            &manifest,
+            r#"return {
+                search = function() return {{ id = "123", title = "Unrelated Title" }} end,
+                fetch = function() end,
+            }"#
+            .into(),
+            &NetworkSettings::default(),
+        )
+        .unwrap();
+        let queries = ["GAME # 123".into(), "title".into()];
+        let queries = manifest.match_queries(&queries);
+        assert_eq!(queries, [("GAME # 123", Some("123")), ("title", None)]);
+        assert_eq!(manifest.explicit_id("game#123beta"), None);
+        let mut scored = Vec::new();
+        let matched = search_best(
+            "virtual",
+            &runtime,
+            &PluginContext::default(),
+            &queries,
+            &[],
+            &mut scored,
+        )
+        .await
+        .unwrap();
+        assert_eq!(matched, Some(0));
+        assert!(scored[0].accepted);
+        assert_eq!(scored[0].score, 1.0);
     }
 
     #[tokio::test]
@@ -1841,6 +1902,10 @@ mod tests {
         assert_eq!(
             payload.metadata.summary.as_deref(),
             Some("Ever17 link text")
+        );
+        assert_eq!(
+            payload.metadata.details.developers,
+            ["KID", "キッド", "MAGES."]
         );
         assert_eq!(payload.metadata.tags.len(), 12);
         assert_eq!(payload.metadata.tags[0], "tag15");
