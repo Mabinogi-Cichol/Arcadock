@@ -1036,9 +1036,16 @@ fn same_game_name(parent: &str, child: &str) -> bool {
     }
     let parent = normalize(parent);
     let child = normalize(child);
-    !parent.is_empty()
-        && !child.is_empty()
-        && (parent.starts_with(&child) || child.starts_with(&parent))
+    let (shorter, longer) = if parent.len() <= child.len() {
+        (&parent, &child)
+    } else {
+        (&child, &parent)
+    };
+    let min_prefix_length = if shorter.is_ascii() { 4 } else { 3 };
+    !shorter.is_empty()
+        && (parent == child
+            || (shorter.chars().take(min_prefix_length).count() == min_prefix_length
+                && longer.starts_with(shorter.as_str())))
 }
 
 fn classify_directory(
@@ -1089,6 +1096,7 @@ fn classify_directory(
         .map(|path| directory_name(path).to_lowercase())
         .collect();
     let has_dir = |name: &str| names.iter().any(|dir| dir == name);
+    let payloads = || contents.files.iter().filter(|file| is_payload(file));
     let engine = if let Some(name) = names
         .iter()
         .find(|name| name.len() > 5 && name.ends_with("_data"))
@@ -1098,7 +1106,9 @@ fn classify_directory(
         Some("engine")
     } else if has_dir("ps3_game") {
         Some("ps3_game")
-    } else if has_dir("www") {
+    } else if has_dir("www")
+        && (names.len() == 1 || payloads().any(|file| extension(file) == "exe"))
+    {
         Some("www")
     } else if ["content", "data", "engine", "archive", "assets"]
         .into_iter()
@@ -1119,8 +1129,11 @@ fn classify_directory(
     {
         return Game(format!("component_dir:{name}"));
     }
-    let payloads = || contents.files.iter().filter(|file| is_payload(file));
     if let Some(ext) = payloads().map(|file| extension(file)).find(|ext| {
+        // An archive at a category level may be a tool shared by its children.
+        if !names.is_empty() && matches!(*ext, "7z" | "zip") {
+            return false;
+        }
         matches!(
             *ext,
             "exe"
@@ -1913,6 +1926,64 @@ mod tests {
             ])
         );
         assert_eq!(result.ignored_count, 2);
+    }
+
+    #[test]
+    fn adaptive_auto_preserves_categories_with_weak_game_signatures() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        mkdir(root, "WebTools/www");
+        mkdir(root, "WrappedWebGame/www");
+        mkdir(root, "WrappedWebGame/save");
+        for path in [
+            "ZipTools/tools.zip",
+            "ZipTools/Actual Game/game.exe",
+            "SevenZipTools/tools.7z",
+            "SevenZipTools/Actual Game/game.exe",
+            "WebTools/Actual Game/game.exe",
+            "RPG/RPG Adventure/game.exe",
+            "ZipGame/game.zip",
+            "SevenZipGame/game.7z",
+            "WrappedWebGame/game.exe",
+        ] {
+            write_fixture(root, path, b"x");
+        }
+        let result = preview(root, &ScanConfig::default());
+        let actual = result
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    item.relative_path.as_str(),
+                    item.category_path.as_slice(),
+                    item.matched_by.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            [
+                ("RPG/RPG Adventure", &["RPG".into()][..], "file_ext:exe"),
+                ("SevenZipGame", &[], "file_ext:7z"),
+                (
+                    "SevenZipTools/Actual Game",
+                    &["SevenZipTools".into()][..],
+                    "file_ext:exe"
+                ),
+                (
+                    "WebTools/Actual Game",
+                    &["WebTools".into()][..],
+                    "file_ext:exe"
+                ),
+                ("WrappedWebGame", &[], "engine_dir:www"),
+                ("ZipGame", &[], "file_ext:zip"),
+                (
+                    "ZipTools/Actual Game",
+                    &["ZipTools".into()][..],
+                    "file_ext:exe"
+                ),
+            ]
+        );
     }
 
     #[test]
