@@ -1,12 +1,15 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tempfile::NamedTempFile;
 
+use crate::catalog::meta_io::{
+    asset_path, atomic_write, commit_write, game_assets_dir, game_meta_dir, metadata_path,
+    resolved_path, stage_write,
+};
 use crate::catalog::{self, AssetSlot, Catalog, GameRecord, RawMetaFile};
 use crate::config::ScrapeMode;
 
@@ -119,19 +122,13 @@ pub(super) fn ordinary_child_dir(parent: &Path, child: &Path) -> io::Result<()> 
     Ok(())
 }
 
-fn ensure_dir(parent: &Path, name: &str) -> io::Result<PathBuf> {
-    let child = parent.join(name);
-    match fs::create_dir(&child) {
+fn ensure_dir(parent: &Path, child: &Path) -> io::Result<()> {
+    match fs::create_dir(child) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
-    ordinary_child_dir(parent, &child)?;
-    Ok(child)
-}
-
-fn asset_path(dir: &Path, slot: AssetSlot, ext: &str) -> PathBuf {
-    dir.join(format!("{}.{ext}", slot.as_str()))
+    ordinary_child_dir(parent, child)
 }
 
 fn has_asset(dir: &Path, slot: AssetSlot) -> bool {
@@ -141,17 +138,7 @@ fn has_asset(dir: &Path, slot: AssetSlot) -> bool {
 }
 
 fn check_source_overlap(target: &Path, catalog: &Catalog) -> io::Result<()> {
-    let target = std::path::absolute(target)?;
-    let resolved = target
-        .ancestors()
-        .find_map(|ancestor| {
-            ancestor
-                .canonicalize()
-                .ok()
-                .map(|path| path.join(target.strip_prefix(ancestor).unwrap()))
-        })
-        .unwrap_or(target);
-    let target = PathBuf::from(catalog::normalize_path(&resolved));
+    let target = resolved_path(target)?;
     for source in &catalog.source_paths {
         let source = PathBuf::from(catalog::normalize_path(&std::path::absolute(source)?));
         if target.starts_with(&source) || source.starts_with(&target) {
@@ -182,7 +169,7 @@ pub(super) async fn merge_and_write_meta(
         ));
     }
     let data_dir = &scraper.data_dir;
-    let target = data_dir.join("meta").join(item_id);
+    let target = game_meta_dir(data_dir, item_id);
     let library_id = {
         let index = scraper.catalog.read().expect("catalog lock poisoned");
         check_source_overlap(&target, &index)?;
@@ -194,8 +181,14 @@ pub(super) async fn merge_and_write_meta(
     };
     fs::create_dir_all(data_dir)?;
     let data_root = data_dir.canonicalize()?;
-    let meta_dir = ensure_dir(&ensure_dir(&data_root, "meta")?, item_id)?;
-    let meta_path = meta_dir.join("meta.json");
+    let meta_dir = game_meta_dir(&data_root, item_id);
+    let meta_root = meta_dir
+        .parent()
+        .expect("game metadata has a parent")
+        .to_owned();
+    ensure_dir(&data_root, &meta_root)?;
+    ensure_dir(&meta_root, &meta_dir)?;
+    let meta_path = metadata_path(&meta_dir);
     let mut warnings = Vec::new();
     let mut pending_assets = Vec::new();
     let ScrapePayload {
@@ -204,7 +197,8 @@ pub(super) async fn merge_and_write_meta(
         metadata,
     } = payload;
     if !assets.is_empty() {
-        let dir = ensure_dir(&meta_dir, "assets")?;
+        let dir = game_assets_dir(&meta_dir);
+        ensure_dir(&meta_dir, &dir)?;
         for (name, urls) in assets {
             let Some(slot) = AssetSlot::parse(&name) else {
                 warnings.push(format!("unknown asset slot {name:?}"));
@@ -222,9 +216,7 @@ pub(super) async fn merge_and_write_meta(
                 match http.download_image(&url).await {
                     Ok((bytes, ext)) => {
                         ordinary_child_dir(&meta_dir, &dir)?;
-                        let mut temp = NamedTempFile::new_in(&dir)?;
-                        temp.write_all(&bytes)?;
-                        temp.flush()?;
+                        let temp = stage_write(&dir, &bytes)?;
                         pending_assets.push((slot, ext, temp));
                         failure = None;
                         break;
@@ -254,7 +246,7 @@ pub(super) async fn merge_and_write_meta(
                 .cloned()
                 .ok_or_else(game_left_catalog)?;
             check_source_overlap(&target, &index)?;
-            let path = target.join("meta.json");
+            let path = metadata_path(&target);
             let errors: Vec<_> = index
                 .scan_errors
                 .iter()
@@ -266,10 +258,9 @@ pub(super) async fn merge_and_write_meta(
             (game, errors)
         };
         let mut updated_fields = Vec::new();
-        let meta_root = data_root.join("meta");
         ordinary_child_dir(&data_root, &meta_root)?;
         ordinary_child_dir(&meta_root, &meta_dir)?;
-        let dir = meta_dir.join("assets");
+        let dir = game_assets_dir(&meta_dir);
         if !pending_assets.is_empty() {
             ordinary_child_dir(&meta_dir, &dir)?;
         }
@@ -317,18 +308,14 @@ pub(super) async fn merge_and_write_meta(
                     document[field.as_str()] = merged[field.as_str()].take();
                 }
             }
-            let mut temp = NamedTempFile::new_in(&meta_dir)?;
-            serde_json::to_writer_pretty(&mut temp, &document)?;
-            temp.flush()?;
-            temp.persist(&meta_path).map_err(|error| error.error)?;
+            atomic_write(&meta_path, &serde_json::to_vec_pretty(&document)?)?;
         }
         let mut updated_assets = Vec::new();
         for (slot, ext, temp) in pending_assets {
             if mode == ScrapeMode::FillMissing && has_asset(&dir, slot) {
                 continue;
             }
-            temp.persist(asset_path(&dir, slot, ext))
-                .map_err(|error| error.error)?;
+            commit_write(temp, &asset_path(&dir, slot, ext))?;
             updated_assets.push(slot);
             if mode == ScrapeMode::ReplaceAll {
                 for old in AssetSlot::EXTENSIONS.into_iter().filter(|old| *old != ext) {
@@ -567,7 +554,7 @@ mod tests {
             );
             assert_eq!(
                 published.libraries[0].preview_covers,
-                [format!("/api/v1/games/{id}/assets/hero")]
+                [(id.clone(), AssetSlot::Hero)]
             );
         }
 

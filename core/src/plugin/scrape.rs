@@ -1,0 +1,385 @@
+use super::*;
+
+impl ScraperManager {
+    pub(super) fn game(&self, id: &str) -> Result<GameRecord, String> {
+        self.catalog
+            .read()
+            .expect("catalog lock poisoned")
+            .get_game(id)
+            .cloned()
+            .ok_or_else(|| format!("unknown game {id:?}"))
+    }
+
+    pub(super) fn invocation(
+        &self,
+        registry: &PluginRegistry,
+        plugin: &LoadedPlugin,
+        config: &ScraperConfig,
+        external_ids: BTreeMap<String, String>,
+        require_enabled: bool,
+    ) -> Result<(PluginRuntime, PluginContext), String> {
+        let (runtime, ctx) =
+            plugin.invocation(&registry.settings, config, external_ids, require_enabled)?;
+        #[cfg(test)]
+        let runtime = {
+            let mut runtime = runtime;
+            runtime.http.mock = *self.mock.lock().unwrap();
+            runtime
+        };
+        Ok((runtime, ctx))
+    }
+
+    pub(super) async fn lock_item(&self, item_id: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.item_locks.lock().expect("item lock table poisoned");
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            locks
+                .get(item_id)
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let lock = Arc::new(AsyncMutex::new(()));
+                    locks.insert(item_id.into(), Arc::downgrade(&lock));
+                    lock
+                })
+        };
+        lock.lock_owned().await
+    }
+
+    pub async fn test_plugin(
+        &self,
+        id: &str,
+        config: &ScraperConfig,
+    ) -> Result<PluginTestResult, String> {
+        let registry = self.registry();
+        let (runtime, ctx) = self.invocation(
+            &registry,
+            registry.plugin(id)?,
+            config,
+            BTreeMap::new(),
+            false,
+        )?;
+        runtime
+            .call_test(&ctx)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn search_game(
+        &self,
+        item_id: &str,
+        id: &str,
+        config: &ScraperConfig,
+        query: Option<&str>,
+    ) -> Result<AggregatedSearchResult, String> {
+        let game = self.game(item_id)?;
+        let query = interactive_query(&game, query);
+        let external_ids = interactive_external_ids(&game, &query);
+        let registry = self.registry();
+        let plugin = registry.plugin(id)?;
+        let (runtime, ctx) = self.invocation(&registry, plugin, config, external_ids, true)?;
+        let candidates = if query.is_empty()
+            && !ctx
+                .external_ids
+                .contains_key(&plugin.manifest.external_id_key)
+        {
+            Vec::new()
+        } else {
+            runtime.call_search(&ctx, &query).await?
+        };
+        Ok(AggregatedSearchResult {
+            query,
+            candidates: plugin.tag_candidates(candidates, &game),
+            errors: Vec::new(),
+        })
+    }
+
+    pub async fn search_game_all(
+        &self,
+        item_id: &str,
+        config: &ScraperConfig,
+        query: Option<&str>,
+    ) -> Result<AggregatedSearchResult, ScrapeError> {
+        let game = self.game(item_id)?;
+        let query_override = query;
+        let query = interactive_query(&game, query);
+        let external_ids = interactive_external_ids(&game, &query);
+        let registry = self.registry();
+        let explicit_id = query_override.is_some_and(|term| {
+            registry
+                .plugins
+                .values()
+                .any(|plugin| plugin.manifest.explicit_id(term).is_some())
+        });
+        let enabled = |plugin: &&Arc<LoadedPlugin>| {
+            registry.settings.effective_plugin(&plugin.manifest).enabled
+        };
+        let mut plugins: Vec<_> = config
+            .providers
+            .iter()
+            .filter_map(|id| registry.plugins.get(id))
+            .filter(enabled)
+            .collect();
+        if plugins.is_empty() {
+            plugins.extend(registry.plugins.values().filter(enabled));
+        }
+
+        let mut result = tokio::task::LocalSet::new()
+            .run_until(async {
+                let searches: Vec<_> = plugins
+                    .into_iter()
+                    .map(|plugin| {
+                        let invocation =
+                            self.invocation(&registry, plugin, config, external_ids.clone(), true);
+                        let query = query.clone();
+                        let external_id_key = plugin.manifest.external_id_key.clone();
+                        let task = tokio::task::spawn_local(async move {
+                            let (runtime, ctx) = invocation?;
+                            if query.is_empty() && !ctx.external_ids.contains_key(&external_id_key)
+                            {
+                                Ok(Vec::new())
+                            } else {
+                                runtime.call_search(&ctx, &query).await
+                            }
+                        });
+                        (plugin, task)
+                    })
+                    .collect();
+                let mut result = AggregatedSearchResult {
+                    query,
+                    candidates: Vec::new(),
+                    errors: Vec::new(),
+                };
+                for (plugin, task) in searches {
+                    match task
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result)
+                    {
+                        Ok(candidates) => result
+                            .candidates
+                            .extend(plugin.tag_candidates(candidates, &game)),
+                        Err(message) => result.errors.push(PluginSearchError {
+                            plugin_id: plugin.manifest.id.clone(),
+                            plugin_name: plugin.manifest.name.clone(),
+                            message,
+                        }),
+                    }
+                }
+                result
+            })
+            .await;
+        if !explicit_id {
+            let mut scored: Vec<_> = result
+                .candidates
+                .into_iter()
+                .map(|candidate| {
+                    let (score, _) = effective_score(
+                        &result.query,
+                        &result.query,
+                        &game.category_path,
+                        &candidate.candidate,
+                    );
+                    (score, candidate)
+                })
+                .collect();
+            scored.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+            result.candidates = scored.into_iter().map(|(_, candidate)| candidate).collect();
+        }
+        Ok(result)
+    }
+
+    pub async fn apply_game(
+        &self,
+        item_id: &str,
+        id: &str,
+        config: &ScraperConfig,
+        request: &FetchRequest,
+        mode: ScrapeMode,
+    ) -> Result<ApplyResult, String> {
+        let _guard = self.lock_item(item_id).await;
+        let game = self.game(item_id)?;
+        let registry = self.registry();
+        let plugin = registry.plugin(id)?;
+        let (runtime, ctx) = self.invocation(&registry, plugin, config, game.external_ids, true)?;
+        self.apply(item_id, plugin, &runtime, &ctx, request, mode)
+            .await
+            .map_err(|error| error.message)
+    }
+
+    async fn apply(
+        &self,
+        item_id: &str,
+        plugin: &LoadedPlugin,
+        runtime: &PluginRuntime,
+        ctx: &PluginContext,
+        request: &FetchRequest,
+        mode: ScrapeMode,
+    ) -> Result<ApplyResult, ScrapeError> {
+        let mut payload = runtime.call_fetch(ctx, request).await?;
+        payload
+            .assets
+            .retain(|slot, _| request.want_artwork && request.slots.contains(slot));
+        merge_and_write_meta(
+            self,
+            item_id,
+            &plugin.manifest.external_id_key,
+            payload,
+            mode,
+            &runtime.http,
+        )
+        .await
+        .map_err(|_| format!("{}: could not apply metadata", plugin.manifest.id).into())
+    }
+
+    pub async fn auto_scrape_game(
+        &self,
+        item_id: &str,
+        config: &ScraperConfig,
+        plugin_id: Option<&str>,
+        mode: Option<ScrapeMode>,
+    ) -> Result<AutoScrapeResult, ScrapeError> {
+        let _guard = self.lock_item(item_id).await;
+        let mut game = self.game(item_id)?;
+        let prebound_ids = game.external_ids.clone();
+        let queries = build_search_queries(&game.folder_name);
+        let mode = mode.unwrap_or(config.default_mode);
+        let providers: Vec<_> = plugin_id.map_or_else(
+            || config.providers.iter().map(String::as_str).collect(),
+            |id| vec![id],
+        );
+        let registry = self.registry();
+        if let Some(id) = plugin_id {
+            registry.plugin(id)?;
+        }
+        let mut result = AutoScrapeResult::default();
+        let mut failed = false;
+        for id in providers {
+            if queries.is_empty() && game.external_ids.is_empty() {
+                break;
+            }
+            let applied = async {
+                let plugin = registry.plugin(id)?;
+                let bound_id = prebound_ids
+                    .get(&plugin.manifest.external_id_key)
+                    .filter(|id| !id.trim().is_empty());
+                let already_matched = result.status == AutoScrapeStatus::Succeeded;
+                if bound_id.is_none() && (already_matched || queries.is_empty()) {
+                    return Ok(None);
+                }
+                let mut external_ids = game.external_ids.clone();
+                if let Some(id) = bound_id {
+                    external_ids.insert(plugin.manifest.external_id_key.clone(), id.clone());
+                } else {
+                    external_ids.remove(&plugin.manifest.external_id_key);
+                }
+                let (runtime, ctx) =
+                    self.invocation(&registry, plugin, config, external_ids, true)?;
+                let matched = if let Some(id) = bound_id {
+                    id.clone()
+                } else {
+                    let mut candidates = Vec::new();
+                    let matched = search_best(
+                        id,
+                        &runtime,
+                        &ctx,
+                        &plugin.manifest.match_queries(&queries),
+                        &game.category_path,
+                        &mut candidates,
+                    )
+                    .await?;
+                    let Some(matched) = matched else {
+                        if let Some(candidate) =
+                            candidates.iter().max_by(|a, b| a.score.total_cmp(&b.score))
+                        {
+                            result.warnings.push(format!(
+                                "{} search: {} ({:.2}, {})",
+                                id,
+                                candidate.title,
+                                candidate.score,
+                                candidate
+                                    .rejection
+                                    .expect("unmatched candidates have a rejection"),
+                            ));
+                        }
+                        return Ok(None);
+                    };
+                    candidates[matched].external_id.clone()
+                };
+                let request = FetchRequest {
+                    id: matched,
+                    want_artwork: true,
+                    slots: AssetSlot::ALL
+                        .iter()
+                        .map(|slot| slot.as_str().into())
+                        .collect(),
+                };
+                // Subsequent providers can only fill slots left by the first match.
+                let mode = if already_matched {
+                    ScrapeMode::FillMissing
+                } else {
+                    mode
+                };
+                let applied = self
+                    .apply(item_id, plugin, &runtime, &ctx, &request, mode)
+                    .await?;
+                Ok::<_, ScrapeError>(Some((request.id, applied)))
+            }
+            .await;
+            match applied {
+                Ok(Some((matched, applied))) => {
+                    result.status = AutoScrapeStatus::Succeeded;
+                    game = applied.game.clone();
+                    result.applied.push((id.into(), matched, applied));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    failed = true;
+                    result.warnings.push(error.message);
+                }
+            }
+        }
+        if result.applied.is_empty() && failed {
+            result.status = AutoScrapeStatus::Failed;
+        }
+
+        Ok(result)
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct ScoredCandidate {
+    pub(super) provider: String,
+    pub(super) query: String,
+    pub(super) external_id: String,
+    pub(super) title: String,
+    pub(super) score: f64,
+    pub(super) accepted: bool,
+    pub(super) rejection: Option<&'static str>,
+}
+
+fn interactive_query(game: &GameRecord, query: Option<&str>) -> String {
+    query
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+        .map_or_else(
+            || {
+                build_search_queries(&game.folder_name)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            },
+            str::to_owned,
+        )
+}
+
+fn interactive_external_ids(game: &GameRecord, query: &str) -> BTreeMap<String, String> {
+    if query.is_empty() {
+        game.external_ids
+            .iter()
+            .filter(|(_, id)| !id.trim().is_empty())
+            .map(|(key, id)| (key.clone(), id.clone()))
+            .collect()
+    } else {
+        BTreeMap::new()
+    }
+}

@@ -1,0 +1,1262 @@
+use super::index::sort_games;
+use super::scanner::scan_error;
+use super::*;
+use crate::config::{LibraryConfig, ScanConfig, ScanMode};
+use crate::db::StoredLibrary;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+#[test]
+fn scan_inspection_counts_components_and_suspects_past_the_display_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_fixture(root, "Vendor/011603/base/game.exe", b"game");
+    write_fixture(root, "Vendor/Patch Game/archive/files.zip", b"archive");
+    write_fixture(root, "Vendor/Extras/manual/guide.pdf", b"guide");
+    let library = library("gal", &[root]);
+    let config = LibraryConfig {
+        scan: ScanConfig {
+            mode: ScanMode::Auto,
+            use_standard_package_layout: true,
+            force_category_paths: vec!["Vendor".into()],
+            ..Default::default()
+        },
+        ..library
+    };
+    let report = inspect_scan(&config, 1);
+    assert_eq!(report["total"], 3);
+    assert_eq!(report["truncated"], true);
+    assert_eq!(
+        report["component_counts"],
+        serde_json::json!({"base": 1, "archive": 1, "manual": 1})
+    );
+    assert_eq!(report["suspect_counts"]["numeric"], 1);
+    assert_eq!(report["suspect_counts"]["package_name"], 1);
+    assert_eq!(report["items"][0]["folder_name"], "011603");
+    assert_eq!(
+        report["items"][0]["category_path"],
+        serde_json::json!(["Vendor"])
+    );
+    assert_eq!(report["items"][0]["file_count"], 1);
+    assert_eq!(report["items"][0]["components"][0]["kind"], "base");
+    assert_eq!(report["scan_errors"], serde_json::json!([]));
+}
+
+fn library(id: &str, paths: &[&Path]) -> LibraryConfig {
+    LibraryConfig {
+        slug: None,
+        id: id.into(),
+        name: format!("库 {id}"),
+        paths: paths.iter().map(|path| path.to_path_buf()).collect(),
+        scan: ScanConfig {
+            mode: ScanMode::Flat,
+            ..ScanConfig::default()
+        },
+        scraper: crate::config::ScraperConfig::default(),
+    }
+}
+
+fn mkdir(parent: &Path, name: &str) -> PathBuf {
+    let path = parent.join(name);
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn meta_dir(data: &Path, library_id: &str, game: &Path) -> PathBuf {
+    mkdir(&data.join("meta"), &compute_item_id(library_id, game))
+}
+
+fn write_fixture(root: &Path, relative: &str, bytes: &[u8]) {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+fn preview(root: &Path, config: &ScanConfig) -> ScanPreviewResult {
+    let result = preview_library_scan(&[root.to_path_buf()], config, usize::MAX);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    result
+}
+
+#[test]
+fn adaptive_flat_and_fixed_depth() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_fixture(root, "Game/start.exe", b"x");
+    for (mode, reason) in [(ScanMode::Flat, "flat"), (ScanMode::Auto, "file_ext:exe")] {
+        let result = preview(
+            root,
+            &ScanConfig {
+                mode,
+                ..ScanConfig::default()
+            },
+        );
+        assert_eq!(
+            result.items,
+            [ScanPreviewItem {
+                root_path: root.join("Game"),
+                relative_path: "Game".into(),
+                folder_name: "Game".into(),
+                category_path: vec![],
+                matched_by: reason.into(),
+            }]
+        );
+    }
+
+    write_fixture(root, "Genre/Game2/nested/start.exe", b"x");
+    write_fixture(root, "HiddenGroup/Game3/start.exe", b"x");
+    write_fixture(root, "HiddenGroup/.arcadock-ignore", b"");
+    let config = ScanConfig {
+        mode: ScanMode::FixedDepth,
+        depth: Some(2),
+        ..ScanConfig::default()
+    };
+    let result = preview(root, &config);
+    assert_eq!(result.ignored_count, 1);
+    assert_eq!(
+        result.items,
+        [ScanPreviewItem {
+            root_path: root.join("Genre/Game2"),
+            relative_path: "Genre/Game2".into(),
+            folder_name: "Game2".into(),
+            category_path: vec!["Genre".into()],
+            matched_by: "fixed_depth:2".into(),
+        }]
+    );
+}
+
+#[test]
+fn adaptive_auto_mixed_layout_and_exclusions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for path in [
+        "Standalone/game.exe",
+        "PC/RPG/Title/image.iso",
+        "PC/Other/release.rar",
+        "PC/@eaDir/Discard/game.exe",
+        "#Recycle/Discard/game.exe",
+        "PC/SkipMe/Discard/game.exe",
+        "Cache1/Discard/game.exe",
+        "Cache12/game.exe",
+        ".hidden/Discard/game.exe",
+    ] {
+        write_fixture(root, path, b"x");
+    }
+    let config = ScanConfig {
+        exclude_patterns: vec!["pC/sk*me".into(), "CaChe?".into()],
+        ..ScanConfig::default()
+    };
+    let result = preview(root, &config);
+    assert_eq!(result.ignored_count, 5);
+    assert_eq!(
+        result
+            .items
+            .iter()
+            .map(|item| item.relative_path.as_str())
+            .collect::<Vec<_>>(),
+        ["Cache12", "PC/Other", "PC/RPG/Title", "Standalone"]
+    );
+    assert_eq!(result.items[2].category_path, ["PC", "RPG"]);
+}
+
+#[test]
+fn adaptive_auto_objective_signatures_and_payloads() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for path in [
+        "Unity/Example_Data",
+        "Unreal/Engine",
+        "Unreal/Binaries",
+        "PS3/PS3_GAME",
+        "RpgMaker/www",
+        "TwoDirs/bin",
+        "TwoDirs/content",
+        "ArchiveRuntime/x64",
+        "ArchiveRuntime/Archive",
+        "PCGroup/ActualGame",
+    ] {
+        mkdir(root, path);
+    }
+    for path in [
+        "Exe/game.EXE",
+        "Iso/image.iso",
+        "Rom/game.nsp",
+        "Rar/release.rar",
+        "PCGroup/readme.txt",
+        "PCGroup/cover.jpg",
+        "PCGroup/ActualGame/data.bin",
+        "DocsOnly/notes.txt",
+        "DocsOnly/icon.jpg",
+        "HiddenPayload/.secret.exe",
+    ] {
+        write_fixture(root, path, b"x");
+    }
+    let result = preview(root, &ScanConfig::default());
+    let actual = result
+        .items
+        .iter()
+        .map(|item| (item.relative_path.as_str(), item.matched_by.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        actual,
+        BTreeMap::from([
+            ("ArchiveRuntime", "engine_dir:x64"),
+            ("Exe", "file_ext:exe"),
+            ("Iso", "file_ext:iso"),
+            ("PCGroup/ActualGame", "leaf_dir"),
+            ("PS3", "engine_dir:ps3_game"),
+            ("Rar", "file_ext:rar"),
+            ("Rom", "file_ext:nsp"),
+            ("RpgMaker", "engine_dir:www"),
+            ("TwoDirs", "engine_dir:bin"),
+            ("Unity", "engine_dir:example_data"),
+            ("Unreal", "engine_dir:engine"),
+        ])
+    );
+    assert_eq!(result.ignored_count, 2);
+}
+
+#[test]
+fn adaptive_auto_preserves_categories_with_weak_game_signatures() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    mkdir(root, "WebTools/www");
+    mkdir(root, "WrappedWebGame/www");
+    mkdir(root, "WrappedWebGame/save");
+    for path in [
+        "ZipTools/tools.zip",
+        "ZipTools/Actual Game/game.exe",
+        "SevenZipTools/tools.7z",
+        "SevenZipTools/Actual Game/game.exe",
+        "WebTools/Actual Game/game.exe",
+        "RPG/RPG Adventure/game.exe",
+        "ZipGame/game.zip",
+        "SevenZipGame/game.7z",
+        "WrappedWebGame/game.exe",
+    ] {
+        write_fixture(root, path, b"x");
+    }
+    let result = preview(root, &ScanConfig::default());
+    let actual = result
+        .items
+        .iter()
+        .map(|item| {
+            (
+                item.relative_path.as_str(),
+                item.category_path.as_slice(),
+                item.matched_by.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        [
+            ("RPG/RPG Adventure", &["RPG".into()][..], "file_ext:exe"),
+            ("SevenZipGame", &[], "file_ext:7z"),
+            (
+                "SevenZipTools/Actual Game",
+                &["SevenZipTools".into()][..],
+                "file_ext:exe"
+            ),
+            (
+                "WebTools/Actual Game",
+                &["WebTools".into()][..],
+                "file_ext:exe"
+            ),
+            ("WrappedWebGame", &[], "engine_dir:www"),
+            ("ZipGame", &[], "file_ext:zip"),
+            (
+                "ZipTools/Actual Game",
+                &["ZipTools".into()][..],
+                "file_ext:exe"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn adaptive_component_layout_is_opt_in_and_measured_by_direct_subdirectory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = mkdir(temp.path(), "source");
+    for (path, bytes) in [
+        ("Patch/Readme.txt", &b""[..]),
+        ("OST/Cover.jpg", &b""[..]),
+        ("Vendor/Release/Hack/nested/a.bin", &b"abc"[..]),
+        ("Vendor/Release/Hack/b.bin", &b"de"[..]),
+        ("Vendor/Release/Base/a.bin", &b"fghi"[..]),
+        ("Vendor/Release/extras/nested/Hack/a.bin", &b"j"[..]),
+        ("裸足少女/プリンセスハートリンク/本体/game.exe", &b"123"[..]),
+        (
+            "裸足少女/プリンセスハートリンク/补丁/sub/patch.bin",
+            &b"45"[..],
+        ),
+        (
+            "裸足少女/プリンセスハートリンク/附加内容/cover.jpg",
+            &b"6"[..],
+        ),
+    ] {
+        write_fixture(&root, path, bytes);
+    }
+    mkdir(&root, "裸足少女/プリンセスハートリンク/原始资源");
+    let default = preview(&root, &ScanConfig::default());
+    assert!(default.items.iter().all(|item| {
+        !["Patch", "OST", "Release", "プリンセスハートリンク"].contains(&item.folder_name.as_str())
+    }));
+
+    let mut lib = library("pc", &[&root]);
+    lib.scan = ScanConfig {
+        use_standard_package_layout: true,
+        ..ScanConfig::default()
+    };
+    let data = temp.path().join("data");
+    let standard = preview(&root, &lib.scan);
+    assert!(standard
+        .items
+        .iter()
+        .any(|item| item.relative_path == "Vendor/Release"
+            && item.matched_by == "component_dir:base"));
+    let (_, games, errors) = scan_single_library(&lib, &data);
+    assert!(errors.is_empty());
+    let game = games
+        .iter()
+        .find(|game| game.folder_name == "Release")
+        .unwrap();
+    assert_eq!(game.category_path, ["Vendor"]);
+    assert_eq!((game.size_bytes, game.file_count), (10, 4));
+    assert_eq!(
+        game.components
+            .iter()
+            .map(|component| (
+                component.name.as_str(),
+                component.kind.as_deref(),
+                component.size_bytes,
+                component.file_count,
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("Base", Some("base"), 4, 1),
+            ("Hack", Some("hack"), 5, 2),
+            ("extras", Some("extras"), 1, 1),
+        ]
+    );
+    assert_eq!(
+        game.components[1].root_path,
+        root.join("Vendor/Release/Hack")
+    );
+
+    lib.scan = ScanConfig {
+        component_subdirs: ["本体", "补丁", "原始资源", "附加内容"]
+            .map(String::from)
+            .to_vec(),
+        ..ScanConfig::default()
+    };
+    let custom = preview(&root, &lib.scan);
+    assert!(custom.items.iter().any(|item| item.relative_path
+        == "裸足少女/プリンセスハートリンク"
+        && item.matched_by.starts_with("component_dir:")));
+    let mut catalog = scan(&[lib], &data);
+    let game = catalog
+        .games
+        .iter()
+        .find(|game| game.folder_name == "プリンセスハートリンク")
+        .unwrap();
+    assert_eq!(game.category_path, ["裸足少女"]);
+    assert_eq!(game.components.len(), 4);
+    for (name, size, count) in [
+        ("本体", 3, 1),
+        ("补丁", 2, 1),
+        ("原始资源", 0, 0),
+        ("附加内容", 1, 1),
+    ] {
+        let component = game
+            .components
+            .iter()
+            .find(|entry| entry.name == name)
+            .unwrap();
+        assert_eq!(
+            (
+                component.kind.as_deref(),
+                component.size_bytes,
+                component.file_count
+            ),
+            (None, size, count)
+        );
+        let serialized = serde_json::to_value(component).unwrap();
+        assert!(serialized.get("root_path").is_none());
+        assert!(serialized.get("kind").is_none());
+    }
+    let initial = catalog.etag.clone();
+    let index = catalog
+        .games
+        .iter()
+        .position(|entry| entry.folder_name == "プリンセスハートリンク")
+        .unwrap();
+    catalog.games[index].category_path.push("Changed".into());
+    catalog.recompute_etag();
+    assert_ne!(catalog.etag, initial);
+    let category_etag = catalog.etag.clone();
+    catalog.games[index].components[0].file_count += 1;
+    catalog.recompute_etag();
+    assert_ne!(catalog.etag, category_etag);
+}
+
+#[test]
+fn adaptive_wrappers_markers_anchors_and_max_depth() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for path in [
+        "Sekiro/Sekiro/sekiro.exe",
+        "Clannad/Clannad_HD/game.exe",
+        "Clannad/IgnoreMe/game.exe",
+        "Clannad/IgnoreMe/.arcadock-ignore",
+        "裸足少女/プリンセスハートリンク/launch.exe",
+        "Ignore/.arcadock-ignore",
+        "Ignore/.arcadock-game",
+        "Ignore/Child/game.exe",
+        "Mark/.arcadock-game",
+        "Mark/Nested/game.exe",
+        "Override/Both/.arcadock-game",
+        "Category/launch.exe",
+        "Category/Child/game.exe",
+        "Depth/Inner/Bundle/deep.exe",
+        "Stop/Inner/Bundle/deep.exe",
+    ] {
+        write_fixture(root, path, b"original");
+    }
+    fn files(root: &Path, dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut result = BTreeMap::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                result.extend(files(root, &path));
+            } else {
+                result.insert(
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    fs::read(path).unwrap(),
+                );
+            }
+        }
+        result
+    }
+
+    let before = files(root, root);
+    let config = ScanConfig {
+        max_depth: 2,
+        force_game_paths: vec!["./OVERRIDE\\Both/".into(), "Ignore".into()],
+        force_category_paths: vec!["Category".into(), "MARK".into(), "Stop/Inner".into()],
+        ..ScanConfig::default()
+    };
+    let result = preview(root, &config);
+    assert_eq!(result.ignored_count, 2);
+    let actual = result
+        .items
+        .iter()
+        .map(|item| (item.relative_path.as_str(), item.matched_by.as_str()))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        actual,
+        BTreeMap::from([
+            ("Category/Child", "file_ext:exe"),
+            ("Clannad", "wrapped_same_name"),
+            ("Depth/Inner", "max_depth"),
+            ("Mark", "marker_file"),
+            ("Override/Both", "force_game_path"),
+            ("Sekiro", "wrapped_same_name"),
+            ("裸足少女/プリンセスハートリンク", "file_ext:exe"),
+        ])
+    );
+    let mut lib = library("pc", &[root]);
+    lib.scan = config;
+    assert_eq!(
+        scan_single_library(&lib, &root.join("absent-data")).1.len(),
+        actual.len()
+    );
+    assert_eq!(files(root, root), before);
+}
+
+#[test]
+fn adaptive_preview_matches_formal_scan_and_keeps_count_when_truncated() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = mkdir(temp.path(), "source");
+    let data = temp.path().join("data");
+    let missing = temp.path().join("offline");
+    write_fixture(&root, "Group/Game/game.nsp", b"x");
+    write_fixture(&root, "Flat/game.exe", b"x");
+    let game = root.join("Flat");
+    fs::write(meta_dir(&data, "pc", &game).join("meta.json"), "{broken").unwrap();
+    let alias = root.join("../source");
+    let mut lib = library("pc", &[&root, &alias, &missing]);
+    lib.scan = ScanConfig::default();
+    let full = preview_library_scan(&lib.paths, &lib.scan, 10);
+    let (_, games, formal_errors) = scan_single_library(&lib, &data);
+    assert_eq!(full.total_games, 2);
+    assert_eq!(full.errors.len(), 1);
+    assert_eq!(formal_errors.len(), 2);
+    assert!(!full.truncated);
+    for item in &full.items {
+        assert!(games
+            .iter()
+            .any(|game| game.root_path == root.join(&item.relative_path)
+                && game.folder_name == item.folder_name
+                && game.category_path == item.category_path));
+    }
+    for limit in [0, 1, 2] {
+        let limited = preview_library_scan(&lib.paths, &lib.scan, limit);
+        assert_eq!(limited.total_games, full.total_games);
+        assert_eq!(limited.items, full.items[..limit]);
+        assert_eq!(limited.errors, full.errors);
+        assert_eq!(limited.truncated, limit < full.total_games);
+    }
+}
+
+#[test]
+fn s1_scans_multiple_libraries_and_deduplicates_source_aliases() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let first = mkdir(tmp.path(), "first");
+    let second = mkdir(tmp.path(), "second");
+    let third = mkdir(tmp.path(), "third");
+    mkdir(&first, "A");
+    mkdir(&second, "B");
+    mkdir(&third, "C");
+    let alias = second.join("../first");
+    let catalog = scan(
+        &[
+            library("pc", &[&first, &second, &alias]),
+            library("indie", &[&third]),
+        ],
+        &data,
+    );
+    assert_eq!(catalog.games.len(), 3);
+    assert_eq!(
+        catalog.libraries,
+        [
+            LibrarySnapshot {
+                id: "pc".into(),
+                slug: "pc".into(),
+                name: "库 pc".into(),
+                game_count: 2,
+                path_count: 3,
+                error_count: 0,
+                total_size_bytes: 0,
+                cover_path: None,
+                cover_digest: [0; 32],
+                preview_covers: Vec::new(),
+            },
+            LibrarySnapshot {
+                id: "indie".into(),
+                slug: "indie".into(),
+                name: "库 indie".into(),
+                game_count: 1,
+                path_count: 1,
+                error_count: 0,
+                total_size_bytes: 0,
+                cover_path: None,
+                cover_digest: [0; 32],
+                preview_covers: Vec::new(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn s2_preserves_distinct_instances_and_unicode_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = mkdir(tmp.path(), "first");
+    let second = mkdir(tmp.path(), "second");
+    let name = "游戏 名称 (v1)";
+    let a = mkdir(&first, name);
+    let b = mkdir(&second, name);
+    let catalog = scan(
+        &[
+            library("pc", &[&first, &second]),
+            library("other", &[&first]),
+        ],
+        &tmp.path().join("data"),
+    );
+    assert_eq!(catalog.games.len(), 3);
+    for (library_id, game_path) in [
+        ("pc", a.as_path()),
+        ("pc", b.as_path()),
+        ("other", a.as_path()),
+    ] {
+        let record = catalog
+            .get_game(&compute_item_id(library_id, game_path))
+            .unwrap();
+        assert_eq!(record.library_id, library_id);
+        assert_eq!(record.folder_name, name);
+        assert_eq!(record.root_path, game_path);
+    }
+    assert!(catalog.get_game("missing").is_none());
+}
+
+#[test]
+fn s3_item_id_is_stable_and_scoped_to_the_library() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = mkdir(tmp.path(), "Game");
+    let id = compute_item_id("pc", &path);
+    let bytes = Sha256::digest(format!("pc\0{}", normalize_path(&path)));
+    let expected = format!(
+        "{:016x}",
+        u64::from_be_bytes(bytes[..8].try_into().unwrap())
+    );
+    assert_eq!(id, expected);
+    assert_eq!(compute_item_id("pc", &tmp.path().join("./Game/")), id);
+    assert_ne!(compute_item_id("other", &path), id);
+    assert_eq!(
+        compute_item_id("pc", Path::new(".")),
+        compute_item_id("pc", &std::env::current_dir().unwrap())
+    );
+    assert_eq!(
+        normalize_path(&tmp.path().join("absent/../absent-game/")),
+        normalize_path(&tmp.path().join("absent-game"))
+    );
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            compute_item_id("pc", Path::new(&path.to_string_lossy().replace('\\', "/"))),
+            id
+        );
+        assert_eq!(
+            normalize_path(
+                Path::new(r"c:\arcadock-not-present\..\")
+                    .join("arcadock-not-present/")
+                    .as_path()
+            ),
+            "C:/arcadock-not-present"
+        );
+    }
+}
+
+#[test]
+fn s4_filters_hidden_items_and_top_level_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    mkdir(tmp.path(), ".hidden");
+    mkdir(tmp.path(), "Visible");
+    fs::write(tmp.path().join("readme.txt"), "").unwrap();
+    let catalog = scan(&[library("pc", &[tmp.path()])], &tmp.path().join("data"));
+    assert_eq!(catalog.games.len(), 1);
+    assert_eq!(catalog.games[0].folder_name, "Visible");
+    assert!(catalog.scan_errors.is_empty());
+}
+
+#[test]
+fn s5_reports_offline_sources_and_scans_remaining_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("missing");
+    let file = tmp.path().join("file");
+    fs::write(&file, "").unwrap();
+    let source = mkdir(tmp.path(), "source");
+    mkdir(&source, "Visible");
+    let catalog = scan(
+        &[library("pc", &[&missing, &file, &source])],
+        &tmp.path().join("data"),
+    );
+    assert_eq!(catalog.games.len(), 1);
+    assert_eq!(catalog.libraries[0].error_count, 2);
+    for path in [&missing, &file] {
+        assert!(catalog.scan_errors.iter().any(|error| {
+            error.path == path.to_string_lossy()
+                && error.library_id == "pc"
+                && error.item_id.is_none()
+                && !error.reason.is_empty()
+        }));
+    }
+}
+
+#[test]
+fn s6_uses_folder_name_when_metadata_is_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = mkdir(tmp.path(), "repo");
+    mkdir(&root, "Game (v2)");
+    let data = tmp.path().join("data");
+    let catalog = scan(&[library("pc", &[&root])], &data);
+    let game = &catalog.games[0];
+    assert!(!game.has_metadata);
+    assert_eq!(game.title, "Game (v2)");
+    assert_eq!(game.sort_title, game.title);
+    assert_eq!(game.source_kind, SourceKind::Directory);
+    assert_eq!(game.launch, LaunchConfig::default());
+    assert_eq!(game.steam, SteamConfig::default());
+    assert!(game.assets.is_empty());
+    assert!(catalog.scan_errors.is_empty());
+    assert!(!data.exists());
+}
+
+#[test]
+fn s7_loads_v1_metadata_and_applies_title_fallbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = mkdir(tmp.path(), "repo");
+    let data = tmp.path().join("data");
+    let game = mkdir(&root, "Game");
+    let path = meta_dir(&data, "pc", &game).join("meta.json");
+    fs::write(
+        &path,
+        r#"{
+            "schema_version": 1,
+            "title": "  ",
+            "version": "v1",
+            "summary": "summary",
+            "launch": {"exe":"bin/Game.exe", "args":"--test", "working_dir":"bin"},
+            "steam": {"tags":[" Action ", "", "  ", "Deck"], "proton":{
+                "tool":"proton_experimental", "env":{"LANG":"ja_JP.UTF-8"},
+                "launch_options":"custom %command%"
+            }},
+            "external_ids": {"steam":"123"},
+            "extension": true
+        }"#,
+    )
+    .unwrap();
+    let libraries = [library("pc", &[&root])];
+    let catalog = scan(&libraries, &data);
+    assert!(catalog.scan_errors.is_empty());
+    let game = &catalog.games[0];
+    assert!(game.has_metadata);
+    assert_eq!(game.title, "Game");
+    assert_eq!(game.sort_title, "Game");
+    assert_eq!(game.version.as_deref(), Some("v1"));
+    assert_eq!(game.summary.as_deref(), Some("summary"));
+    assert_eq!(game.launch.exe.as_deref(), Some("bin/Game.exe"));
+    assert_eq!(game.launch.args, "--test");
+    assert_eq!(game.launch.working_dir, "bin");
+    assert_eq!(game.tags, ["Action", "Deck"]);
+    assert_eq!(
+        game.steam.proton.tool.as_deref(),
+        Some("proton_experimental")
+    );
+    assert_eq!(game.steam.proton.env["LANG"], "ja_JP.UTF-8");
+    assert_eq!(game.steam.proton.launch_options, "custom %command%");
+    assert_eq!(game.external_ids["steam"], "123");
+
+    fs::write(
+        path,
+        r#"{"schema_version":1, "title":"Display", "sort_title":"  "}"#,
+    )
+    .unwrap();
+    let catalog = scan(&libraries, &data);
+    assert!(catalog.games[0].has_metadata);
+    assert_eq!(catalog.games[0].sort_title, "Display");
+}
+
+#[test]
+fn s8_reports_bad_metadata_but_keeps_games_and_assets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = mkdir(tmp.path(), "repo");
+    let data = tmp.path().join("data");
+    for (name, invalid_json) in [
+        ("Corrupt", Some("{")),
+        ("Version", Some(r#"{"schema_version":2,"title":"Ignored"}"#)),
+        ("MissingVersion", Some(r#"{"title":"Ignored"}"#)),
+        ("IOError", None),
+    ] {
+        let game = mkdir(&root, name);
+        let metadata = meta_dir(&data, "pc", &game);
+        if let Some(contents) = invalid_json {
+            fs::write(metadata.join("meta.json"), contents).unwrap();
+        } else {
+            mkdir(&metadata, "meta.json");
+        }
+        fs::write(mkdir(&metadata, "assets").join("hero.png"), "").unwrap();
+    }
+    let catalog = scan(&[library("pc", &[&root])], &data);
+    assert_eq!(catalog.games.len(), 4);
+    assert_eq!(catalog.libraries[0].error_count, 4);
+    for game in &catalog.games {
+        assert!(!game.has_metadata);
+        assert_eq!(game.title, game.folder_name);
+        assert_eq!(game.sort_title, game.title);
+        assert!(game.assets.contains_key(&AssetSlot::Hero));
+        assert!(catalog.scan_errors.iter().any(|error| {
+            error.library_id == "pc"
+                && error.item_id.as_deref() == Some(game.id.as_str())
+                && error.path.ends_with("meta.json")
+                && !error.reason.is_empty()
+        }));
+    }
+}
+
+#[test]
+fn s9_discovers_all_asset_slots_in_extension_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = mkdir(tmp.path(), "repo");
+    let data = tmp.path().join("data");
+    let game = mkdir(&root, "Game");
+    let assets = mkdir(&meta_dir(&data, "pc", &game), "assets");
+    for file in [
+        "cover_p.png",
+        "cover_p.webp",
+        "cover_p.jpg",
+        "cover_wide.webp",
+        "cover_wide.jpg",
+        "hero.jpg",
+        "hero.jpeg",
+        "logo.jpeg",
+        "icon.png",
+        "background.png",
+    ] {
+        fs::write(assets.join(file), "").unwrap();
+    }
+    mkdir(&assets, "logo.png");
+    let catalog = scan(&[library("pc", &[&root])], &data);
+    let slots = &catalog.games[0].assets;
+    assert_eq!(slots.len(), AssetSlot::ALL.len());
+    assert_eq!(AssetSlot::parse("background"), None);
+    for (slot, ext) in AssetSlot::ALL
+        .into_iter()
+        .zip(["png", "webp", "jpg", "jpeg", "png"])
+    {
+        assert_eq!(AssetSlot::parse(slot.as_str()), Some(slot));
+        assert_eq!(
+            slots[&slot],
+            assets.join(format!("{}.{ext}", slot.as_str()))
+        );
+    }
+}
+
+#[test]
+fn s10_counts_regular_files_in_nested_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = mkdir(tmp.path(), "repo");
+    let game = mkdir(&root, "Game");
+    let leaf = mkdir(&game, "sub/deep");
+    fs::write(game.join("file"), [1, 2]).unwrap();
+    fs::write(leaf.join("file"), [3, 4, 5]).unwrap();
+    fs::write(leaf.join(".empty"), []).unwrap();
+    mkdir(&game, "empty-dir");
+    let catalog = scan(&[library("pc", &[&root])], &tmp.path().join("data"));
+    assert_eq!(catalog.games[0].file_count, 3);
+    assert_eq!(catalog.games[0].size_bytes, 5);
+    assert!(catalog.scan_errors.is_empty());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn s11_skips_symlinks_to_files_directories_and_cycles() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = mkdir(tmp.path(), "repo");
+    let outside = mkdir(tmp.path(), "outside");
+    let outside_file = outside.join("large");
+    fs::write(&outside_file, [1; 100]).unwrap();
+    let game = mkdir(&root, "Game");
+    fs::write(game.join("real"), [1; 3]).unwrap();
+    let data = tmp.path().join("data");
+    let assets = mkdir(&meta_dir(&data, "pc", &game), "assets");
+    for result in [
+        symlink_dir(&outside, root.join("linked_game")),
+        symlink_dir(&outside, game.join("linked_dir")),
+        symlink_dir(&game, game.join("cycle")),
+        symlink_file(&outside_file, game.join("linked_file")),
+        symlink_file(&outside_file, assets.join("cover_p.png")),
+    ] {
+        if let Err(error) = result {
+            // Windows requires Developer Mode or symlink privileges.
+            if cfg!(windows)
+                && (error.raw_os_error() == Some(1314)
+                    || error.kind() == io::ErrorKind::PermissionDenied)
+            {
+                eprintln!("skipping symlink assertions: {error}");
+                return;
+            }
+            panic!("could not create symlink: {error}");
+        }
+    }
+    let catalog = scan(&[library("pc", &[&root])], &data);
+    assert_eq!(catalog.games.len(), 1);
+    assert_eq!(catalog.games[0].file_count, 1);
+    assert_eq!(catalog.games[0].size_bytes, 3);
+    assert!(catalog.games[0].assets.is_empty());
+    assert!(catalog.scan_errors.is_empty());
+}
+
+#[test]
+fn s12_sorts_games_and_hashes_content_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let root = mkdir(tmp.path(), "repo");
+    let other = mkdir(tmp.path(), "other");
+    let lower = mkdir(&root, "a");
+    let capital = mkdir(&root, "A-capital");
+    let another = mkdir(&root, "A-another");
+    mkdir(&root, "B");
+    let meta_path = meta_dir(&data, "pc", &capital).join("meta.json");
+    let metadata = r#"{"schema_version":1,"sort_title":"A","summary":"old"}"#;
+    fs::write(&meta_path, metadata).unwrap();
+    fs::write(
+        meta_dir(&data, "pc", &another).join("meta.json"),
+        r#"{"schema_version":1,"sort_title":"A"}"#,
+    )
+    .unwrap();
+    mkdir(&other, "A");
+    let libraries = [library("pc", &[&root]), library("other", &[&other])];
+    let initial = scan(&libraries, &data);
+    assert_eq!(initial.etag, scan(&libraries, &data).etag);
+    let hash = initial
+        .etag
+        .strip_prefix("\"catalog-5-")
+        .unwrap()
+        .strip_suffix('"')
+        .unwrap();
+    assert_eq!(hash.len(), 16);
+    assert!(hash
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+    assert_eq!(
+        initial
+            .games
+            .iter()
+            .map(|g| (g.sort_title.as_str(), g.library_id.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("A", "other"),
+            ("A", "pc"),
+            ("A", "pc"),
+            ("a", "pc"),
+            ("B", "pc")
+        ]
+    );
+    assert!(initial.games[1].id < initial.games[2].id);
+    assert_eq!(
+        initial.get_game(&initial.games[3].id).unwrap().root_path,
+        lower
+    );
+
+    fs::write(&meta_path, metadata.replace("old", "new")).unwrap();
+    let edited = scan(&libraries, &data).etag;
+    assert_ne!(edited, initial.etag);
+    let cover = mkdir(&meta_dir(&data, "pc", &lower), "assets").join("cover_p.png");
+    fs::write(&cover, [1]).unwrap();
+    let added = scan(&libraries, &data).etag;
+    assert_ne!(added, edited);
+    let file = fs::OpenOptions::new().write(true).open(&cover).unwrap();
+    let mtime = file.metadata().unwrap().modified().unwrap();
+    file.set_modified(mtime + Duration::from_secs(2)).unwrap();
+    drop(file);
+    let modified = scan(&libraries, &data).etag;
+    assert_ne!(modified, added);
+    fs::write(cover, [1, 2]).unwrap();
+    let resized = scan(&libraries, &data).etag;
+    assert_ne!(resized, modified);
+    mkdir(&root, "New");
+    let more_games = scan(&libraries, &data).etag;
+    assert_ne!(more_games, resized);
+    let mut libraries = libraries;
+    libraries[0].name.push('!');
+    let renamed_library = scan(&libraries, &data).etag;
+    assert_ne!(renamed_library, more_games);
+    fs::write(meta_path, "{").unwrap();
+    assert_ne!(scan(&libraries, &data).etag, renamed_library);
+
+    assert_eq!(
+        format_utc(UNIX_EPOCH + Duration::from_secs(1_797_293_700)),
+        "2026-12-15T00:15:00Z"
+    );
+    assert_eq!(
+        format_utc(UNIX_EPOCH + Duration::from_secs(951_782_400)),
+        "2000-02-29T00:00:00Z"
+    );
+    assert_eq!(
+        format_utc(UNIX_EPOCH - Duration::from_millis(1)),
+        "1969-12-31T23:59:59Z"
+    );
+}
+
+#[test]
+fn library_snapshot_computes_total_size_and_preview_cover_priority() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let root = mkdir(tmp.path(), "repo");
+    for (name, size, files) in [
+        ("G1", 10, &["cover_p.png", "hero.png", "cover_wide.jpg"][..]),
+        ("G2", 20, &["cover_p.png", "hero.webp"][..]),
+        ("G3", 30, &["cover_p.jpg"][..]),
+        ("G4", 40, &["cover_wide.png"][..]),
+        ("G5", 50, &["cover_p.png"][..]),
+        ("G6", 60, &[]),
+    ] {
+        let game = mkdir(&root, name);
+        fs::write(game.join("data.bin"), vec![0u8; size]).unwrap();
+        if !files.is_empty() {
+            let assets = mkdir(&meta_dir(&data, "pc", &game), "assets");
+            for file in files {
+                fs::write(assets.join(file), b"img").unwrap();
+            }
+        }
+    }
+    let mut catalog = scan(&[library("pc", &[&root])], &data);
+    let lib = &catalog.libraries[0];
+    assert_eq!(lib.total_size_bytes, 210);
+    assert_eq!(lib.cover_path, None);
+    let expected_covers: Vec<_> = [
+        ("G1", AssetSlot::CoverWide),
+        ("G2", AssetSlot::Hero),
+        ("G3", AssetSlot::CoverP),
+        ("G4", AssetSlot::CoverWide),
+    ]
+    .into_iter()
+    .map(|(name, slot)| (compute_item_id("pc", &root.join(name)), slot))
+    .collect();
+    assert_eq!(lib.preview_covers, expected_covers);
+
+    // Reloading game meta updates preview_covers dynamically.
+    let g1_id = compute_item_id("pc", &root.join("G1"));
+    fs::remove_file(data.join("meta").join(&g1_id).join("assets/cover_wide.jpg")).unwrap();
+    let mut g1 = catalog.get_game(&g1_id).unwrap().clone();
+    let mut errs = Vec::new();
+    read_game_meta(&mut g1, &data, &mut errs);
+    catalog.reload_game_meta(g1, errs);
+    assert_eq!(
+        catalog.libraries[0].preview_covers[0],
+        (g1_id, AssetSlot::Hero)
+    );
+}
+
+#[test]
+fn incremental_etag_matches_full_with_duplicate_errors_and_directory_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = mkdir(temp.path(), "repo");
+    mkdir(&root, "Game");
+    let mut catalog = scan(&[library("pc", &[&root])], &temp.path().join("data"));
+    let original = catalog.etag.clone();
+    let mut game = catalog.games[0].clone();
+    let error = scan_error("pc", Some(&game.id), &game.root_path, "test error");
+
+    catalog.reload_game_meta(game.clone(), vec![error.clone(), error]);
+    let with_errors = catalog.etag.clone();
+    assert_ne!(with_errors, original);
+    catalog.recompute_etag();
+    assert_eq!(catalog.etag, with_errors);
+    catalog.reload_game_meta(game.clone(), Vec::new());
+    assert_eq!(catalog.etag, original);
+
+    game.root_path = root.join("Moved");
+    catalog.reload_game_meta(game, Vec::new());
+    let moved = catalog.etag.clone();
+    assert_ne!(moved, original);
+    catalog.recompute_etag();
+    assert_eq!(catalog.etag, moved);
+}
+
+#[test]
+fn reload_game_meta_timing_at_catalog_scale() {
+    const SAMPLES: u32 = 30;
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let root = mkdir(temp.path(), "repo");
+    mkdir(&root, "G0000");
+    let sample = scan(&[library("pc", &[&root])], &data);
+    let base = &sample.games[0];
+
+    for count in [100, 1000] {
+        let mut catalog = sample.clone();
+        catalog.games = (0..count)
+            .map(|index| {
+                let mut game = base.clone();
+                game.id = format!("game-{index:04}");
+                game.folder_name = format!("G{index:04}");
+                game.root_path = root.join(&game.folder_name);
+                game.title.clone_from(&game.folder_name);
+                game.sort_title.clone_from(&game.title);
+                game
+            })
+            .collect();
+        catalog.games_by_id = catalog
+            .games
+            .iter()
+            .enumerate()
+            .map(|(index, game)| (game.id.clone(), index))
+            .collect();
+        catalog.libraries[0].game_count = count;
+        catalog.recompute_etag();
+
+        let mut reload = Duration::ZERO;
+        let mut full = Duration::ZERO;
+        let mut full_catalog = catalog.clone();
+        for n in 0..SAMPLES {
+            let mut game = catalog.games[count / 2].clone();
+            game.summary = Some(format!("Updated summary {n}"));
+            let previous = catalog.etag.clone();
+            let next = game.clone();
+            let start = Instant::now();
+            catalog.reload_game_meta(game, Vec::new());
+            reload += start.elapsed();
+            assert_ne!(catalog.etag, previous);
+            assert_eq!(catalog.get_game(&next.id), Some(&next));
+
+            full_catalog.games[count / 2] = next;
+            let start = Instant::now();
+            full_catalog.recompute_etag();
+            full += start.elapsed();
+            assert_eq!(catalog.etag, full_catalog.etag);
+        }
+        let current = catalog.etag.clone();
+        catalog.reload_game_meta(catalog.games[count / 2].clone(), Vec::new());
+        assert_eq!(catalog.etag, current);
+
+        eprintln!(
+            "{count} games ({SAMPLES} samples): reload_game_meta {:?}, full ETag {:?}, {:.1}x",
+            reload / SAMPLES,
+            full / SAMPLES,
+            full.as_secs_f64() / reload.as_secs_f64()
+        );
+    }
+}
+
+#[test]
+fn library_cover_read_and_single_library_replace_update_etag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let pc = mkdir(tmp.path(), "pc");
+    let indie = mkdir(tmp.path(), "indie");
+    mkdir(&pc, "Alpha");
+    mkdir(&indie, "Beta");
+
+    let mut catalog = scan(&[library("pc", &[&pc]), library("indie", &[&indie])], &data);
+    let initial_etag = catalog.etag.clone();
+
+    let lib_cover_dir = mkdir(&data.join("libraries"), "pc");
+    let cover_path = lib_cover_dir.join("cover.png");
+    fs::write(&cover_path, b"\x89PNG\r\n\x1a\ncover-v1").unwrap();
+    let (found, digest_v1) = read_library_cover(&data, "pc");
+    assert_eq!(found.as_deref(), Some(cover_path.as_path()));
+    let snap = catalog
+        .reload_library_cover("pc", found, digest_v1)
+        .unwrap();
+    assert_eq!(snap.cover_path.as_deref(), Some(cover_path.as_path()));
+    assert_eq!(snap.cover_digest, digest_v1);
+    let etag_v1 = catalog.etag.clone();
+    assert_ne!(etag_v1, initial_etag);
+
+    fs::write(&cover_path, b"\x89PNG\r\n\x1a\ncover-v2").unwrap();
+    let (found2, digest_v2) = read_library_cover(&data, "pc");
+    assert_ne!(digest_v1, digest_v2);
+    let snap = catalog
+        .reload_library_cover("pc", found2, digest_v2)
+        .unwrap();
+    assert_eq!(snap.cover_digest, digest_v2);
+    assert_ne!(catalog.etag, etag_v1);
+
+    // Single library scan + replace leaves the other library intact.
+    let added = mkdir(&pc, "Gamma");
+    fs::write(added.join("bin"), [1u8; 42]).unwrap();
+    let (pc_snap, pc_games, pc_errors) = scan_single_library(&library("pc", &[&pc]), &data);
+    assert_eq!(pc_snap.game_count, 2);
+    assert_eq!(pc_snap.total_size_bytes, 42);
+    catalog.replace_library(
+        "pc",
+        pc_snap,
+        pc_games,
+        pc_errors,
+        "2026-12-20T00:00:00Z".into(),
+        12,
+    );
+    assert_eq!(catalog.games.len(), 3);
+    assert_eq!(catalog.libraries[0].game_count, 2);
+    assert_eq!(catalog.libraries[1].game_count, 1);
+    assert_eq!(catalog.duration_ms, 12);
+    assert_eq!(catalog.scanned_at, "2026-12-20T00:00:00Z");
+    for (i, game) in catalog.games.iter().enumerate() {
+        assert_eq!(catalog.games_by_id[&game.id], i);
+    }
+}
+
+#[test]
+fn scan_single_library_with_progress_reports_start_and_each_item() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("lib");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    for name in ["Alpha", "Beta"] {
+        let game = mkdir(&root, name);
+        fs::write(game.join("run.exe"), [1u8; 8]).unwrap();
+    }
+    let mut updates = Vec::new();
+    let (snap, _, _) =
+        scan_single_library_with_progress(&library("pc", &[&root]), &data, |progress| {
+            updates.push(progress);
+        });
+    assert_eq!(snap.game_count, 2);
+    assert_eq!(updates.len(), 3);
+    assert_eq!(
+        updates[0],
+        ScanProgress {
+            processed: 0,
+            total: 2,
+            current_item: None,
+        }
+    );
+    assert_eq!(updates[1].processed, 1);
+    assert_eq!(updates[1].total, 2);
+    assert!(updates[1].current_item.is_some());
+    assert_eq!(updates[2].processed, 2);
+    assert_eq!(updates[2].total, 2);
+    assert!(updates[2].current_item.is_some());
+}
+
+pub fn empty_from_config(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
+    let libraries: Vec<_> = libraries
+        .iter()
+        .cloned()
+        .map(|config| StoredLibrary {
+            config,
+            scan: crate::db::LibraryScanStats {
+                game_count: 0,
+                error_count: 0,
+                total_size_bytes: 0,
+                last_scanned_at: None,
+                last_duration_ms: 0,
+            },
+            updated_at: String::new(),
+        })
+        .collect();
+    from_storage(&libraries, Vec::new(), Vec::new(), data_dir)
+}
+
+pub fn scan(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
+    let started = Instant::now();
+    let scanned_at = format_utc(SystemTime::now());
+    let mut snapshots = Vec::with_capacity(libraries.len());
+    let mut games = Vec::new();
+    let mut scan_errors = Vec::new();
+    for library in libraries {
+        let (snapshot, lib_games, lib_errors) = scan_single_library(library, data_dir);
+        snapshots.push(snapshot);
+        games.extend(lib_games);
+        scan_errors.extend(lib_errors);
+    }
+    sort_games(&mut games);
+    scan_errors.sort_unstable();
+    let games_by_id = games
+        .iter()
+        .enumerate()
+        .map(|(index, game)| (game.id.clone(), index))
+        .collect();
+    let mut catalog = Catalog {
+        libraries: snapshots,
+        games,
+        games_by_id,
+        scanned_at,
+        scan_times: BTreeMap::new(),
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        etag: String::new(),
+        game_fingerprint: [0; 32],
+        index_fingerprint: [0; 32],
+        error_fingerprint: 0,
+        scan_errors,
+        source_paths: libraries
+            .iter()
+            .flat_map(|library| library.paths.iter().cloned())
+            .collect(),
+    };
+    catalog.recompute_etag();
+    catalog
+}
