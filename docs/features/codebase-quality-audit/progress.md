@@ -8,13 +8,13 @@
 
 ## 阶段检查表
 
-- [ ] **阶段 1：基础设施收敛、性能百倍热点优化与低风险解耦**
-  - [ ] 抽离 `core/src/util.rs`（`format_utc`、`hex_encode`、`LibraryWriteLocks`）
-  - [ ] 反转 `distribution.rs -> api.rs` 依赖并补齐独立单测
-  - [ ] `Catalog::reload_game_meta` 改为 O(1) 增量 ETag 并记录千级游戏耗时对比
-  - [ ] `AuthStore` 会话 `last_used_at` 改为单条 SQLite `UPDATE`；`LoginRateLimiter` 增加 IP 维度隔离
-  - [ ] `PluginRuntime` 缓存预编译 Lua 字节码
-  - [ ] 修复 `plugins/vndb/main.lua` 未读取 `title_lang` 死配置与 `jobs.rs` `finish_job` 失败滞留隐患
+- [x] **阶段 1：基础设施收敛、性能百倍热点优化与低风险解耦**
+  - [x] 抽离 `core/src/util.rs`（`format_utc`、`hex_encode`、`LibraryWriteLocks`）
+  - [x] 反转 `distribution.rs -> api.rs` 依赖并补齐独立单测
+  - [x] `Catalog::reload_game_meta` 改为 O(1) 增量 ETag 并记录千级游戏耗时对比
+  - [x] `AuthStore` 会话 `last_used_at` 改为单条 SQLite `UPDATE`；`LoginRateLimiter` 增加 IP 维度隔离
+  - [x] `PluginRuntime` 缓存预编译 Lua 字节码
+  - [x] 修复 `plugins/vndb/main.lua` 未读取 `title_lang` 死配置与 `jobs.rs` `finish_job` 失败滞留隐患
 - [ ] **阶段 2：匹配引擎独立化、扫描器加固与去硬编码**
   - [ ] 合并匹配与清洗逻辑至 `core/src/plugin/matcher.rs`，清理裸 `#[cfg(test)]`
   - [ ] 引入 `unicode-normalization` (NFKC) 替代手写假名映射表，收敛 `MatchScoringConfig`
@@ -42,3 +42,8 @@
 
 - **2026-12-24**：完成全仓三路只读代码质量审计并落盘 `design.md` 与 `progress.md`，等待用户确认后启动阶段 1。
 - **2026-12-24**：补充「测试架构瘦身与集成测试迁出 `core/tests/`」方案及验收目标至 `design.md` 与 `progress.md`。
+- **2026-12-24**：完成**阶段 1**（Codex `gpt-6.2-sol`，`thread_id`: `01a2a415-9918-7b91-bb4f-78ea895fc3cc`）：
+  - 新建 `core/src/util.rs` 收敛 `format_utc`、`hex_encode` 与 `LibraryWriteLocks`；反转 `distribution.rs -> api.rs` 依赖并补齐单测。
+  - `Catalog::reload_game_meta` 改为 O(1) 增量 ETag，实测（debug 构建，各 30 次均值）：100 款游戏 `3.315 ms -> 79.756 µs`（**41.6×**），1,000 款游戏 `32.451 ms -> 89.266 µs`（**363.5×**）。
+  - `AuthStore` 会话 `last_used_at` 改为单条 SQLite `UPDATE`；`LoginRateLimiter` 增加 IP 维度隔离；`PluginRuntime` 缓存预编译 Lua 字节码；修复 `plugins/vndb/main.lua` `title_lang` 与 `jobs.rs` `finish_job` 失败释放占用。
+  - 验证通过：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（168 项全绿），以及 HTTP ETag/304、ZIP、双回环 IP `429`/`200` 冒烟验证。
