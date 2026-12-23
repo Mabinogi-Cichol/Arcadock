@@ -2,13 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex as SyncMutex, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Instant, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -30,14 +31,16 @@ use crate::config::{
     LibraryConfig, ScanConfig, ScrapeMode, ScraperConfig, SystemSettings,
 };
 use crate::db::{Db, DbError, LibraryScanStats};
-use crate::distribution::{self, ZipLimits};
+use crate::distribution::{self, DistributionError, ZipLimits};
 use crate::plugin::{
     jobs::{JobStartError, ScrapeJobManager},
     run_local,
     runtime::FetchRequest,
     settings::{NetworkSettings, PluginSettings},
-    LibraryWriteLocks, ScraperManager, SettingsError,
+    ScraperManager, SettingsError,
 };
+
+use crate::util::{format_utc, hex_encode, LibraryWriteLocks};
 
 const SESSION_COOKIE_NAME: &str = "arcadock_session";
 const REMEMBER_ME_MAX_AGE_SECS: u64 = 34_560_000;
@@ -335,7 +338,7 @@ impl AppState {
                 self.update_scan_progress(&library.id, progress);
             },
         );
-        let scanned_at = catalog::format_utc(SystemTime::now());
+        let scanned_at = format_utc(SystemTime::now());
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let stats = LibraryScanStats {
             game_count: snapshot.game_count as u64,
@@ -513,6 +516,16 @@ pub(crate) enum ApiError {
     InvalidMeta,
     InvalidImage,
     PayloadTooLarge,
+}
+
+impl From<DistributionError> for ApiError {
+    fn from(error: DistributionError) -> Self {
+        match error {
+            DistributionError::AssetNotFound => ASSET_NOT_FOUND,
+            DistributionError::DirectoryNotFound => DIRECTORY_NOT_FOUND,
+            DistributionError::Internal => Self::Internal,
+        }
+    }
 }
 
 impl From<DbError> for ApiError {
@@ -710,15 +723,6 @@ fn json_response(value: Value) -> Response {
         Json(value),
     )
         .into_response()
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
 }
 
 fn scoped_etag(base_etag: &str, fingerprint: &str) -> String {
@@ -1001,6 +1005,7 @@ struct LoginRequest {
 async fn auth_login(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     payload: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(payload) = payload.map_err(|_| ApiError::BadRequest("invalid login payload"))?;
@@ -1012,6 +1017,7 @@ async fn auth_login(
             &payload.password,
             payload.remember_me,
             request_user_agent(&headers),
+            peer.map(|Extension(ConnectInfo(addr))| addr.ip().to_canonical()),
         )
         .await?;
     let mut response = json_response(json!({ "user": issued.user }));
@@ -1487,7 +1493,9 @@ async fn download_with_limits(
             (game.folder_name.clone(), game.root_path.clone())
         }
     };
-    distribution::download(id, folder_name, root, limits).await
+    distribution::download(id, folder_name, root, limits)
+        .await
+        .map_err(Into::into)
 }
 
 pub async fn api_not_found() -> ApiError {
@@ -2378,7 +2386,7 @@ async fn change_libraries(
                     .iter()
                     .find(|library| library.id == *id)
                     .expect("library to save");
-                let now = catalog::format_utc(SystemTime::now());
+                let now = format_utc(SystemTime::now());
                 let needs_scan = if let Some(previous) = state.db.get_library(id)? {
                     let needs_scan = previous.config.paths != target.paths
                         || previous.config.scan != target.scan;
@@ -2780,7 +2788,7 @@ async fn edit_game(
             &id,
             &game.stored_metadata(),
             &errors,
-            &catalog::format_utc(SystemTime::now()),
+            &format_utc(SystemTime::now()),
         )?;
         let mut catalog = state
             .catalog
@@ -4006,7 +4014,7 @@ mod tests {
                 let library = state.db.get_library("local").unwrap().unwrap().config;
                 state
                     .db
-                    .update_library_config(&library, true, &catalog::format_utc(SystemTime::now()))
+                    .update_library_config(&library, true, &format_utc(SystemTime::now()))
                     .unwrap();
                 state.spawn_library_scans(vec!["local".into()]);
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -6046,6 +6054,43 @@ mod tests {
         )
         .await;
         assert_error(blocked, StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED").await;
+    }
+
+    #[tokio::test]
+    async fn auth_login_scopes_lockout_to_socket_peer() {
+        let fixture = Fixture::new("Peer Rate Limit");
+        let _ = fixture.setup_admin_cookie().await;
+        let router = fixture.router();
+        let login = |peer: &str, password: &str, forwarded: &str| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-forwarded-for", forwarded)
+                .body(Body::from(
+                    json!({"username": "admin", "password": password}).to_string(),
+                ))
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+            router.clone().oneshot(request)
+        };
+
+        for _ in 0..10 {
+            let failure = login("192.0.2.1:1000", "wrong-password", "192.0.2.2")
+                .await
+                .unwrap();
+            assert_error(failure, StatusCode::UNAUTHORIZED, "INVALID_CREDENTIALS").await;
+        }
+        let blocked = login("192.0.2.1:2000", "admin-pass-123", "192.0.2.3")
+            .await
+            .unwrap();
+        assert_error(blocked, StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED").await;
+        let allowed = login("192.0.2.2:1000", "admin-pass-123", "192.0.2.1")
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
     }
 
     #[tokio::test]

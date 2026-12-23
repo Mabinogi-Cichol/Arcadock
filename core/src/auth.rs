@@ -1,8 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
-use std::fmt::{self, Write as _};
+use std::fmt;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, PoisonError, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -12,6 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::db::Db;
+use crate::util::{format_utc, hex_encode, system_time_to_epoch_secs};
 
 const MAX_SESSIONS_PER_USER: usize = 16;
 const TOUCH_THROTTLE_SECS: i128 = 3600;
@@ -322,8 +324,10 @@ struct RateLimitEntry {
     locked_until: Option<Instant>,
 }
 
+type LoginKey = (Option<IpAddr>, String);
+
 struct LoginRateLimiter {
-    entries: StdMutex<HashMap<String, RateLimitEntry>>,
+    entries: StdMutex<HashMap<LoginKey, RateLimitEntry>>,
 }
 
 impl LoginRateLimiter {
@@ -333,7 +337,7 @@ impl LoginRateLimiter {
         }
     }
 
-    fn is_locked(&self, key: &str, now: Instant) -> bool {
+    fn is_locked(&self, key: &LoginKey, now: Instant) -> bool {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(entry) = entries.get_mut(key) else {
             return false;
@@ -353,9 +357,9 @@ impl LoginRateLimiter {
         false
     }
 
-    fn record_failure(&self, key: &str, now: Instant) {
+    fn record_failure(&self, key: LoginKey, now: Instant) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if !entries.contains_key(key) && entries.len() >= LOGIN_MAX_ENTRIES {
+        if !entries.contains_key(&key) && entries.len() >= LOGIN_MAX_ENTRIES {
             entries.retain(|_, entry| {
                 let locked = entry.locked_until.is_some_and(|until| now < until);
                 entry
@@ -377,12 +381,10 @@ impl LoginRateLimiter {
                 }
             }
         }
-        let entry = entries
-            .entry(key.to_owned())
-            .or_insert_with(|| RateLimitEntry {
-                failures: Vec::new(),
-                locked_until: None,
-            });
+        let entry = entries.entry(key).or_insert_with(|| RateLimitEntry {
+            failures: Vec::new(),
+            locked_until: None,
+        });
         entry
             .failures
             .retain(|timestamp| now.duration_since(*timestamp) < LOGIN_WINDOW);
@@ -393,7 +395,7 @@ impl LoginRateLimiter {
         }
     }
 
-    fn clear(&self, key: &str) {
+    fn clear(&self, key: &LoginKey) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.remove(key);
     }
@@ -509,8 +511,9 @@ impl AuthStore {
         password: &str,
         remember_me: bool,
         user_agent: &str,
+        ip: Option<IpAddr>,
     ) -> Result<IssuedSession, AuthError> {
-        let key = username.trim().to_ascii_lowercase();
+        let key = (ip, username.trim().to_ascii_lowercase());
         let now_instant = Instant::now();
         if self.rate_limiter.is_locked(&key, now_instant) {
             return Err(AuthError::RateLimited);
@@ -521,20 +524,20 @@ impl AuthStore {
             guard
                 .users
                 .iter()
-                .find(|user| user.username.eq_ignore_ascii_case(&key))
+                .find(|user| user.username.eq_ignore_ascii_case(&key.1))
                 .cloned()
         };
 
         let Some(user) = target else {
             let dummy = dummy_password_hash().to_owned();
             let _ = verify_password_blocking(password.to_owned(), dummy).await;
-            self.rate_limiter.record_failure(&key, Instant::now());
+            self.rate_limiter.record_failure(key, Instant::now());
             return Err(AuthError::InvalidCredentials);
         };
 
         let valid = verify_password_blocking(password.to_owned(), user.password_hash.clone()).await;
         if !valid {
-            self.rate_limiter.record_failure(&key, Instant::now());
+            self.rate_limiter.record_failure(key, Instant::now());
             return Err(AuthError::InvalidCredentials);
         }
         if user.disabled {
@@ -617,10 +620,14 @@ impl AuthStore {
         }
 
         let write_guard = self.write_lock.clone().lock_owned().await;
-        let mut sessions = {
+        let index = {
             let guard = self.state.read().unwrap_or_else(PoisonError::into_inner);
-            let session = guard.sessions.iter().find(|s| s.token_hash == token_hash)?;
-            let _user = guard
+            let index = guard
+                .sessions
+                .iter()
+                .position(|s| s.token_hash == token_hash)?;
+            let session = &guard.sessions[index];
+            guard
                 .users
                 .iter()
                 .find(|u| u.id == session.user_id && !u.disabled)?;
@@ -633,17 +640,30 @@ impl AuthStore {
                     refresh_cookie: false,
                 });
             }
-            guard.sessions.clone()
+            index
         };
 
+        let db = self.db.clone();
+        let state = self.state.clone();
         let now_str = format_utc(now);
-        sessions
-            .iter_mut()
-            .find(|s| s.token_hash == token_hash)
-            .expect("session exists under the write mutex")
-            .last_used_at = now_str;
-        let refresh_cookie = match self.persist(write_guard, None, Some(sessions)).await {
-            Ok(()) => true,
+        let id = session_id.clone();
+        let refresh_cookie = match tokio::task::spawn_blocking(move || {
+            let _guard = write_guard;
+            let updated = db.update_session_last_used(&id, &now_str)?;
+            if updated {
+                state
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .sessions[index]
+                    .last_used_at = now_str;
+            }
+            Ok::<_, crate::db::DbError>(updated)
+        })
+        .await
+        .map_err(|error| AuthError::Storage(error.to_string()))
+        .and_then(|result| result.map_err(|error| AuthError::Storage(error.to_string())))
+        {
+            Ok(updated) => updated,
             Err(error) => {
                 tracing::warn!(%error, "could not update session last_used_at");
                 false
@@ -1102,7 +1122,7 @@ fn dummy_password_hash() -> &'static str {
 fn random_hex(num_bytes: usize) -> String {
     let mut bytes = vec![0u8; num_bytes];
     OsRng.fill_bytes(&mut bytes);
-    encode_lower_hex(&bytes)
+    hex_encode(&bytes)
 }
 
 fn random_prefixed_id(prefix: &str, num_bytes: usize) -> String {
@@ -1111,44 +1131,7 @@ fn random_prefixed_id(prefix: &str, num_bytes: usize) -> String {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
-    encode_lower_hex(&digest)
-}
-
-fn encode_lower_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
-}
-
-fn system_time_to_epoch_secs(time: SystemTime) -> i128 {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(duration) => i128::from(duration.as_secs()),
-        Err(error) => {
-            let duration = error.duration();
-            -i128::from(duration.as_secs()) - i128::from(duration.subsec_nanos() != 0)
-        }
-    }
-}
-
-fn format_utc(time: SystemTime) -> String {
-    let seconds = system_time_to_epoch_secs(time);
-    let day_seconds = seconds.rem_euclid(86_400);
-    let (hour, minute, second) = (day_seconds / 3600, day_seconds / 60 % 60, day_seconds % 60);
-
-    // Use 400-year Gregorian cycles starting in March so leap days end the year.
-    let days = seconds.div_euclid(86_400) + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let march_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
-    let month = (march_month + 2) % 12 + 1;
-    let year = era * 400 + year_of_era + i128::from(month < 3);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    hex_encode(&digest)
 }
 
 fn parse_rfc3339_utc(value: &str) -> Option<i128> {
@@ -1260,7 +1243,7 @@ mod tests {
             .await
             .unwrap();
         let revoked = store
-            .login("admin", "password-1234", true, "other")
+            .login("admin", "password-1234", true, "other", None)
             .await
             .unwrap();
         store.logout_token(&revoked.raw_token).await.unwrap();
@@ -1349,11 +1332,11 @@ mod tests {
         assert_eq!(user.library_access.library_ids, vec!["a", "b"]);
 
         let s1 = store
-            .login("DECK", "deck-password-1", true, "Deck-1")
+            .login("DECK", "deck-password-1", true, "Deck-1", None)
             .await
             .unwrap();
         let s2 = store
-            .login("deck", "deck-password-1", false, "Deck-2")
+            .login("deck", "deck-password-1", false, "Deck-2", None)
             .await
             .unwrap();
         assert!(store.authenticate_token(&s1.raw_token).await.is_some());
@@ -1381,7 +1364,7 @@ mod tests {
 
         // Disabling revokes all sessions and blocks login.
         let s3 = store
-            .login("deck", "deck-password-3", true, "Deck-3")
+            .login("deck", "deck-password-3", true, "Deck-3", None)
             .await
             .unwrap();
         store
@@ -1399,7 +1382,9 @@ mod tests {
             .unwrap();
         assert!(store.authenticate_token(&s3.raw_token).await.is_none());
         assert!(matches!(
-            store.login("deck", "deck-password-3", true, "Deck-4").await,
+            store
+                .login("deck", "deck-password-3", true, "Deck-4", None)
+                .await,
             Err(AuthError::UserDisabled)
         ));
     }
@@ -1414,7 +1399,13 @@ mod tests {
         let mut tokens = vec![first.raw_token];
         for i in 1..=16 {
             let issued = store
-                .login("admin", "admin-password-1", true, &format!("device-{i}"))
+                .login(
+                    "admin",
+                    "admin-password-1",
+                    true,
+                    &format!("device-{i}"),
+                    None,
+                )
                 .await
                 .unwrap();
             tokens.push(issued.raw_token);
@@ -1447,12 +1438,34 @@ mod tests {
             .await
             .unwrap();
         assert!(auth_after.refresh_cookie);
+        let stored = store
+            .db
+            .get_session_by_token_hash(&sha256_hex(issued.raw_token.as_bytes()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.last_used_at, format_utc(after));
 
         let auth_again = store
             .authenticate_token_at(&issued.raw_token, after + Duration::from_secs(60))
             .await
             .unwrap();
         assert!(!auth_again.refresh_cookie);
+    }
+
+    #[test]
+    fn rate_limit_buckets_are_isolated_by_ip_and_username() {
+        let limiter = LoginRateLimiter::new();
+        let now = Instant::now();
+        let ip = Some("192.0.2.1".parse().unwrap());
+        let blocked = (ip, "admin".into());
+        for _ in 0..LOGIN_MAX_FAILURES {
+            limiter.record_failure(blocked.clone(), now);
+        }
+
+        assert!(limiter.is_locked(&blocked, now));
+        assert!(!limiter.is_locked(&(Some("192.0.2.2".parse().unwrap()), "admin".into()), now));
+        assert!(!limiter.is_locked(&(ip, "other".into()), now));
+        assert!(!limiter.is_locked(&(None, "admin".into()), now));
     }
 
     #[tokio::test]
@@ -1465,21 +1478,21 @@ mod tests {
 
         for _ in 0..LOGIN_MAX_FAILURES {
             let err = store
-                .login("ADMIN", "wrong-password", false, "browser")
+                .login("ADMIN", "wrong-password", false, "browser", None)
                 .await
                 .unwrap_err();
             assert!(matches!(err, AuthError::InvalidCredentials));
         }
         let locked = store
-            .login("admin", "admin-password-1", false, "browser")
+            .login("admin", "admin-password-1", false, "browser", None)
             .await
             .unwrap_err();
         assert!(matches!(locked, AuthError::RateLimited));
 
         // Direct limiter check confirms clearing after success resets window.
-        store.rate_limiter.clear("admin");
+        store.rate_limiter.clear(&(None, "admin".into()));
         assert!(store
-            .login("admin", "admin-password-1", false, "browser")
+            .login("admin", "admin-password-1", false, "browser", None)
             .await
             .is_ok());
     }

@@ -644,15 +644,10 @@ impl Db {
         upsert_session(&*self.lock()?, session)
     }
 
-    #[cfg(test)]
-    pub fn update_session_last_used(
-        &self,
-        token_hash: &str,
-        last_used_at: &str,
-    ) -> Result<bool, DbError> {
+    pub fn update_session_last_used(&self, id: &str, last_used_at: &str) -> Result<bool, DbError> {
         Ok(self.lock()?.execute(
-            "UPDATE sessions SET last_used_at = ?2 WHERE token_hash = ?1",
-            [token_hash, last_used_at],
+            "UPDATE sessions SET last_used_at = ? WHERE id = ?",
+            [last_used_at, id],
         )? != 0)
     }
 
@@ -1756,16 +1751,13 @@ mod tests {
         assert_eq!(db.list_users().unwrap().len(), 1);
         assert_eq!(db.list_sessions().unwrap().len(), 1);
 
-        let previous_token_hash = session.token_hash.clone();
         session.token_hash = "rotated-fixture-token-hash".into();
         session.remember_me = true;
         db.upsert_session(&session).unwrap();
         assert!(!db
-            .update_session_last_used(&previous_token_hash, UPDATED)
+            .update_session_last_used("missing-session", UPDATED)
             .unwrap());
-        assert!(db
-            .update_session_last_used(&session.token_hash, UPDATED)
-            .unwrap());
+        assert!(db.update_session_last_used(&session.id, UPDATED).unwrap());
         session.last_used_at = UPDATED.into();
         let stored = db
             .get_session_by_token_hash(&session.token_hash)

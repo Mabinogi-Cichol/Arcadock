@@ -6,9 +6,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::catalog::{format_utc, Catalog};
+use crate::catalog::Catalog;
 use crate::config::{ScrapeMode, ScraperConfig};
 use crate::db::{Db, DbError, StoredJob, StoredJobItem, JOB_HISTORY_LIMIT};
+
+use crate::util::format_utc;
 
 use super::{run_local, AutoScrapeStatus, ScraperManager};
 
@@ -390,15 +392,14 @@ impl ScrapeJobManager {
             } else {
                 ScrapeJobStatus::Completed
             };
-            let summary = &jobs.active[&id].snapshot.summary;
+            let mut job = jobs.active.remove(&id).expect("active job exists").snapshot;
             let pruned = self.db.finish_job(
                 &id,
                 status.as_str(),
-                summary.total as u64,
-                summary.processed as u64,
+                job.summary.total as u64,
+                job.summary.processed as u64,
                 &format_utc(SystemTime::now()),
             )?;
-            let mut job = jobs.active.remove(&id).expect("active job exists").snapshot;
             job.summary.status = status;
             jobs.history.insert(id, job);
             for id in pruned {
@@ -546,6 +547,65 @@ mod tests {
         assert_eq!(running.summary.processed, 1);
         assert_eq!(running.items[0].item_id, "game");
         assert_eq!(running.items[0].warnings, ["warning"]);
+    }
+
+    #[tokio::test]
+    async fn finish_job_storage_error_releases_library_for_next_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(RwLock::new(catalog::empty_from_config(&[], dir.path())));
+        let path = dir.path().join("arcadock.db");
+        let db = Db::open(&path).unwrap();
+        let scraper = Arc::new(ScraperManager::new(
+            dir.path().into(),
+            catalog,
+            db.clone(),
+            Default::default(),
+            Default::default(),
+        ));
+        let jobs = Arc::new(ScrapeJobManager::load(db.clone()).unwrap());
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_finish BEFORE UPDATE OF finished_at ON jobs
+             WHEN NEW.finished_at IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'cannot finish job'); END;",
+            )
+            .unwrap();
+
+        let start = || {
+            jobs.start_library_job(
+                scraper.clone(),
+                "pc".into(),
+                Vec::new(),
+                ScraperConfig::default(),
+                None,
+            )
+            .unwrap()
+            .summary
+            .id
+        };
+        let first = start();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while jobs.get_job(&first).is_some() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let stored = db.get_job(&first).unwrap().unwrap();
+        assert_eq!(stored.status, "running");
+        assert!(stored.finished_at.is_none());
+
+        connection
+            .execute_batch("DROP TRIGGER reject_finish")
+            .unwrap();
+        let next = start();
+        assert_ne!(first, next);
+        wait_until(&jobs, &next, |job| {
+            matches!(job.summary.status, ScrapeJobStatus::Completed)
+        })
+        .await;
+        assert_eq!(db.get_job(&next).unwrap().unwrap().status, "completed");
     }
 
     #[tokio::test]

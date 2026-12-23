@@ -6,6 +6,7 @@ mod db;
 mod distribution;
 mod embed;
 mod plugin;
+mod util;
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -40,7 +41,7 @@ fn load_index(
     config: &AppConfig,
 ) -> Result<(Db, catalog::Catalog, Vec<String>), Box<dyn std::error::Error + Send + Sync>> {
     let db = Db::open(&config.data_dir.join("arcadock.db"))?;
-    let now = catalog::format_utc(std::time::SystemTime::now());
+    let now = util::format_utc(std::time::SystemTime::now());
     if !db.libraries_seeded()? {
         db.seed_libraries(&config.seed_libraries()?, &now)?;
     }
@@ -185,9 +186,12 @@ async fn main() -> ExitCode {
     state.spawn_library_scans(pending_scans);
 
     let app = build_app(state);
-    if let Err(error) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
+    if let Err(error) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
     {
         tracing::error!(%error, "server failed");
         return ExitCode::FAILURE;

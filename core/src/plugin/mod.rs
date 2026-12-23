@@ -5,12 +5,12 @@ pub mod runtime;
 pub mod settings;
 pub mod writer;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -19,9 +19,12 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
 use crate::catalog::{preview_library_scan, AssetSlot, Catalog, GameRecord};
 use crate::config::{LibraryConfig, ScrapeMode, ScraperConfig};
 use crate::db::{Db, DbError};
+use crate::util::LibraryWriteLocks;
 
 use manifest::{PluginManifest, PluginSettingType};
-use runtime::{FetchRequest, PluginContext, PluginRuntime, PluginTestResult, SearchCandidate};
+use runtime::{
+    FetchRequest, PluginContext, PluginRuntime, PluginScript, PluginTestResult, SearchCandidate,
+};
 use settings::{NetworkSettings, PluginSettings, PluginSettingsEntry};
 use writer::{
     build_search_queries, match_score, merge_and_write_meta, title_letters, ApplyResult,
@@ -56,7 +59,7 @@ pub struct PluginInfo {
 struct LoadedPlugin {
     manifest: PluginManifest,
     source: PluginSource,
-    script: String,
+    script: Arc<PluginScript>,
 }
 
 #[derive(Serialize)]
@@ -94,7 +97,8 @@ impl LoadedPlugin {
         if require_enabled && !entry.enabled {
             return Err(format!("plugin {:?} is disabled", self.manifest.id));
         }
-        let runtime = PluginRuntime::new(&self.manifest, self.script.clone(), settings.network())?;
+        let runtime =
+            PluginRuntime::with_script(&self.manifest, self.script.clone(), settings.network())?;
         let languages = config.languages();
         let ctx = PluginContext {
             language: languages[0].clone(),
@@ -185,20 +189,6 @@ where
     tokio::task::spawn_blocking(move || handle.block_on(operation())).await
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct LibraryWriteLocks(Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>);
-
-impl LibraryWriteLocks {
-    pub(crate) fn for_library(&self, id: &str) -> Arc<Mutex<()>> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(id.to_owned())
-            .or_default()
-            .clone()
-    }
-}
-
 pub struct ScraperManager {
     data_dir: PathBuf,
     catalog: Arc<RwLock<Catalog>>,
@@ -260,7 +250,7 @@ impl ScraperManager {
             .iter()
             .find(|row| row.id == library.id)
             .unwrap();
-        let now = crate::catalog::format_utc(std::time::SystemTime::now());
+        let now = crate::util::format_utc(std::time::SystemTime::now());
         let stats = crate::db::LibraryScanStats {
             game_count: snapshot.game_count as u64,
             error_count: snapshot.error_count as u64,
@@ -407,7 +397,7 @@ impl ScraperManager {
         let result = async {
             let (manifest, script) = files?;
             let manifest = PluginManifest::parse(&manifest, Some(&id))?;
-            let runtime = PluginRuntime::new(&manifest, script.clone(), settings.network())?;
+            let runtime = PluginRuntime::new(&manifest, script, settings.network())?;
             runtime
                 .validate_script()
                 .await
@@ -415,7 +405,7 @@ impl ScraperManager {
             Ok(LoadedPlugin {
                 manifest,
                 source,
-                script,
+                script: runtime.script,
             })
         }
         .await;
@@ -2341,13 +2331,14 @@ mod tests {
         assert!(found[0].thumb_url.is_none());
         let numeric = runtime.call_search(&ctx, "011603").await.unwrap();
         assert_eq!(numeric[0].confidence, None);
-        ctx.settings.insert("title_lang".into(), json!("en"));
-        ctx.languages = vec!["ko".into(), "ja".into(), "en".into()];
+        ctx.settings.insert("title_lang".into(), json!("ja"));
+        ctx.languages = vec!["ko".into(), "en".into()];
         assert_eq!(
             runtime.call_search(&ctx, "v17").await.unwrap()[0].title,
             "エバーセブンティーン"
         );
-        ctx.languages = vec!["ko".into(), "en".into()];
+        ctx.settings.insert("title_lang".into(), json!("en"));
+        ctx.languages = vec!["ko".into(), "ja".into(), "en".into()];
         assert_eq!(
             runtime.call_search(&ctx, "v17").await.unwrap()[0].title,
             "Ever17"
@@ -2359,6 +2350,7 @@ mod tests {
         );
         let request = all_artwork("v17");
         let payload = runtime.call_fetch(&ctx, &request).await.unwrap();
+        assert_eq!(payload.metadata.title.as_deref(), Some("Ever17"));
         assert_eq!(
             payload.metadata.summary.as_deref(),
             Some("Ever17 link text")

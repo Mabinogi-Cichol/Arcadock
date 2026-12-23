@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::{self, Write};
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -11,6 +11,10 @@ use sha2::{Digest, Sha256};
 use crate::config::{LibraryConfig, ScanConfig, ScanMode};
 use crate::db::{StoredGame, StoredGameComponent, StoredGameMetadata, StoredLibrary};
 
+// Keep the existing import path for plugin modules.
+pub(crate) use crate::util::format_utc;
+use crate::util::hex_encode;
+
 #[derive(Debug, Clone)]
 pub struct Catalog {
     pub libraries: Vec<LibrarySnapshot>,
@@ -19,6 +23,9 @@ pub struct Catalog {
     pub scanned_at: String,
     pub duration_ms: u64,
     pub etag: String,
+    game_fingerprint: [u8; 32],
+    index_fingerprint: [u8; 32],
+    error_fingerprint: u128,
     pub scan_errors: Vec<ScanError>,
     pub source_paths: Vec<PathBuf>,
     scan_times: BTreeMap<String, (String, u64)>,
@@ -36,65 +43,98 @@ impl Catalog {
         self.games_by_id.get(id).map(|&index| &self.games[index])
     }
 
-    pub fn reload_game_meta(&mut self, game: GameRecord, errors: Vec<ScanError>) -> &GameRecord {
-        self.scan_errors
-            .retain(|error| error.item_id.as_deref() != Some(&game.id));
-        self.scan_errors.extend(errors);
-        self.scan_errors.sort_unstable();
-        let library = self
-            .libraries
-            .iter_mut()
-            .find(|library| library.id == game.library_id)
-            .expect("indexed game belongs to a library");
-        library.error_count = self
+    pub fn reload_game_meta(
+        &mut self,
+        game: GameRecord,
+        mut errors: Vec<ScanError>,
+    ) -> &GameRecord {
+        let old = self.games_by_id[&game.id];
+        errors.sort_unstable();
+        let errors_changed = self
             .scan_errors
             .iter()
-            .filter(|error| error.library_id == library.id)
-            .count();
-
-        let old = self.games_by_id[&game.id];
-        let library_id = game.library_id.clone();
-        if self.games[old].sort_title == game.sort_title {
-            self.games[old] = game;
-            let preview_covers = compute_preview_covers(&self.games, &library_id);
-            if let Some(lib) = self.libraries.iter_mut().find(|lib| lib.id == library_id) {
-                lib.preview_covers = preview_covers;
-            }
-            self.recompute_etag();
+            .filter(|error| error.item_id.as_deref() == Some(&game.id))
+            .ne(errors.iter());
+        if self.games[old] == game && !errors_changed {
             return &self.games[old];
         }
 
-        self.games.remove(old);
-        let lower = game.sort_title.to_lowercase();
-        let index = self
-            .games
-            .binary_search_by(|other| {
-                (
-                    other.sort_title.to_lowercase().as_str(),
-                    &other.sort_title,
-                    &other.library_id,
-                    &other.id,
-                )
-                    .cmp(&(
-                        lower.as_str(),
-                        &game.sort_title,
-                        &game.library_id,
-                        &game.id,
-                    ))
-            })
-            .expect_err("the updated game has been removed");
-        self.games.insert(index, game);
-        for i in old.min(index)..=old.max(index) {
-            *self
-                .games_by_id
-                .get_mut(&self.games[i].id)
-                .expect("game is indexed") = i;
+        toggle_game_fingerprint(&mut self.game_fingerprint, &self.games[old]);
+        toggle_game_fingerprint(&mut self.game_fingerprint, &game);
+
+        let old_cover = preview_cover_slot(&self.games[old]);
+        let new_cover = preview_cover_slot(&game);
+        let same_sort_title = self.games[old].sort_title == game.sort_title;
+        let index = if same_sort_title {
+            self.games[old] = game;
+            old
+        } else {
+            self.games.remove(old);
+            let lower = game.sort_title.to_lowercase();
+            let index = self
+                .games
+                .binary_search_by(|other| {
+                    (
+                        other.sort_title.to_lowercase().as_str(),
+                        &other.sort_title,
+                        &other.library_id,
+                        &other.id,
+                    )
+                        .cmp(&(
+                            lower.as_str(),
+                            &game.sort_title,
+                            &game.library_id,
+                            &game.id,
+                        ))
+                })
+                .expect_err("the updated game has been removed");
+            self.games.insert(index, game);
+            for i in old.min(index)..=old.max(index) {
+                *self
+                    .games_by_id
+                    .get_mut(&self.games[i].id)
+                    .expect("game is indexed") = i;
+            }
+            index
+        };
+        let preview_changed = old_cover != new_cover || (new_cover.is_some() && index != old);
+        if preview_changed || errors_changed {
+            let (position, library) = self
+                .libraries
+                .iter_mut()
+                .enumerate()
+                .find(|(_, library)| library.id == self.games[index].library_id)
+                .expect("indexed game belongs to a library");
+            toggle_library_fingerprint(&mut self.index_fingerprint, position, library);
+            if preview_changed {
+                library.preview_covers = compute_preview_covers(&self.games, &library.id);
+            }
+            if errors_changed {
+                let game_id = &self.games[index].id;
+                self.scan_errors.retain(|error| {
+                    if error.item_id.as_deref() == Some(game_id) {
+                        self.error_fingerprint =
+                            self.error_fingerprint.wrapping_sub(hash_scan_error(error));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for error in &errors {
+                    self.error_fingerprint =
+                        self.error_fingerprint.wrapping_add(hash_scan_error(error));
+                }
+                self.scan_errors.extend(errors);
+                self.scan_errors.sort_unstable();
+                library.error_count = self
+                    .scan_errors
+                    .iter()
+                    .filter(|error| error.library_id == library.id)
+                    .count();
+            }
+            toggle_library_fingerprint(&mut self.index_fingerprint, position, library);
         }
-        let preview_covers = compute_preview_covers(&self.games, &library_id);
-        if let Some(lib) = self.libraries.iter_mut().find(|lib| lib.id == library_id) {
-            lib.preview_covers = preview_covers;
-        }
-        self.recompute_etag();
+        self.refresh_etag();
         &self.games[index]
     }
 
@@ -224,40 +264,95 @@ impl Catalog {
     }
 
     fn recompute_etag(&mut self) {
-        let mut digest = Sha256::new();
-        hash_json(&mut digest, &self.libraries);
-        for library in &self.libraries {
-            digest.update(library.cover_digest);
-        }
+        self.game_fingerprint = [0; 32];
         for game in &self.games {
-            hash_json(
-                &mut digest,
-                &(
-                    &game.id,
-                    &game.library_id,
-                    &game.folder_name,
-                    game.source_kind,
-                    game.has_metadata,
-                    &game.title,
-                    &game.sort_title,
-                    &game.version,
-                    &game.summary,
-                    game.size_bytes,
-                    game.file_count,
-                    &game.launch,
-                    &game.steam,
-                    &game.external_ids,
-                ),
-            );
-            hash_json(&mut digest, &(&game.category_path, &game.components));
-            digest.update(game.asset_digest);
+            toggle_game_fingerprint(&mut self.game_fingerprint, game);
         }
-        hash_json(&mut digest, &self.scan_errors);
+        let mut sources = Sha256::new();
+        for source in &self.source_paths {
+            hash_json(&mut sources, &source.as_os_str().as_encoded_bytes());
+        }
+        self.index_fingerprint = sources.finalize().into();
+        for (position, library) in self.libraries.iter().enumerate() {
+            toggle_library_fingerprint(&mut self.index_fingerprint, position, library);
+        }
+        self.error_fingerprint = self
+            .scan_errors
+            .iter()
+            .fold(0u128, |sum, error| sum.wrapping_add(hash_scan_error(error)));
+        self.refresh_etag();
+    }
+
+    fn refresh_etag(&mut self) {
+        let mut digest = Sha256::new();
+        digest.update(self.game_fingerprint);
+        digest.update(self.index_fingerprint);
+        digest.update(self.error_fingerprint.to_le_bytes());
         self.etag = format!(
             "\"catalog-{}-{}\"",
             self.games.len(),
             short_hex(&digest.finalize())
         );
+    }
+}
+
+// Each game hash includes its unique ID. XOR lets an update remove the old
+// contribution and add the new one while matching a full scan of the same state.
+fn toggle_game_fingerprint(fingerprint: &mut [u8; 32], game: &GameRecord) {
+    let mut digest = Sha256::new();
+    hash_game(&mut digest, game);
+    toggle_fingerprint(fingerprint, digest);
+}
+
+fn toggle_library_fingerprint(
+    fingerprint: &mut [u8; 32],
+    position: usize,
+    library: &LibrarySnapshot,
+) {
+    let mut digest = Sha256::new();
+    hash_json(&mut digest, &(position, library));
+    digest.update(library.cover_digest);
+    toggle_fingerprint(fingerprint, digest);
+}
+
+fn hash_scan_error(error: &ScanError) -> u128 {
+    let mut digest = Sha256::new();
+    hash_json(&mut digest, error);
+    // Addition preserves duplicate errors and allows removing each occurrence.
+    u128::from_le_bytes(digest.finalize()[..16].try_into().unwrap())
+}
+
+fn toggle_fingerprint(fingerprint: &mut [u8; 32], digest: Sha256) {
+    for (accumulated, byte) in fingerprint.iter_mut().zip(digest.finalize()) {
+        *accumulated ^= byte;
+    }
+}
+
+fn hash_game(digest: &mut Sha256, game: &GameRecord) {
+    hash_json(
+        digest,
+        &(
+            &game.id,
+            &game.library_id,
+            &game.folder_name,
+            game.source_kind,
+            game.has_metadata,
+            &game.title,
+            &game.sort_title,
+            &game.version,
+            &game.summary,
+            game.size_bytes,
+            game.file_count,
+            &game.launch,
+            &game.steam,
+            &game.external_ids,
+        ),
+    );
+    hash_json(digest, &(&game.category_path, &game.components));
+    digest.update(game.asset_digest);
+    hash_json(digest, &game.root_path.as_os_str().as_encoded_bytes());
+    for component in &game.components {
+        hash_json(digest, &component.root_path.as_os_str().as_encoded_bytes());
     }
 }
 
@@ -345,7 +440,7 @@ impl AssetSlot {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameRecord {
     pub id: String,
     pub library_id: String,
@@ -501,11 +596,7 @@ pub fn compute_item_id(library_id: &str, game_dir: &Path) -> String {
 }
 
 fn short_hex(digest: &[u8]) -> String {
-    let mut hex = String::with_capacity(16);
-    for byte in &digest[..8] {
-        write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    hex
+    hex_encode(&digest[..8])
 }
 
 fn sort_games(games: &mut [GameRecord]) {
@@ -525,14 +616,18 @@ fn sort_games(games: &mut [GameRecord]) {
     });
 }
 
+fn preview_cover_slot(game: &GameRecord) -> Option<AssetSlot> {
+    [AssetSlot::CoverWide, AssetSlot::Hero, AssetSlot::CoverP]
+        .into_iter()
+        .find(|slot| game.assets.contains_key(slot))
+}
+
 fn compute_preview_covers(games: &[GameRecord], library_id: &str) -> Vec<String> {
     games
         .iter()
         .filter(|game| game.library_id == library_id)
         .filter_map(|game| {
-            [AssetSlot::CoverWide, AssetSlot::Hero, AssetSlot::CoverP]
-                .into_iter()
-                .find(|slot| game.assets.contains_key(slot))
+            preview_cover_slot(game)
                 .map(|slot| format!("/api/v1/games/{}/assets/{}", game.id, slot.as_str()))
         })
         .take(4)
@@ -1248,6 +1343,9 @@ pub fn from_storage(
         scanned_at: String::new(),
         duration_ms: 0,
         etag: String::new(),
+        game_fingerprint: [0; 32],
+        index_fingerprint: [0; 32],
+        error_fingerprint: 0,
         scan_errors,
         source_paths: libraries
             .iter()
@@ -1358,6 +1456,9 @@ pub fn scan(libraries: &[LibraryConfig], data_dir: &Path) -> Catalog {
         scan_times: BTreeMap::new(),
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         etag: String::new(),
+        game_fingerprint: [0; 32],
+        index_fingerprint: [0; 32],
+        error_fingerprint: 0,
         scan_errors,
         source_paths: libraries
             .iter()
@@ -1598,31 +1699,6 @@ fn epoch_duration(time: SystemTime) -> (bool, Duration) {
         Ok(duration) => (false, duration),
         Err(error) => (true, error.duration()),
     }
-}
-
-pub fn format_utc(time: SystemTime) -> String {
-    let (before_epoch, duration) = epoch_duration(time);
-    let magnitude = i128::from(duration.as_secs());
-    let seconds = if before_epoch {
-        -magnitude - i128::from(duration.subsec_nanos() != 0)
-    } else {
-        magnitude
-    };
-    let day_seconds = seconds.rem_euclid(86_400);
-    let (hour, minute, second) = (day_seconds / 3600, day_seconds / 60 % 60, day_seconds % 60);
-
-    // Use 400-year Gregorian cycles starting in March so leap days end the year.
-    let days = seconds.div_euclid(86_400) + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let march_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
-    let month = (march_month + 2) % 12 + 1;
-    let year = era * 400 + year_of_era + i128::from(month < 3);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 #[cfg(test)]
@@ -2584,6 +2660,97 @@ mod tests {
             catalog.libraries[0].preview_covers[0],
             format!("/api/v1/games/{g1_id}/assets/hero")
         );
+    }
+
+    #[test]
+    fn incremental_etag_matches_full_with_duplicate_errors_and_directory_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = mkdir(temp.path(), "repo");
+        mkdir(&root, "Game");
+        let mut catalog = scan(&[library("pc", &[&root])], &temp.path().join("data"));
+        let original = catalog.etag.clone();
+        let mut game = catalog.games[0].clone();
+        let error = scan_error("pc", Some(&game.id), &game.root_path, "test error");
+
+        catalog.reload_game_meta(game.clone(), vec![error.clone(), error]);
+        let with_errors = catalog.etag.clone();
+        assert_ne!(with_errors, original);
+        catalog.recompute_etag();
+        assert_eq!(catalog.etag, with_errors);
+        catalog.reload_game_meta(game.clone(), Vec::new());
+        assert_eq!(catalog.etag, original);
+
+        game.root_path = root.join("Moved");
+        catalog.reload_game_meta(game, Vec::new());
+        let moved = catalog.etag.clone();
+        assert_ne!(moved, original);
+        catalog.recompute_etag();
+        assert_eq!(catalog.etag, moved);
+    }
+
+    #[test]
+    fn reload_game_meta_timing_at_catalog_scale() {
+        const SAMPLES: u32 = 30;
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let root = mkdir(temp.path(), "repo");
+        mkdir(&root, "G0000");
+        let sample = scan(&[library("pc", &[&root])], &data);
+        let base = &sample.games[0];
+
+        for count in [100, 1000] {
+            let mut catalog = sample.clone();
+            catalog.games = (0..count)
+                .map(|index| {
+                    let mut game = base.clone();
+                    game.id = format!("game-{index:04}");
+                    game.folder_name = format!("G{index:04}");
+                    game.root_path = root.join(&game.folder_name);
+                    game.title.clone_from(&game.folder_name);
+                    game.sort_title.clone_from(&game.title);
+                    game
+                })
+                .collect();
+            catalog.games_by_id = catalog
+                .games
+                .iter()
+                .enumerate()
+                .map(|(index, game)| (game.id.clone(), index))
+                .collect();
+            catalog.libraries[0].game_count = count;
+            catalog.recompute_etag();
+
+            let mut reload = Duration::ZERO;
+            let mut full = Duration::ZERO;
+            let mut full_catalog = catalog.clone();
+            for n in 0..SAMPLES {
+                let mut game = catalog.games[count / 2].clone();
+                game.summary = Some(format!("Updated summary {n}"));
+                let previous = catalog.etag.clone();
+                let next = game.clone();
+                let start = Instant::now();
+                catalog.reload_game_meta(game, Vec::new());
+                reload += start.elapsed();
+                assert_ne!(catalog.etag, previous);
+                assert_eq!(catalog.get_game(&next.id), Some(&next));
+
+                full_catalog.games[count / 2] = next;
+                let start = Instant::now();
+                full_catalog.recompute_etag();
+                full += start.elapsed();
+                assert_eq!(catalog.etag, full_catalog.etag);
+            }
+            let current = catalog.etag.clone();
+            catalog.reload_game_meta(catalog.games[count / 2].clone(), Vec::new());
+            assert_eq!(catalog.etag, current);
+
+            eprintln!(
+                "{count} games ({SAMPLES} samples): reload_game_meta {:?}, full ETag {:?}, {:.1}x",
+                reload / SAMPLES,
+                full / SAMPLES,
+                full.as_secs_f64() / reload.as_secs_f64()
+            );
+        }
     }
 
     #[test]

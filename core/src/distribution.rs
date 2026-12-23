@@ -15,14 +15,19 @@ use tokio::sync::mpsc;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
-use crate::api::{ApiError, ASSET_NOT_FOUND, DIRECTORY_NOT_FOUND};
+#[derive(Debug)]
+pub(crate) enum DistributionError {
+    AssetNotFound,
+    DirectoryNotFound,
+    Internal,
+}
 
-pub async fn serve_asset(path: PathBuf, request: Request) -> Result<Response, ApiError> {
+pub async fn serve_asset(path: PathBuf, request: Request) -> Result<Response, DistributionError> {
     if !tokio::fs::symlink_metadata(&path)
         .await
         .is_ok_and(|meta| meta.is_file())
     {
-        return Err(ASSET_NOT_FOUND);
+        return Err(DistributionError::AssetNotFound);
     }
 
     let response = ServeFile::new(path)
@@ -30,7 +35,7 @@ pub async fn serve_asset(path: PathBuf, request: Request) -> Result<Response, Ap
         .await
         .unwrap_or_else(|never| match never {});
     if response.status() == StatusCode::NOT_FOUND {
-        return Err(ASSET_NOT_FOUND);
+        return Err(DistributionError::AssetNotFound);
     }
     let mut response = response.into_response();
     response.headers_mut().insert(
@@ -115,15 +120,15 @@ pub(crate) async fn download(
     folder_name: String,
     root: PathBuf,
     limits: ZipLimits,
-) -> Result<Response, ApiError> {
+) -> Result<Response, DistributionError> {
     let (root, directory) = tokio::task::spawn_blocking(move || {
         let root = canonical_game_root(&root)?;
         let directory = fs::read_dir(&root)?;
         Ok::<_, io::Error>((root, directory))
     })
     .await
-    .map_err(|_| ApiError::Internal)?
-    .map_err(|_| DIRECTORY_NOT_FOUND)?;
+    .map_err(|_| DistributionError::Internal)?
+    .map_err(|_| DistributionError::DirectoryNotFound)?;
     let disposition = content_disposition(&id, &folder_name)?;
     let (sender, receiver) = mpsc::channel::<Result<Bytes, io::Error>>(8);
     tokio::task::spawn_blocking(move || {
@@ -155,7 +160,7 @@ pub(crate) async fn download(
         .into_response())
 }
 
-fn content_disposition(id: &str, folder_name: &str) -> Result<HeaderValue, ApiError> {
+fn content_disposition(id: &str, folder_name: &str) -> Result<HeaderValue, DistributionError> {
     use std::fmt::Write as _;
 
     let ascii: String = folder_name
@@ -182,7 +187,7 @@ fn content_disposition(id: &str, folder_name: &str) -> Result<HeaderValue, ApiEr
         }
     }
     value.push_str(".zip");
-    HeaderValue::from_str(&value).map_err(|_| ApiError::Internal)
+    HeaderValue::from_str(&value).map_err(|_| DistributionError::Internal)
 }
 
 type ZipChunk = Result<Bytes, io::Error>;
@@ -536,4 +541,136 @@ fn sorted_entries(directory: fs::ReadDir) -> io::Result<std::vec::IntoIter<fs::D
     let mut entries = directory.collect::<io::Result<Vec<_>>>()?;
     entries.sort_by_cached_key(fs::DirEntry::file_name);
     Ok(entries.into_iter())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_linked_roots_and_excludes_entries_outside_the_game() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("game");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(root.join("game.exe"), b"game").unwrap();
+        fs::write(outside.join("outside.exe"), b"outside").unwrap();
+
+        let (sender, _receiver) = mpsc::channel(1);
+        let mut writer = StreamingZipWriter::new(ChannelWriter(&sender), ZipLimits::STANDARD);
+        let outside_entries = fs::read_dir(outside.canonicalize().unwrap()).unwrap();
+        let error = writer
+            .write_directory(&root.canonicalize().unwrap(), outside_entries)
+            .unwrap_err();
+        assert_eq!(error.to_string(), "game entry path changed during download");
+
+        let link = root.join("external");
+        if let Err(error) = symlink_dir(&outside, &link) {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(1314) {
+                eprintln!("skipping symlink fixture requiring Windows privileges: {error}");
+                return;
+            }
+            panic!("could not create symlink: {error}");
+        }
+
+        assert!(matches!(
+            download("game".into(), "External".into(), link, ZipLimits::STANDARD).await,
+            Err(DistributionError::DirectoryNotFound)
+        ));
+        let executables = scan_executables(&root).unwrap();
+        assert_eq!(executables.len(), 1);
+        assert_eq!(executables[0].path, "game.exe");
+        let response = download("game".into(), "Game".into(), root, ZipLimits::STANDARD)
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), CHUNK_SIZE)
+            .await
+            .unwrap();
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+        assert_eq!(archive.len(), 1);
+        assert_eq!(archive.by_index(0).unwrap().name(), "game.exe");
+    }
+
+    #[test]
+    fn discovers_executables_by_depth_then_path_with_working_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("bin")).unwrap();
+        for name in [
+            "launcher.EXE",
+            "play.sh",
+            "bin/run.CmD",
+            "bin/start.bat",
+            "bin/readme.txt",
+        ] {
+            fs::write(root.join(name), b"").unwrap();
+        }
+
+        let entries = scan_executables(root).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| (entry.path.as_str(), entry.working_dir.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("launcher.EXE", ""),
+                ("play.sh", ""),
+                ("bin/run.CmD", "bin"),
+                ("bin/start.bat", "bin")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn streams_readable_zip64_across_multiple_frames() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = vec![b'g'; 2 * CHUNK_SIZE];
+        fs::write(temp.path().join("a-game.bin"), &data).unwrap();
+        fs::create_dir(temp.path().join("empty")).unwrap();
+        let mut body = download(
+            "game".into(),
+            "Game".into(),
+            temp.path().into(),
+            ZipLimits {
+                size: 64,
+                entries: 2,
+            },
+        )
+        .await
+        .unwrap()
+        .into_body();
+        let mut bytes = Vec::new();
+        let mut frames = 0;
+        while let Some(frame) =
+            std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut body), cx)).await
+        {
+            let data = frame.unwrap().into_data().unwrap();
+            assert!(data.len() <= CHUNK_SIZE);
+            bytes.extend_from_slice(&data);
+            frames += 1;
+        }
+        assert!(frames > 1);
+        assert_eq!(&bytes[4..6], &45u16.to_le_bytes());
+        assert_eq!(
+            &bytes[bytes.len() - 42..bytes.len() - 38],
+            &0x0706_4b50u32.to_le_bytes()
+        );
+        let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+        assert_eq!(archive.len(), 2);
+        assert!(archive.by_name("empty/").unwrap().is_dir());
+        let mut extracted = Vec::new();
+        archive
+            .by_name("a-game.bin")
+            .unwrap()
+            .read_to_end(&mut extracted)
+            .unwrap();
+        assert_eq!(extracted, data);
+    }
 }

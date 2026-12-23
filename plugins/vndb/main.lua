@@ -34,6 +34,7 @@ end
 
 local function localized_title(row, ctx)
   local languages, seen = {}, {}
+  add_name(languages, seen, ctx.settings.title_lang)
   for _, lang in ipairs(ctx.languages or {}) do add_name(languages, seen, lang) end
   for _, lang in ipairs({ "zh-Hans", "zh-Hant", "ja", "en", "ko" }) do
     add_name(languages, seen, lang)

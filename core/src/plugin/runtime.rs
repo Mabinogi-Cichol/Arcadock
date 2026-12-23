@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use mlua::{
@@ -82,9 +83,34 @@ pub struct PluginTestResult {
     pub message: String,
 }
 
+pub(super) struct PluginScript {
+    source: String,
+    bytecode: OnceLock<Vec<u8>>,
+}
+
+impl PluginScript {
+    fn load(&self, lua: &Lua) -> mlua::Result<Function> {
+        if let Some(bytecode) = self.bytecode.get() {
+            // Only chunks compiled by this host are loaded in binary mode.
+            return lua
+                .load(bytecode)
+                .set_name("main.lua")
+                .set_mode(ChunkMode::Binary)
+                .into_function();
+        }
+        let function = lua
+            .load(&self.source)
+            .set_name("main.lua")
+            .set_mode(ChunkMode::Text)
+            .into_function()?;
+        let _ = self.bytecode.set(function.dump(false));
+        Ok(function)
+    }
+}
+
 pub struct PluginRuntime {
     plugin_id: String,
-    script: String,
+    pub(super) script: Arc<PluginScript>,
     pub(super) http: PluginHttpClient,
     secret_keys: Vec<String>,
     proxy_secret: Option<String>,
@@ -95,6 +121,21 @@ impl PluginRuntime {
     pub fn new(
         manifest: &PluginManifest,
         script: String,
+        network: &NetworkSettings,
+    ) -> Result<Self, &'static str> {
+        Self::with_script(
+            manifest,
+            Arc::new(PluginScript {
+                source: script,
+                bytecode: OnceLock::new(),
+            }),
+            network,
+        )
+    }
+
+    pub(super) fn with_script(
+        manifest: &PluginManifest,
+        script: Arc<PluginScript>,
         network: &NetworkSettings,
     ) -> Result<Self, &'static str> {
         Ok(Self {
@@ -128,15 +169,7 @@ impl PluginRuntime {
         let deadline = Instant::now() + self.timeout;
         let module: Table = tokio::time::timeout(
             self.timeout,
-            run_function(
-                &lua,
-                lua.load(&self.script)
-                    .set_name("main.lua")
-                    .set_mode(ChunkMode::Text)
-                    .into_function()?,
-                (),
-                deadline,
-            ),
+            run_function(&lua, self.script.load(&lua)?, (), deadline),
         )
         .await
         .map_err(|_| mlua::Error::runtime(TIMEOUT_MESSAGE))??;
@@ -214,16 +247,7 @@ impl PluginRuntime {
         let secrets = std::rc::Rc::new(secrets);
         let result = tokio::time::timeout(self.timeout, async {
             let lua = self.sandbox(secrets.clone())?;
-            let module: Table = run_function(
-                &lua,
-                lua.load(&self.script)
-                    .set_name("main.lua")
-                    .set_mode(ChunkMode::Text)
-                    .into_function()?,
-                (),
-                deadline,
-            )
-            .await?;
+            let module: Table = run_function(&lua, self.script.load(&lua)?, (), deadline).await?;
             let Some(function) = module.raw_get::<Option<Function>>(hook)? else {
                 return Err(mlua::Error::runtime(format!(
                     "plugin does not implement {hook}"
@@ -647,6 +671,56 @@ mod tests {
         let manifest =
             PluginManifest::parse(super::super::manifest::tests::MANIFEST, None).unwrap();
         PluginRuntime::new(&manifest, script.into(), &NetworkSettings::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reuses_bytecode_across_runtimes_with_fresh_module_state() {
+        let mut first = runtime(
+            r#"
+local calls = 0
+return {
+    search = function(_, query)
+        calls = calls + 1
+        return {{id = query, title = tostring(calls)}}
+    end,
+    fetch = function(_, req)
+        calls = calls + 1
+        return {external_id = req.id, metadata = {title = tostring(calls)}}
+    end,
+}
+"#,
+        );
+        let ctx = PluginContext::default();
+        let before = first.call_search(&ctx, "game").await.unwrap();
+        assert_eq!((&before[0].id[..], &before[0].title[..]), ("game", "1"));
+        let script = Arc::get_mut(&mut first.script).unwrap();
+        assert!(script.bytecode.get().is_some());
+        // An attempted text compilation on a cache hit would now fail.
+        script.source = "invalid Lua @".into();
+        let manifest =
+            PluginManifest::parse(super::super::manifest::tests::MANIFEST, None).unwrap();
+        let second = PluginRuntime::with_script(
+            &manifest,
+            first.script.clone(),
+            &NetworkSettings::default(),
+        )
+        .unwrap();
+
+        let after = second.call_search(&ctx, "game").await.unwrap();
+        assert_eq!((&after[0].id[..], &after[0].title[..]), ("game", "1"));
+        let payload = second
+            .call_fetch(
+                &ctx,
+                &FetchRequest {
+                    id: "game".into(),
+                    want_artwork: false,
+                    slots: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(payload.external_id, "game");
+        assert_eq!(payload.metadata.title.as_deref(), Some("1"));
     }
 
     #[tokio::test]
