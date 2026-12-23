@@ -484,6 +484,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_scrape_and_inspect_agree_on_cross_subtitle_matches() {
+        use crate::config::{ScanConfig, ScanMode};
+
+        let folder = "陰陽騎士トワコ Animation";
+        let title = "陰陽騎士トワコ～蛇神の淫魔調教～";
+        let expected_score = 0.76 + 0.10 * (14.0 / 23.0) + 0.25;
+        for ambiguous in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().join("repo");
+            let root = repo.join("GAL").join("Lilith").join(folder);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("game.exe"), b"game").unwrap();
+            let data = dir.path().join("data");
+            let external = data.join("plugins/vndb");
+            fs::create_dir_all(&external).unwrap();
+            fs::write(
+                external.join("plugin.toml"),
+                include_str!("../../../plugins/vndb/plugin.toml"),
+            )
+            .unwrap();
+            fs::write(
+                external.join("main.lua"),
+                format!(
+                    r#"return {{
+                        search = function(_, query)
+                            assert(query == "{folder}")
+                            local candidates = {{
+                                {{id = "v13015", title = "{title}", developers = {{"Black Lilith"}}}},
+                            }}
+                            if {ambiguous} then
+                                candidates[2] = {{id = "v99999", title = "陰陽騎士トワコ～外伝～", developers = {{"Black Lilith"}}}}
+                            end
+                            return candidates
+                        end,
+                        fetch = function(_, req)
+                            assert(not {ambiguous} and req.id == "v13015")
+                            return {{external_id = req.id, metadata = {{title = "{title}"}}}}
+                        end,
+                    }}"#
+                ),
+            )
+            .unwrap();
+            let library = LibraryConfig {
+                slug: None,
+                id: "pc".into(),
+                name: "PC".into(),
+                paths: vec![repo],
+                scan: ScanConfig {
+                    mode: ScanMode::FixedDepth,
+                    depth: Some(3),
+                    ..Default::default()
+                },
+                scraper: ScraperConfig {
+                    providers: vec!["vndb".into()],
+                    ..Default::default()
+                },
+            };
+            let id = crate::catalog::compute_item_id(&library.id, &root);
+            let catalog = Arc::new(RwLock::new(crate::catalog::scan(
+                std::slice::from_ref(&library),
+                &data,
+            )));
+            let manager = ScraperManager::load(data.clone(), catalog).await.unwrap();
+            manager.seed_test_library(&library);
+
+            let report = inspect_scrape(&data, &library, 2, true).await.unwrap();
+            assert_eq!(report["processed"], 1);
+            let item = &report["items"][0];
+            assert_eq!(item["category_path"], json!(["GAL", "Lilith"]));
+            let candidates = item["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), if ambiguous { 2 } else { 1 });
+            for candidate in candidates {
+                let score = candidate["score"].as_f64().unwrap();
+                assert!((score - expected_score).abs() < 1e-12, "{candidate}");
+            }
+
+            let meta = data.join("meta").join(&id).join("meta.json");
+            assert!(!meta.try_exists().unwrap());
+            let result = manager
+                .auto_scrape_game(&id, &library.scraper, None, None)
+                .await
+                .unwrap();
+            if ambiguous {
+                assert_eq!(item["status"], "rejected");
+                assert_eq!(item["reason"], "ambiguous_match");
+                assert!(item["match"].is_null());
+                assert_eq!(candidates[0]["external_id"], "v13015");
+                assert_eq!(candidates[1]["external_id"], "v99999");
+                for candidate in candidates {
+                    assert_eq!(candidate["rejection"], "ambiguous_match");
+                    assert_eq!(candidate["accepted"], false);
+                }
+                assert_eq!(result.status, AutoScrapeStatus::Unmatched);
+                assert!(result.applied.is_empty());
+                assert!(!meta.try_exists().unwrap());
+            } else {
+                assert_eq!(item["status"], "matched");
+                assert_eq!(item["match"]["external_id"], "v13015");
+                assert_eq!(result.status, AutoScrapeStatus::Succeeded);
+                assert_eq!(result.applied.len(), 1);
+                assert_eq!(result.applied[0].1, "v13015");
+                let persisted: Value = serde_json::from_slice(&fs::read(meta).unwrap()).unwrap();
+                assert_eq!(persisted["external_ids"]["vndb"], "v13015");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn custom_manifest_marks_explicit_ids_for_matching() {
         let manifest = PluginManifest::parse(
             &manifest::tests::MANIFEST

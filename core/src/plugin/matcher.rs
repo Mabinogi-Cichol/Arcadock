@@ -813,6 +813,7 @@ mod tests {
         ] {
             assert_eq!(clean_search_query(folder), query, "{folder}");
         }
+        assert_eq!(match_score("Hades", "Hades"), 1.0);
         assert_eq!(match_score("HADES II", "Hades-II!"), 1.0);
         assert_eq!(match_score("空の軌跡", "空の軌跡！"), 1.0);
         assert_eq!(match_score("!!!", ""), 0.0);
@@ -958,7 +959,7 @@ mod tests {
         );
 
         let score = shared_core_prefix_score("堕ちる人妻 Animation", "堕ちる人妻").unwrap();
-        assert!(score >= 0.90, "堕ちる人妻 Animation: {score}");
+        assert!((score - (0.84 + 0.14 * (10.0 / 19.0))).abs() < 1e-12);
         assert_eq!(
             shared_core_prefix_score("堕ちる人妻 Complete Edition", "堕ちる人妻"),
             None
@@ -1117,6 +1118,100 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn search_best_resolves_subtitle_competition_by_score() {
+        let manifest =
+            PluginManifest::parse(include_str!("../../../plugins/vndb/plugin.toml"), None).unwrap();
+        let runtime = PluginRuntime::new(
+            &manifest,
+            r#"return {search = function(_, query)
+                if query == "DISCIPLINE" then
+                    return {
+                        {id = "v1793", title = "Discipline LS", developers = {"Empress"}},
+                        {id = "v114", title = "Discipline -The Record of a Crusade-", developers = {"Empress"}},
+                        {id = "v31935", title = "Discipline", developers = {"Other"}},
+                    }
+                end
+                if query == "陰陽騎士トワコ FanDisc" then
+                    return {
+                        {id = "v13015", title = "陰陽騎士トワコ～蛇神の淫魔調教～"},
+                        {id = "v2", title = "陰陽騎士トワコ～FanDisc～"},
+                    }
+                end
+                assert(query == "陰陽騎士トワコ Animation")
+                return {
+                    {id = "v13015", title = "陰陽騎士トワコ～蛇神の淫魔調教～", developers = {"Black Lilith"}},
+                    {id = "v99999", title = "陰陽騎士トワコ～外伝～", developers = {"Black Lilith"}},
+                }
+            end}"#
+                .into(),
+            &NetworkSettings::default(),
+        )
+        .unwrap();
+        let ctx = PluginContext::default();
+        let mut candidates = Vec::new();
+        let matched = search_best(
+            "vndb",
+            &runtime,
+            &ctx,
+            &[("DISCIPLINE", None)],
+            &["Empress".into()],
+            &mut candidates,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(candidates[matched].external_id, "v114");
+        assert_eq!(candidates.len(), 3);
+        for (candidate, expected) in candidates.iter().zip([1.0 - 2.0 / 12.0 + 0.25, 1.15, 1.0]) {
+            assert!(
+                (candidate.score - expected).abs() < 1e-12,
+                "{}",
+                candidate.external_id
+            );
+        }
+
+        candidates.clear();
+        let matched = search_best(
+            "vndb",
+            &runtime,
+            &ctx,
+            &[("陰陽騎士トワコ FanDisc", None)],
+            &[],
+            &mut candidates,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(candidates[matched].external_id, "v2");
+
+        candidates.clear();
+        assert_eq!(
+            search_best(
+                "vndb",
+                &runtime,
+                &ctx,
+                &[("陰陽騎士トワコ Animation", None)],
+                &["GAL".into(), "Lilith".into()],
+                &mut candidates,
+            )
+            .await
+            .unwrap(),
+            None
+        );
+        assert_eq!(candidates.len(), 2);
+        for candidate in candidates {
+            let expected = 0.76 + 0.10 * (14.0 / 23.0) + 0.25;
+            assert!(
+                (candidate.score - expected).abs() < 1e-12,
+                "{}",
+                candidate.external_id
+            );
+            assert_eq!(candidate.rejection, Some("ambiguous_match"));
+            assert!(!candidate.accepted);
+        }
+    }
+
     #[test]
     fn subtitle_prefix_requires_a_delimiter_a_full_title_and_a_non_sequel() {
         for name in [
@@ -1133,6 +1228,7 @@ mod tests {
             ("Long Game", "Long Game II"),
             ("Long Game", "Long Game - 2"),
             ("Long Game", "Long Game: (II)"),
+            ("Long Title", "Long Title: II"),
             ("Game", "Game 2"),
             ("Game", "Game II"),
             ("Game", "Game: A Story"),
@@ -1172,6 +1268,19 @@ mod tests {
                 (score, false)
             );
         }
+
+        let query = "陰陽騎士トワコ Animation";
+        let candidate = serde_json::from_value(json!({
+            "id": "v13015",
+            "title": "陰陽騎士トワコ～蛇神の淫魔調教～",
+            "developers": ["Black Lilith"]
+        }))
+        .unwrap();
+        let (score, creator_match) =
+            effective_score(query, query, &["GAL".into(), "Lilith".into()], &candidate);
+        assert!((score - (0.76 + 0.10 * (14.0 / 23.0) + 0.25)).abs() < 1e-12);
+        assert!(creator_match);
+        assert_eq!(match_rejection(query, score - 0.25), None);
     }
 
     #[test]
@@ -1186,7 +1295,10 @@ mod tests {
         let score = shared_core_prefix_score(primary, "陰陽騎士トワコ～FanDisc～").unwrap();
         let unrelated =
             shared_core_prefix_score(primary, "陰陽騎士トワコ～蛇神の淫魔調教～").unwrap();
-        assert!((score - unrelated - 0.08).abs() < 1e-12);
+        let no_overlap = 0.76 + 0.10 * (14.0 / 21.0);
+        assert!((unrelated - no_overlap).abs() < 1e-12);
+        assert!((score - (no_overlap + 0.08)).abs() < 1e-12);
+        assert!(score - unrelated >= DEFAULT_MATCH_SCORING.ambiguity_min_margin);
         assert_eq!(
             tail_overlap(
                 "ＥＤＩＴＩＯＮ edition 22東京都 猫 A",
@@ -1202,6 +1314,9 @@ mod tests {
         for (primary, candidate) in [
             ("Story A", "Story: The Beginning"),
             ("幻想録 未知", "幻想録：異聞"),
+            ("物語 未知", "物語：異聞"),
+            ("裏教師 2", "裏教師 ～副題～"),
+            ("Long Title Animation", "Long Title 2 ～副題～"),
             ("Long Title: 2 Extra", "Long Title: Subtitle"),
             ("Long Title: Extra", "Long Title: (Ⅳ) Subtitle"),
             ("Long Title II Extra", "Long Title: 3 Subtitle"),
@@ -1265,8 +1380,8 @@ mod tests {
             ("ブラック・リリス", "リリス", true),
             ("ブラック・リリス", "ス", false),
             ("Party Soft", "Art", false),
-            ("2024 PC Games", "PC", false),
-            ("2024 PC Games", "2024", false),
+            ("PC Games", "PC", false),
+            ("2024 Studio", "2024", false),
             ("B C", "B", false),
             ("PC", "PC", true),
         ] {
