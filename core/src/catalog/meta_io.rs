@@ -96,8 +96,98 @@ pub(super) fn read_game_assets(game: &mut GameRecord, data_dir: &Path) {
             }
         }
     }
+    game.screenshots = read_screenshots(data_dir, &game.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, asset, meta)| {
+            hash_json(
+                &mut asset_digest,
+                &(
+                    "screenshots",
+                    &asset.id,
+                    asset.path.extension().and_then(|ext| ext.to_str()),
+                    meta.len(),
+                    meta.modified().ok().map(epoch_duration),
+                ),
+            );
+            asset
+        })
+        .collect::<Vec<_>>();
+    game.screenshots.dedup_by(|a, b| a.id == b.id);
     game.assets = assets;
     game.asset_digest = asset_digest.finalize().into();
+}
+
+// Resolve each child independently to reject symlinks and Windows junctions.
+pub(crate) fn screenshot_dir(data_dir: &Path, id: &str, create: bool) -> io::Result<PathBuf> {
+    if create {
+        fs::create_dir_all(data_dir)?;
+    }
+    let mut parent = data_dir.canonicalize()?;
+    for child in ["meta", id, "assets", "screenshots"] {
+        let path = parent.join(child);
+        check_directory(&path, create)?;
+        if path.canonicalize()? != path {
+            return Err(io::Error::other("expected a local screenshot directory"));
+        }
+        parent = path;
+    }
+    Ok(parent)
+}
+
+pub(crate) fn read_screenshots(
+    data_dir: &Path,
+    id: &str,
+) -> io::Result<Vec<(u64, ScreenshotAsset, fs::Metadata)>> {
+    let path = match screenshot_dir(data_dir, id, false) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut screenshots = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(id) = path.file_stem().and_then(|id| id.to_str()) else {
+            continue;
+        };
+        if !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(number @ 1..) = id.parse::<u64>() else {
+            continue;
+        };
+        if !path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ["png", "webp", "jpg", "jpeg", "gif", "avif"]
+                    .iter()
+                    .any(|supported| ext.eq_ignore_ascii_case(supported))
+            })
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_file() {
+            screenshots.push((
+                number,
+                ScreenshotAsset {
+                    id: id.into(),
+                    path,
+                },
+                meta,
+            ));
+        }
+    }
+    screenshots
+        .sort_unstable_by(|a, b| (&a.0, &a.1.id, &a.1.path).cmp(&(&b.0, &b.1.id, &b.1.path)));
+    Ok(screenshots)
+}
+
+pub(crate) fn screenshot_path(dir: &Path, number: u64, ext: &str) -> PathBuf {
+    dir.join(format!("{number:02}.{ext}"))
 }
 
 fn read_metadata(path: &Path) -> io::Result<Option<RawMetaFile>> {

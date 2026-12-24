@@ -16,7 +16,6 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::catalog::AssetSlot;
 use crate::config::{validate_scraper_config, ScrapeMode, ScraperConfig};
 use crate::plugin::{
     jobs::JobStartError, run_local, runtime::FetchRequest, settings::NetworkSettings,
@@ -211,14 +210,7 @@ pub(super) async fn apply_scraper_game(
     if !state.scraper.has_plugin(&request.plugin_id) {
         return Err(PLUGIN_NOT_FOUND);
     }
-    let fetch = FetchRequest {
-        id: request.external_id,
-        want_artwork: request.want_artwork.unwrap_or(true),
-        slots: AssetSlot::ALL
-            .iter()
-            .map(|slot| slot.as_str().into())
-            .collect(),
-    };
+    let fetch = FetchRequest::scrape(request.external_id, request.want_artwork.unwrap_or(true));
     let result = run_local(move || async move {
         state
             .scraper
@@ -238,6 +230,7 @@ pub(super) async fn apply_scraper_game(
         "game": game_details(&result.game),
         "updated_fields": result.updated_fields,
         "updated_assets": result.updated_assets.iter().map(|slot| slot.as_str()).collect::<Vec<_>>(),
+        "updated_screenshots": result.updated_screenshots,
         "warnings": result.warnings,
     })))
 }
@@ -275,7 +268,7 @@ pub(super) async fn auto_scraper_game(
     .map_err(|_| ApiError::Internal)?;
     let Ok(result) = result else {
         return Ok(json_response(
-            json!({ "status": "failed", "warnings": ["scrape failed"] }),
+            json!({ "status": "failed", "warnings": ["scrape failed"], "updated_screenshots": 0 }),
         ));
     };
     let mut warnings = result.warnings;
@@ -287,6 +280,11 @@ pub(super) async fn auto_scraper_game(
         body["matched_id"] = json!(matched);
         body["game"] = game_details(&last.game);
     }
+    body["updated_screenshots"] = json!(result
+        .applied
+        .iter()
+        .map(|(_, _, applied)| applied.updated_screenshots)
+        .sum::<usize>());
     warnings.extend(
         result
             .applied

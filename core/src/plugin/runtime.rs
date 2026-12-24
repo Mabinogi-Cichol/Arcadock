@@ -52,6 +52,20 @@ pub struct FetchRequest {
     pub slots: Vec<String>,
 }
 
+impl FetchRequest {
+    pub(crate) fn scrape(id: String, want_artwork: bool) -> Self {
+        Self {
+            id,
+            want_artwork,
+            slots: crate::catalog::AssetSlot::ALL
+                .iter()
+                .map(|slot| slot.as_str().into())
+                .chain(std::iter::once("screenshots".into()))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ScrapePayload {
     pub external_id: String,

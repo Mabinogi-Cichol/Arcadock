@@ -104,7 +104,16 @@ pub struct GameRecord {
     pub details: GameMetadataFields,
     pub external_ids: BTreeMap<String, String>,
     pub assets: BTreeMap<AssetSlot, PathBuf>,
+    pub screenshots: Vec<ScreenshotAsset>,
     pub(super) asset_digest: [u8; 32],
+}
+
+pub(crate) const MAX_SCREENSHOTS: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenshotAsset {
+    pub id: String,
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

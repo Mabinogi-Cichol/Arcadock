@@ -534,9 +534,10 @@ async fn r5_returns_complete_game_detail_or_json_404() {
             ("/steam/proton/launch_options", json!("")),
             ("/external_ids", json!({"steam":"42"})),
             ("/assets", json!({"cover_p":fixture.url("/assets/cover_p")})),
+            ("/screenshots", json!([])),
         ],
     );
-    assert_eq!(game.as_object().unwrap().len(), 18);
+    assert_eq!(game.as_object().unwrap().len(), 19);
     assert_eq!(game["steam"].as_object().unwrap().len(), 2);
     assert_eq!(game["steam"]["proton"].as_object().unwrap().len(), 3);
     assert_not_found(client.get("/api/v1/games/missing").await).await;

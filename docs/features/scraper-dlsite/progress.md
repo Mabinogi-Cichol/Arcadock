@@ -1,6 +1,6 @@
 # DLsite 刮削源插件（含内嵌 ID 直达与独立截图画廊）施工记录
 
-- **当前状态**：施工中（阶段 0 已完成，准备进入阶段 1）
+- **当前状态**：施工中（阶段 1 已完成，准备进入阶段 2）
 - **所在分支**：`feature/scraper-dlsite`（独立 Worktree：`E:/ProjectFiles/Git/Arcadock-dlsite`，基线 `main` `dcbda56`）
 
 ## 进度日志
@@ -31,10 +31,19 @@
   - 返回 JSON `{ search_result: "<html>", page_info: {...} }`；结果卡包含 `data-list_item_product_id="RJ/VJ..."`、`:thumb-candidates="['//img.dlsite.jp/...']"`、`link="https://www.dlsite.com/..."`、`alt="标题 [社团]"`。
 - **图片 CDN 与 Cookie**：`https://img.dlsite.jp/...` 在无 `Referer` 下返回 `200 OK`（`image/jpeg`），无防盗链限制；`allowed_hosts` 收敛为 `["www.dlsite.com", "img.dlsite.jp"]`，接口请求统一附带 `Cookie: adultchecked=1`。
 
+### 2026-12-25：完成阶段 1 宿主通用能力施工
+
+- 调度 Codex（`sol`，`workspace-write`，`thread_id`: `01a2a92e-e038-7f32-9250-41ac9725ef0e`）完成：
+  1. 目录名/查询词内嵌外部 ID 自动直达（`manifest.rs`、`matcher.rs`、`scrape.rs`、`inspect.rs`），支持唯一 ID 去重直达、多 ID 歧义回退；
+  2. 独立有序 `screenshots` 资产后端全链路（`catalog/{model,meta_io,scanner,storage,tests}.rs`、`api/{catalog,admin_games,admin_plugins,mod}.rs`、`plugin/{runtime,writer,scrape,mod}.rs`），保持 `AssetSlot` 五槽与 SQLite schema 不变，上限 16 张，支持 `FillMissing` / `ReplaceAll` 原子暂存替换与 `updated_screenshots` 计数；
+  3. 同步更新 `core/tests/http.rs` 中 `r5_returns_complete_game_detail_or_json_404` 详情字段断言（18 → 19，新增 `screenshots: []`）。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（125 单测 + 64 HTTP 集成测试）全部通过。
+- 遗留观察项：`get_screenshot` 当前在 `spawn_blocking` 内持有库级写锁调用 `runtime.block_on(serve_private_asset)`，高并发下存在阻塞线程池风险，待后续按需优化。
+
 ## 待办阶段
 
 - [x] 阶段 0：DLsite 实时接口与图片 CDN 探测（已确认 `product.json`、`fsr/ajax`、`allowed_hosts` 与无 `Referer` 图片下载行为）
-- [ ] 阶段 1：宿主内嵌 ID 提取直达 + 独立 `screenshot` 模型/存储/API/插件写入
+- [x] 阶段 1：宿主内嵌 ID 提取直达 + 独立 `screenshot` 模型/存储/API/插件写入
 - [ ] 阶段 2：DLsite 内置 Lua 插件与离线夹具单测
 - [ ] 阶段 3：Web 详情页画廊、灯箱、素材管理与刮削反馈
 - [ ] 阶段 4：等待会话 `1840951d-f90f-4621-ac1f-7e7c6e9e1341`（`feature/scraper-getchu`）完工并整合通用宿主能力

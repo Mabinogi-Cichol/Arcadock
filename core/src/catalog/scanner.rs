@@ -191,6 +191,7 @@ fn scan_game(
         details: GameMetadataFields::default(),
         external_ids: BTreeMap::new(),
         assets: BTreeMap::new(),
+        screenshots: Vec::new(),
         asset_digest: [0; 32],
     };
     read_game_meta(&mut game, data_dir, scan_errors);

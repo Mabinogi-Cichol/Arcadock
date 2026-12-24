@@ -220,6 +220,18 @@ pub(super) fn asset_urls(game: &GameRecord) -> BTreeMap<&'static str, String> {
         .collect()
 }
 
+pub(super) fn screenshot_urls(game: &GameRecord) -> Vec<Value> {
+    game.screenshots
+        .iter()
+        .map(|asset| {
+            json!({
+                "id": asset.id,
+                "url": format!("/api/v1/games/{}/screenshots/{}", game.id, asset.id),
+            })
+        })
+        .collect()
+}
+
 pub(super) async fn get_game(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
@@ -257,6 +269,7 @@ pub(super) fn game_details(game: &GameRecord) -> Value {
         "steam": {"tags": game.tags, "proton": game.steam.proton},
         "external_ids": game.external_ids,
         "assets": asset_urls(game),
+        "screenshots": screenshot_urls(game),
     })
 }
 
@@ -273,15 +286,7 @@ pub(super) async fn get_library_cover(
         .filter(|lib| principal.can_access_library(&lib.id))
         .and_then(|lib| lib.cover_path.clone())
         .ok_or(ASSET_NOT_FOUND)?;
-    let mut response = distribution::serve_asset(path, request).await?;
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=300"),
-    );
-    response
-        .headers_mut()
-        .insert(header::VARY, HeaderValue::from_static("Cookie"));
-    Ok(response)
+    serve_private_asset(path, request).await
 }
 
 pub(super) async fn get_asset(
@@ -300,6 +305,55 @@ pub(super) async fn get_asset(
         }
         game.assets.get(&slot).cloned().ok_or(ASSET_NOT_FOUND)?
     };
+    serve_private_asset(path, request).await
+}
+
+pub(super) async fn get_screenshot(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let Path((id, screenshot_id)) = path.map_err(|_| ASSET_NOT_FOUND)?;
+    let library_id = state
+        .read_catalog()
+        .get_game(&id)
+        .filter(|game| principal.can_access_library(&game.library_id))
+        .map(|game| game.library_id.clone())
+        .ok_or(ASSET_NOT_FOUND)?;
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        // Keep the directory swap and catalog refresh invisible to screenshot readers.
+        let lock = state.library_write_lock(&library_id);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = state
+            .read_catalog()
+            .get_game(&id)
+            .filter(|game| game.library_id == library_id)
+            .and_then(|game| {
+                game.screenshots
+                    .iter()
+                    .find(|asset| asset.id == screenshot_id)
+            })
+            .map(|asset| asset.path.clone())
+            .ok_or(ASSET_NOT_FOUND)?;
+        let dir = crate::catalog::meta_io::screenshot_dir(&state.config.data_dir, &id, false)
+            .map_err(|_| ASSET_NOT_FOUND)?;
+        if path.parent() != Some(dir.as_path()) {
+            return Err(ASSET_NOT_FOUND);
+        }
+        runtime.block_on(serve_private_asset(path, request))
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?
+}
+
+async fn serve_private_asset(
+    path: std::path::PathBuf,
+    request: Request,
+) -> Result<Response, ApiError> {
     let mut response = distribution::serve_asset(path, request).await?;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -399,6 +453,178 @@ mod tests {
         io::{Cursor, Read},
     };
     use zip::{CompressionMethod, ZipArchive};
+    #[tokio::test]
+    async fn screenshot_routes_enforce_storage_limits_index_and_library_access() {
+        use crate::auth::{CreateUserInput, LibraryAccess, LibraryAccessMode, UserRole};
+        use crate::{load_from_cli, load_index, CliArgs};
+        use axum::body::Body;
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture";
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        let root = repo.join("A Game");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("game.exe"), b"game").unwrap();
+        let data = fixture.path().join("data");
+        let config = load_from_cli(CliArgs {
+            repo_dir: Some(repo),
+            data_dir: Some(data.clone()),
+            admin_token: Some("fixture-admin".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let (db, catalog, pending) = load_index(&config).unwrap();
+        let state = AppState::new(Arc::new(config), catalog, db.clone()).unwrap();
+        for id in pending {
+            state
+                .scan_library(&db.get_library(&id).unwrap().unwrap().config)
+                .unwrap();
+        }
+        let id = state.read_catalog().games[0].id.clone();
+        let public = format!("/api/v1/games/{id}");
+        let admin = format!("/api/v1/admin/games/{id}/screenshots");
+        let app = crate::build_app(state.clone());
+        let request = |method: &str, uri: &str, body: Body| {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer fixture-admin")
+                .body(body)
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        let json_body = |response: Response| async move {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        };
+        let detail = json_body(request("GET", &public, Body::empty()).await.unwrap()).await;
+        assert_eq!(detail["screenshots"], json!([]));
+        let before = state.read_catalog().etag.clone();
+
+        let invalid = request("POST", &admin, Body::from("invalid"))
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let oversize = request(
+            "POST",
+            &admin,
+            Body::from(vec![0; super::super::MAX_IMAGE_BYTES + 1]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(oversize.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        for _ in 0..16 {
+            let response = request("POST", &admin, Body::from(PNG)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_ne!(state.read_catalog().etag, before);
+        let response = request("POST", &admin, Body::from(PNG)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+
+        let response = request("DELETE", &format!("{admin}/02"), Body::empty())
+            .await
+            .unwrap();
+        let gallery = json_body(response).await;
+        assert_eq!(gallery["screenshots"][1]["id"], "03");
+        let response = request("POST", &admin, Body::from(PNG)).await.unwrap();
+        let gallery = json_body(response).await;
+        assert_eq!(gallery["screenshots"][15]["id"], "17");
+        assert_eq!(gallery["screenshots"][1]["id"], "03");
+        assert_eq!(
+            json_body(request("GET", &public, Body::empty()).await.unwrap()).await["screenshots"],
+            gallery["screenshots"]
+        );
+        let list = json_body(
+            request("GET", "/api/v1/games", Body::empty())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(list["games"][0].is_object(), "{list}");
+        assert!(list["games"][0].get("screenshots").is_none());
+
+        let url = gallery["screenshots"][0]["url"].as_str().unwrap();
+        let image = request("GET", url, Body::empty()).await.unwrap();
+        assert_eq!(image.status(), StatusCode::OK);
+        assert_eq!(
+            image.headers()[header::CACHE_CONTROL],
+            "private, max-age=300"
+        );
+        assert_eq!(image.headers()[header::VARY], "Cookie");
+        assert_eq!(to_bytes(image.into_body(), 1024).await.unwrap(), PNG);
+
+        let dir = data.join("meta").join(&id).join("assets/screenshots");
+        assert!(!dir.join("02.png").exists());
+        assert!(dir.join("17.png").is_file());
+        fs::write(dir.join("18.png"), PNG).unwrap();
+        for suffix in ["02", "18", "99", "..%2F01"] {
+            let url = format!("{public}/screenshots/{suffix}");
+            assert_eq!(
+                request("GET", &url, Body::empty()).await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+
+        state
+            .auth
+            .setup_first_admin("admin", None, "strong-password", "test")
+            .await
+            .unwrap();
+        state
+            .auth
+            .create_user(CreateUserInput {
+                username: "reader".into(),
+                display_name: None,
+                password: "reader-password".into(),
+                role: UserRole::User,
+                disabled: false,
+                library_access: LibraryAccess {
+                    mode: LibraryAccessMode::Selected,
+                    library_ids: vec!["other".into()],
+                },
+            })
+            .await
+            .unwrap();
+        let session = state
+            .auth
+            .login("reader", "reader-password", false, "test", None)
+            .await
+            .unwrap();
+        let denied = Request::builder()
+            .uri(url)
+            .header(
+                header::COOKIE,
+                format!("arcadock_session={}", session.raw_token),
+            )
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(denied).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let anonymous = Request::builder().uri(url).body(Body::empty()).unwrap();
+        assert_eq!(
+            app.oneshot(anonymous).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let (_, restored, pending) = load_index(&state.config).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(
+            restored
+                .get_game(&id)
+                .unwrap()
+                .screenshots
+                .last()
+                .unwrap()
+                .id,
+            "18"
+        );
+    }
+
     #[tokio::test]
     async fn d5_streams_zip64_sizes_counts_and_offsets_with_low_thresholds() {
         let fixture = tempfile::tempdir().unwrap();

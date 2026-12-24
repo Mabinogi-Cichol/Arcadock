@@ -9,13 +9,17 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
 
-use crate::catalog::{preview_library_scan, AssetSlot, Catalog, GameRecord};
+#[cfg(test)]
+use crate::catalog::AssetSlot;
+use crate::catalog::{preview_library_scan, Catalog, GameRecord};
 use crate::config::{LibraryConfig, ScrapeMode, ScraperConfig};
 use crate::db::{Db, DbError};
 use crate::util::LibraryWriteLocks;
 
 use manifest::{PluginManifest, PluginSettingType};
-use matcher::{build_search_queries, effective_score, search_best};
+use matcher::{
+    build_search_queries, effective_score, provider_queries, search_best, unique_embedded_id,
+};
 use runtime::{
     FetchRequest, PluginContext, PluginRuntime, PluginScript, PluginTestResult, SearchCandidate,
 };
@@ -613,10 +617,11 @@ mod tests {
             &NetworkSettings::default(),
         )
         .unwrap();
-        let queries = ["GAME # 123".into(), "title".into()];
-        let queries = manifest.match_queries(&queries);
+        let titles = ["title".into()];
+        let explicit = unique_embedded_id("GAME # 123", [&manifest]);
+        let queries = provider_queries("virtual", explicit.as_ref(), &titles);
         assert_eq!(queries, [("GAME # 123", Some("123")), ("title", None)]);
-        assert_eq!(manifest.explicit_id("game#123beta"), None);
+        assert!(unique_embedded_id("game#123beta", [&manifest]).is_none());
         let mut scored = Vec::new();
         let matched = search_best(
             "virtual",
@@ -631,6 +636,159 @@ mod tests {
         assert_eq!(matched, Some(0));
         assert!(scored[0].accepted);
         assert_eq!(scored[0].score, 1.0);
+    }
+
+    #[test]
+    fn embedded_ids_require_boundaries_lengths_and_global_uniqueness() {
+        let manifest = PluginManifest::parse(
+            &manifest::tests::MANIFEST.replace(
+                "[[settings]]",
+                r#"id_patterns = [
+                    { prefix = "rj", include_prefix = true, digit_lengths = [6, 8] },
+                    { prefix = "vj", include_prefix = true, digit_lengths = [6, 8] }
+                ]
+                [[settings]]"#,
+            ),
+            Some("steam"),
+        )
+        .unwrap();
+        let raw = "[rj123456] Game (RJ123456)";
+        let explicit = unique_embedded_id(raw, [&manifest]).unwrap();
+        assert_eq!(explicit.query, "RJ123456");
+        let titles = build_search_queries(raw);
+        assert_eq!(
+            provider_queries("steam", Some(&explicit), &titles),
+            [("RJ123456", Some("RJ123456")), ("Game", None)]
+        );
+        for query in [
+            "XRJ123456",
+            "Title_RJ123456",
+            "RJ123456_suffix",
+            "RJ123456beta",
+            "界RJ123456",
+            "RJ123456図",
+            "RJ１２３４５６",
+            "RJ12345",
+            "RJ1234567",
+            "RJ123456789",
+        ] {
+            assert!(unique_embedded_id(query, [&manifest]).is_none(), "{query}");
+        }
+        assert_eq!(
+            unique_embedded_id("Title (vJ01234567)", [&manifest])
+                .unwrap()
+                .query,
+            "VJ01234567"
+        );
+        let ambiguous = "[RJ123456] Game (vj01234567)";
+        let titles = build_search_queries(ambiguous);
+        let explicit = unique_embedded_id(ambiguous, [&manifest]);
+        assert_eq!(
+            provider_queries("steam", explicit.as_ref(), &titles),
+            [("Game", None)]
+        );
+
+        let vndb =
+            PluginManifest::parse(include_str!("../../../plugins/vndb/plugin.toml"), None).unwrap();
+        assert!(unique_embedded_id("RJ123456 (v114)", [&manifest, &vndb]).is_none());
+    }
+
+    #[tokio::test]
+    async fn embedded_ids_drive_auto_interactive_and_inspect_searches() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        let direct = repo.join("[rj123456] Direct Game");
+        let ambiguous = repo.join("[RJ123456] Ambiguous Game (VJ01234567)");
+        for root in [&direct, &ambiguous] {
+            fs::create_dir_all(root).unwrap();
+            fs::write(root.join("game.exe"), "game").unwrap();
+        }
+        let data = fixture.path().join("data");
+        let plugin = data.join("plugins/virtual");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(
+            plugin.join("plugin.toml"),
+            manifest::tests::MANIFEST
+                .replace("steam", "virtual")
+                .replace(
+                    "[[settings]]",
+                    r#"id_patterns = [
+                    { prefix = "rj", include_prefix = true, digit_lengths = [6, 8] },
+                    { prefix = "vj", include_prefix = true, digit_lengths = [6, 8] }
+                ]
+                [[settings]]"#,
+                ),
+        )
+        .unwrap();
+        fs::write(
+            plugin.join("main.lua"),
+            r#"return {
+                search = function(_, query)
+                    if query == "RJ123456" then
+                        return {{ id = "RJ123456", title = "Unrelated Title" }}
+                    end
+                    assert(query == "Ambiguous Game", query)
+                    return {{ id = "RJ999999", title = query }}
+                end,
+                fetch = function(_, request)
+                    assert(request.slots[6] == "screenshots")
+                    return {external_id = request.id, metadata = {}}
+                end,
+            }"#,
+        )
+        .unwrap();
+        let library = LibraryConfig {
+            slug: None,
+            id: "pc".into(),
+            name: "PC".into(),
+            paths: vec![repo],
+            scan: crate::config::ScanConfig {
+                mode: crate::config::ScanMode::Flat,
+                ..Default::default()
+            },
+            scraper: ScraperConfig {
+                providers: vec!["virtual".into()],
+                ..Default::default()
+            },
+        };
+        let catalog = Arc::new(RwLock::new(crate::catalog::scan(
+            std::slice::from_ref(&library),
+            &data,
+        )));
+        let manager = ScraperManager::load(data.clone(), catalog).await.unwrap();
+        manager.seed_test_library(&library);
+        let report = inspect_scrape(&data, &library, 10, true).await.unwrap();
+        for (root, expected) in [(&direct, "RJ123456"), (&ambiguous, "RJ999999")] {
+            let id = crate::catalog::compute_item_id(&library.id, root);
+            let inspected = report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["folder_name"] == root.file_name().unwrap().to_str().unwrap())
+                .unwrap();
+            assert_eq!(inspected["match"]["external_id"], expected);
+            let applied = manager
+                .auto_scrape_game(&id, &library.scraper, None, None)
+                .await
+                .unwrap();
+            assert_eq!(applied.status, AutoScrapeStatus::Succeeded);
+            assert_eq!(applied.applied[0].1, expected);
+        }
+        let id = crate::catalog::compute_item_id(&library.id, &ambiguous);
+        let query = Some("Identify (rJ123456)");
+        for result in [
+            manager
+                .search_game(&id, "virtual", &library.scraper, query)
+                .await
+                .unwrap(),
+            manager
+                .search_game_all(&id, &library.scraper, query)
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(result.query, "RJ123456");
+            assert_eq!(result.candidates[0].candidate.id, "RJ123456");
+        }
     }
 
     #[tokio::test]

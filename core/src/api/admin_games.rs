@@ -1,17 +1,18 @@
 use super::{
-    catalog::{asset_urls, game_details},
+    catalog::{asset_urls, game_details, screenshot_urls},
     error::GAME_NOT_FOUND,
     json_response, run_admin, ApiError, AppState, ASSET_NOT_FOUND, DIRECTORY_NOT_FOUND,
 };
 use crate::catalog::meta_io::{
     asset_path, atomic_write, check_directory, game_assets_dir, game_data_dir, game_meta_dir,
-    ignore_missing, metadata_path, remove_slot_files, resolved_path,
+    ignore_missing, metadata_path, read_screenshots, remove_slot_files, resolved_path,
+    screenshot_dir, screenshot_path, stage_write,
 };
 
-use std::io;
 use std::path::Path as FsPath;
 use std::sync::PoisonError;
 use std::time::SystemTime;
+use std::{fs, io};
 
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, JsonRejection, PathRejection};
@@ -21,7 +22,7 @@ use axum::response::Response;
 use axum::Json;
 use serde_json::{json, Value};
 
-use crate::catalog::{self as game_catalog, AssetSlot, GameRecord, RawMetaFile};
+use crate::catalog::{self as game_catalog, AssetSlot, GameRecord, RawMetaFile, MAX_SCREENSHOTS};
 use crate::distribution::{self};
 
 use crate::util::format_utc;
@@ -79,8 +80,9 @@ pub(super) async fn put_meta(
         state,
         id,
         move |data_dir, game| {
-            let directory = game_data_dir(data_dir, &game.id, true)?;
-            atomic_write(&metadata_path(&directory), &content)
+            game_data_dir(data_dir, &game.id, true)
+                .and_then(|directory| atomic_write(&metadata_path(&directory), &content))
+                .map_err(game_edit_error)
         },
         game_details,
     )
@@ -126,10 +128,14 @@ pub(super) async fn put_asset(
         state,
         id,
         move |data_dir, game| {
-            let assets = game_assets_dir(&game_data_dir(data_dir, &game.id, true)?);
-            check_directory(&assets, true)?;
-            atomic_write(&asset_path(&assets, slot, ext), &body)?;
-            remove_slot_files(&assets, slot, Some(ext))
+            game_data_dir(data_dir, &game.id, true)
+                .and_then(|directory| {
+                    let assets = game_assets_dir(&directory);
+                    check_directory(&assets, true)?;
+                    atomic_write(&asset_path(&assets, slot, ext), &body)?;
+                    remove_slot_files(&assets, slot, Some(ext))
+                })
+                .map_err(game_edit_error)
         },
         |game| json!({"assets": asset_urls(game)}),
     )
@@ -151,17 +157,91 @@ pub(super) async fn delete_asset(
                 check_directory(&assets, false)?;
                 remove_slot_files(&assets, slot, None)
             });
-            ignore_missing(result)
+            ignore_missing(result).map_err(game_edit_error)
         },
         |game| json!({"assets": asset_urls(game)}),
     )
     .await
 }
 
+pub(super) async fn post_screenshot(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| GAME_NOT_FOUND)?;
+    let body = body.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::PayloadTooLarge
+        } else {
+            ApiError::InvalidImage
+        }
+    })?;
+    edit_game(
+        state,
+        id,
+        move |data_dir, game| {
+            if body.len() > MAX_IMAGE_BYTES {
+                return Err(ApiError::PayloadTooLarge);
+            }
+            let ext = detect_image_ext(&body)?;
+            let screenshots = read_screenshots(data_dir, &game.id).map_err(game_edit_error)?;
+            if screenshots.len() >= MAX_SCREENSHOTS {
+                return Err(ApiError::Conflict("screenshot limit reached"));
+            }
+            let number = screenshots
+                .last()
+                .map_or(0, |(number, _, _)| *number)
+                .checked_add(1)
+                .ok_or(ApiError::Conflict("screenshot numbering exhausted"))?;
+            let dir = screenshot_dir(data_dir, &game.id, true).map_err(game_edit_error)?;
+            stage_write(&dir, &body)
+                .and_then(|temp| {
+                    temp.persist_noclobber(screenshot_path(&dir, number, ext))
+                        .map(drop)
+                        .map_err(|error| error.error)
+                })
+                .map_err(game_edit_error)
+        },
+        |game| json!({"screenshots": screenshot_urls(game)}),
+    )
+    .await
+}
+
+pub(super) async fn delete_screenshot(
+    State(state): State<AppState>,
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<Response, ApiError> {
+    let Path((id, screenshot_id)) = path.map_err(|_| ASSET_NOT_FOUND)?;
+    edit_game(
+        state,
+        id,
+        move |data_dir, game| {
+            let screenshots = read_screenshots(data_dir, &game.id).map_err(game_edit_error)?;
+            let mut matches = screenshots
+                .into_iter()
+                .filter(|(_, asset, _)| asset.id == screenshot_id);
+            let (_, asset, _) = matches.next().ok_or(ASSET_NOT_FOUND)?;
+            fs::remove_file(asset.path).map_err(game_edit_error)?;
+            for (_, asset, _) in matches {
+                fs::remove_file(asset.path).map_err(game_edit_error)?;
+            }
+            Ok(())
+        },
+        |game| json!({"screenshots": screenshot_urls(game)}),
+    )
+    .await
+}
+
+fn game_edit_error(error: io::Error) -> ApiError {
+    tracing::warn!(%error, "game data edit failed");
+    ApiError::Internal
+}
+
 async fn edit_game(
     state: AppState,
     id: String,
-    edit: impl FnOnce(&FsPath, &GameRecord) -> io::Result<()> + Send + 'static,
+    edit: impl FnOnce(&FsPath, &GameRecord) -> Result<(), ApiError> + Send + 'static,
     response: impl FnOnce(&GameRecord) -> Value + Send + 'static,
 ) -> Result<Response, ApiError> {
     run_admin(state, move |state| {
@@ -190,10 +270,7 @@ async fn edit_game(
                 return Err(ApiError::Internal);
             }
         }
-        edit(data_dir, &game).map_err(|error| {
-            tracing::warn!(item_id = %id, %error, "game data edit failed");
-            ApiError::Internal
-        })?;
+        edit(data_dir, &game)?;
         let mut errors = Vec::new();
         game_catalog::read_game_meta(&mut game, data_dir, &mut errors);
         state.db.update_game_metadata(

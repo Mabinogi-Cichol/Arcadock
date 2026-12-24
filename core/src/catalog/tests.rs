@@ -47,6 +47,49 @@ fn scan_inspection_counts_components_and_suspects_past_the_display_limit() {
     assert_eq!(report["scan_errors"], serde_json::json!([]));
 }
 
+#[test]
+fn screenshots_are_rebuilt_from_disk_and_fingerprinted() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = mkdir(temp.path(), "repo");
+    let root = mkdir(&repo, "Game");
+    let data = temp.path().join("data");
+    let dir = mkdir(&meta_dir(&data, "pc", &root), "assets/screenshots");
+    for filename in [
+        "10.webp",
+        "02.JPG",
+        "100.png",
+        "01.gif",
+        "11.avif",
+        "12.jpeg",
+        "07.ico",
+        "extra.png",
+        "1.0.png",
+        "00.png",
+    ] {
+        fs::write(dir.join(filename), b"image").unwrap();
+    }
+    mkdir(&dir, "03.png");
+    let initial = scan(&[library("pc", &[&repo])], &data);
+    let game = &initial.games[0];
+    let ids: Vec<_> = game
+        .screenshots
+        .iter()
+        .map(|asset| asset.id.as_str())
+        .collect();
+    assert_eq!(ids, ["01", "02", "10", "11", "12", "100"]);
+    assert!(game.assets.is_empty());
+
+    let mut restored = from_storage(&[], vec![game.to_stored("")], Vec::new(), &data);
+    assert_eq!(restored.games[0].screenshots, game.screenshots);
+    assert_eq!(restored.games[0].asset_digest, game.asset_digest);
+    let before = restored.etag.clone();
+    fs::write(dir.join("10.webp"), b"longer image").unwrap();
+    let mut game = restored.games[0].clone();
+    read_game_meta(&mut game, &data, &mut Vec::new());
+    restored.reload_game_meta(game, Vec::new());
+    assert_ne!(restored.etag, before);
+}
+
 fn library(id: &str, paths: &[&Path]) -> LibraryConfig {
     LibraryConfig {
         slug: None,
