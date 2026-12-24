@@ -970,9 +970,15 @@ async fn scraper_settings_redact_credentials_and_survive_reload() {
     let admin = fixture.admin();
     let send = |method, path, body| admin.send(method, path, body);
     let initial = ok(send("GET", ADMIN_PLUGINS, "").await).await;
-    assert_eq!(initial["plugins"][0]["manifest"]["id"], "dlsite");
-    assert_eq!(initial["plugins"][1]["manifest"]["id"], "steam");
-    assert_eq!(initial["plugins"][2]["manifest"]["id"], "vndb");
+    assert_eq!(
+        initial["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|plugin| plugin["manifest"]["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["dlsite", "getchu", "steam", "vndb"]
+    );
     assert_eq!(initial["errors"], json!([]));
     assert_eq!(initial["network"]["request_timeout_secs"], 15);
     let network_url = "/api/v1/admin/plugins/settings";
@@ -1011,7 +1017,7 @@ async fn scraper_settings_redact_credentials_and_survive_reload() {
     }
     assert_not_found(send("PUT", "/api/v1/admin/plugins/missing", "{}").await).await;
     let reloaded = ok(send("POST", "/api/v1/admin/plugins/reload", "").await).await;
-    assert_eq!(settings(&reloaded["plugins"][1]), json!({"has_value":true}));
+    assert_eq!(settings(&reloaded["plugins"][2]), json!({"has_value":true}));
     assert_eq!(reloaded["errors"], json!([]));
     assert!(!reloaded.to_string().contains("private-steam-key"));
     let listing = ok(send("GET", ADMIN_PLUGINS, "").await).await;

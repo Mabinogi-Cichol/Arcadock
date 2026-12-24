@@ -15,7 +15,7 @@ use crate::catalog::{self, AssetSlot, Catalog, GameRecord, RawMetaFile, MAX_SCRE
 use crate::config::ScrapeMode;
 
 use super::http::PluginHttpClient;
-use super::runtime::{AssetUrls, ScrapeMetadata, ScrapePayload};
+use super::runtime::{AssetSource, AssetUrls, ScrapeMetadata, ScrapePayload};
 use super::ScraperManager;
 
 #[derive(Debug)]
@@ -155,19 +155,20 @@ fn check_source_overlap(target: &Path, catalog: &Catalog) -> io::Result<()> {
 
 async fn stage_screenshots(
     parent: &Path,
-    urls: Vec<String>,
+    sources: Vec<AssetSource>,
     http: &PluginHttpClient,
     warnings: &mut Vec<String>,
 ) -> io::Result<Option<(tempfile::TempDir, usize)>> {
     let mut seen = HashSet::new();
     let mut staged = None;
     let mut count = 0;
-    for url in urls
-        .iter()
-        .filter(|url| seen.insert(*url))
+    for (url, headers) in sources
+        .into_iter()
+        .map(AssetSource::into_request)
+        .filter(|(url, _)| seen.insert(url.clone()))
         .take(MAX_SCREENSHOTS)
     {
-        match http.download_image(url).await {
+        match http.download_image_with_headers(&url, headers).await {
             Ok((bytes, ext @ ("png" | "jpg" | "webp"))) => {
                 if staged.is_none() {
                     ordinary_child_dir(parent.parent().expect("asset directory parent"), parent)?;
@@ -297,8 +298,9 @@ pub(super) async fn merge_and_write_meta(
                 AssetUrls::Multiple(urls) => urls,
             };
             let mut failure = None;
-            for url in urls {
-                match http.download_image(&url).await {
+            for source in urls {
+                let (url, headers) = source.into_request();
+                match http.download_image_with_headers(&url, headers).await {
                     Ok((bytes, ext)) => {
                         ordinary_child_dir(&meta_dir, &dir)?;
                         let temp = stage_write(&dir, &bytes)?;
@@ -457,12 +459,16 @@ mod tests {
     fn image_mock(
         method: &str,
         url: &str,
-        _: super::super::http::HttpOptions,
+        options: super::super::http::HttpOptions,
     ) -> Result<super::super::http::HttpResponse, &'static str> {
         assert_eq!(method, "GET");
         let body = match url {
             "https://example.org/corrupt" => b"<html>".to_vec(),
             "https://example.org/jpg" => b"\xff\xd8\xff\xe0JPEG".to_vec(),
+            "https://example.org/protected-jpg" => {
+                assert_eq!(options.headers["Referer"], "https://example.org/");
+                b"\xff\xd8\xff\xe0JPEG".to_vec()
+            }
             "https://example.org/gif" => b"GIF89a".to_vec(),
             "https://example.org/oversize" => {
                 let mut body = vec![0; super::super::http::MAX_IMAGE_BYTES + 1];
@@ -661,14 +667,17 @@ mod tests {
             );
         }
 
-        let gallery = |urls: Vec<String>| ScrapePayload {
+        let gallery = |urls: Vec<AssetSource>| ScrapePayload {
             assets: [("screenshots".into(), AssetUrls::Multiple(urls))].into(),
             ..payload("2.0")
         };
         let ordered = vec![
-            "https://example.org/1".to_owned(),
-            "https://example.org/1".to_owned(),
-            "https://example.org/jpg".to_owned(),
+            AssetSource::Url("https://example.org/1".into()),
+            AssetSource::Url("https://example.org/1".into()),
+            AssetSource::WithHeaders {
+                url: "https://example.org/protected-jpg".into(),
+                headers: [("Referer".into(), "https://example.org/".into())].into(),
+            },
         ];
         let filled = merge_and_write_meta(
             &scraper,
@@ -693,7 +702,7 @@ mod tests {
             &scraper,
             &id,
             "steam",
-            gallery(vec!["https://example.org/17".into()]),
+            gallery(vec![AssetSource::Url("https://example.org/17".into())]),
             ScrapeMode::FillMissing,
             &http,
         )
@@ -709,7 +718,7 @@ mod tests {
             gallery(
                 ["fail", "corrupt", "gif", "oversize"]
                     .into_iter()
-                    .map(|name| format!("https://example.org/{name}"))
+                    .map(|name| AssetSource::Url(format!("https://example.org/{name}")))
                     .collect(),
             ),
             ScrapeMode::ReplaceAll,
@@ -736,8 +745,9 @@ mod tests {
         assert_eq!(omitted.updated_screenshots, 0);
         assert_eq!(omitted.game.screenshots, filled.game.screenshots);
 
-        let many = std::iter::once("https://example.org/1".into())
+        let many = std::iter::once("https://example.org/1".to_owned())
             .chain((1..=17).map(|number| format!("https://example.org/{number}")))
+            .map(AssetSource::Url)
             .collect();
         let replaced = merge_and_write_meta(
             &scraper,

@@ -19,12 +19,6 @@ local function normalized_id(value)
   if digits and (#digits == 6 or #digits == 8) then return prefix .. digits end
 end
 
-local function percent_encode(s)
-  return (s:gsub("[^A-Za-z0-9._~-]", function(byte)
-    return string.format("%%%02X", byte:byte())
-  end))
-end
-
 local function trim(value)
   if type(value) ~= "string" then return nil end
   return value:match("^%s*(%S.-)%s*$")
@@ -93,7 +87,7 @@ function M.search(ctx, query)
   if query:upper():match("^BJ[0-9]+$") then return {} end
 
   local results, seen = {}, {}
-  local keyword = percent_encode(query)
+  local keyword = arcadock.encoding.percent_encode(query)
   for _, section in ipairs(sections[ctx.settings.sections or "all"]) do
     local category = (section == "home" or section == "maniax") and "/work_type_category/game" or ""
     local response = get_json("/" .. section .. "/fsr/ajax/=/language/jp" .. category .. "/keyword/" .. keyword)

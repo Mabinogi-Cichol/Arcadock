@@ -142,8 +142,20 @@ impl PluginHttpClient {
     }
 
     pub async fn download_image(&self, url: &str) -> Result<(Vec<u8>, &'static str), &'static str> {
+        self.download_image_with_headers(url, BTreeMap::new()).await
+    }
+
+    pub async fn download_image_with_headers(
+        &self,
+        url: &str,
+        headers: BTreeMap<String, String>,
+    ) -> Result<(Vec<u8>, &'static str), &'static str> {
+        let options = HttpOptions {
+            headers,
+            ..Default::default()
+        };
         let response = self
-            .send_with_retry("GET", url, HttpOptions::default(), MAX_IMAGE_BYTES)
+            .send_with_retry("GET", url, options, MAX_IMAGE_BYTES)
             .await?;
         if !(200..300).contains(&response.status) || response.body.len() > MAX_IMAGE_BYTES {
             return Err("invalid image response");
@@ -255,7 +267,7 @@ impl PluginHttpClient {
         Err("too many HTTP redirects")
     }
 
-    fn check_url(&self, url: &Url) -> Result<(), &'static str> {
+    pub(crate) fn check_url(&self, url: &Url) -> Result<(), &'static str> {
         if !matches!(url.scheme(), "http" | "https") {
             return Err("plugin HTTP requests require http or https");
         }

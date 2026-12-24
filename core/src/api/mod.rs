@@ -391,6 +391,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/v1/admin/plugins", get(admin_plugins))
         .route("/api/v1/admin/plugins/settings", put(update_plugin_network))
         .route("/api/v1/admin/plugins/{id}", put(update_plugin))
+        .route("/api/v1/admin/plugins/{id}/thumb", get(plugin_thumb))
         .route("/api/v1/admin/plugins/{id}/test", post(test_plugin))
         .route("/api/v1/admin/plugins/reload", post(reload_plugins))
         .route(

@@ -1,6 +1,6 @@
 # DLsite 刮削源插件（含内嵌 ID 直达与独立截图画廊）施工记录
 
-- **当前状态**：阶段 0～3 已完成，等待 `feature/scraper-getchu` 完工后进入阶段 4 整合与双分支合流回 `main`
+- **当前状态**：已完成（已整合 `feature/scraper-getchu` 通用宿主能力并合并回 `main`）
 - **所在分支**：`feature/scraper-dlsite`（独立 Worktree：`E:/ProjectFiles/Git/Arcadock-dlsite`，基线 `main` `dcbda56`）
 
 ## 进度日志
@@ -58,12 +58,25 @@
 - 验证：`pnpm run typecheck`（`vue-tsc --noEmit`）与 `pnpm run build`（`vite build` 1.55s）全部通过。
 - 待办：合流阶段再补齐 `web-ui-verify` Mock 夹具中的 `screenshots` 字段并执行多模态截图验收。
 
+### 2026-12-25：完成阶段 4 通用宿主能力整合与双分支合流回 `main`
+
+- 在 `feature/scraper-dlsite` 发起 `git merge --no-commit --no-ff feature/scraper-getchu`（`9c050ca`），调度 Codex（`sol`，`workspace-write`，`thread_id`: `01a2a941-55d1-7350-b989-afcede714f76`）干净解决 3 处冲突并完成两项通用能力收敛：
+  1. `core/src/plugin/mod.rs` 与 `core/tests/http.rs`：保留 Getchu 与 DLsite 双方测试，内置插件断言统一为 `dlsite`、`getchu`、`steam`、`vndb`；
+  2. `core/src/plugin/writer.rs`：`screenshots` 多图下载与单图槽统一复用 `AssetSource` 与 `download_image_with_headers`（已验证 `Referer` 传入下载请求）；
+  3. `plugins/dlsite/main.lua`：移除手写编码函数，直接调用宿主 `arcadock.encoding.percent_encode(query)`；
+  4. `docs/features/README.md`：保留 Getchu 与 DLsite 双行索引，DLsite 标记为 `已完成`。
+- 合流后全量回归验证：
+  - `core/`：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（135 单测 + 64 HTTP 集成测试 = 199 项全部通过）；
+  - `web/`：`pnpm run typecheck` 与 `pnpm run build`（1.39s）全部通过；
+  - 真实联网 `inspect scrape --online`：验证 `[RJ01636910]` 内嵌 ID 直达（`score: 1.0`）与日文关键词 `まいてつ` 经 `arcadock.encoding.percent_encode` 编码后真实返回 `VJ013196`、`VJ013944` 等候选，零错误。
+- 遗留说明：Web 端 `web-ui-verify` Mock 夹具尚未包含新增 `screenshots` 字段；`get_screenshot` 高并发锁粒度优化按需后续独立处理。
+
 ## 待办阶段
 
 - [x] 阶段 0：DLsite 实时接口与图片 CDN 探测（已确认 `product.json`、`fsr/ajax`、`allowed_hosts` 与无 `Referer` 图片下载行为）
 - [x] 阶段 1：宿主内嵌 ID 提取直达 + 独立 `screenshot` 模型/存储/API/插件写入
 - [x] 阶段 2：DLsite 内置 Lua 插件与离线夹具单测
 - [x] 阶段 3：Web 详情页画廊、灯箱、素材管理与刮削反馈
-- [ ] 阶段 4：等待会话 `1840951d-f90f-4621-ac1f-7e7c6e9e1341`（`feature/scraper-getchu`）完工并整合通用宿主能力
-- [ ] 双分支合流全量验证并一起合并回 `main`（清理独立 worktree）
-- [ ] 全链路验证与 `web-ui-verify` 多模态验收
+- [x] 阶段 4：等待会话 `1840951d-f90f-4621-ac1f-7e7c6e9e1341`（`feature/scraper-getchu`）完工并整合通用宿主能力
+- [x] 双分支合流全量验证并一起合并回 `main`（清理独立 worktree）
+- [x] 全链路验证（`core` 199 测试 + `web` 构建 + DLsite 联网冒烟通过；`web-ui-verify` Mock 夹具字段补齐列为遗留项）
