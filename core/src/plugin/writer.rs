@@ -14,7 +14,7 @@ use crate::catalog::{self, AssetSlot, Catalog, GameRecord, RawMetaFile};
 use crate::config::ScrapeMode;
 
 use super::http::PluginHttpClient;
-use super::runtime::{AssetUrls, ScrapeMetadata, ScrapePayload};
+use super::runtime::{AssetSource, AssetUrls, ScrapeMetadata, ScrapePayload};
 use super::ScraperManager;
 
 #[derive(Debug)]
@@ -212,8 +212,12 @@ pub(super) async fn merge_and_write_meta(
                 AssetUrls::Multiple(urls) => urls,
             };
             let mut failure = None;
-            for url in urls {
-                match http.download_image(&url).await {
+            for source in urls {
+                let (url, headers) = match source {
+                    AssetSource::Url(url) => (url, Default::default()),
+                    AssetSource::WithHeaders { url, headers } => (url, headers),
+                };
+                match http.download_image_with_headers(&url, headers).await {
                     Ok((bytes, ext)) => {
                         ordinary_child_dir(&meta_dir, &dir)?;
                         let temp = stage_write(&dir, &bytes)?;

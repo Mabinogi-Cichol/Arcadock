@@ -8,13 +8,14 @@ use super::{
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use axum::extract::rejection::{JsonRejection, PathRejection};
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use url::Url;
 
 use crate::catalog::AssetSlot;
 use crate::config::{validate_scraper_config, ScrapeMode, ScraperConfig};
@@ -34,6 +35,55 @@ fn scrape_payload<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, ApiEr
 pub(super) async fn admin_plugins(State(state): State<AppState>) -> Response {
     state.scraper.initialize().await;
     json_response(state.scraper.plugin_report(true))
+}
+
+#[derive(Deserialize)]
+pub(super) struct PluginThumbQuery {
+    url: String,
+    referer: Option<String>,
+}
+
+pub(super) async fn plugin_thumb(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<PluginThumbQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Path(id) = path.map_err(|_| ApiError::BadRequest("invalid scraper resource ID"))?;
+    state.scraper.initialize().await;
+    let http = state
+        .scraper
+        .plugin_http_client(&id)
+        .map_err(|_| ApiError::ScrapeFailed)?
+        .ok_or(PLUGIN_NOT_FOUND)?;
+    let Query(PluginThumbQuery { url, referer }) =
+        query.map_err(|_| ApiError::BadRequest("invalid thumbnail query"))?;
+    let check_url = |value: &str, message| {
+        let parsed = Url::parse(value).map_err(|_| ApiError::BadRequest(message))?;
+        http.check_url(&parsed)
+            .map_err(|_| ApiError::BadRequest(message))
+    };
+    check_url(&url, "invalid thumbnail URL")?;
+    let result = if let Some(referer) = referer {
+        check_url(&referer, "invalid thumbnail referer")?;
+        HeaderValue::from_str(&referer)
+            .map_err(|_| ApiError::BadRequest("invalid thumbnail referer"))?;
+        http.download_image_with_headers(&url, BTreeMap::from([("referer".into(), referer)]))
+            .await
+    } else {
+        http.download_image(&url).await
+    };
+    let (bytes, extension) = result.map_err(|_| ApiError::ScrapeFailed)?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                mime_guess::from_ext(extension).first_raw().unwrap(),
+            ),
+            (header::CACHE_CONTROL, "private, max-age=300"),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 pub(super) async fn update_plugin_network(
@@ -377,4 +427,151 @@ pub(super) async fn cancel_scrape_job(
     Ok(json_response(
         json!({ "job": job.with_item_titles(&state.read_catalog()) }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{api_router, middleware::SESSION_COOKIE_NAME};
+    use crate::auth::{CreateUserInput, LibraryAccess, UserRole};
+    use crate::catalog::empty_from_config;
+    use crate::config::{load_from_cli, CliArgs};
+    use crate::db::Db;
+    use crate::plugin::http::{HttpResponse, MAX_IMAGE_BYTES};
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn thumbnail_route_requires_admin_and_validates_both_urls() {
+        const URL: &str = "https://cdn.akamai.steamstatic.com/image";
+        const REFERER: &str = "https://store.steampowered.com/app/42";
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let config = load_from_cli(CliArgs {
+            repo_dir: Some(data.into()),
+            data_dir: Some(data.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let db = Db::open(&data.join("arcadock.db")).unwrap();
+        let state = AppState::new(Arc::new(config), empty_from_config(&[], data), db).unwrap();
+        let admin = state
+            .auth
+            .setup_first_admin("admin", None, "fixture-password", "test")
+            .await
+            .unwrap();
+        state
+            .auth
+            .create_user(CreateUserInput {
+                username: "viewer".into(),
+                display_name: None,
+                password: "fixture-password".into(),
+                role: UserRole::User,
+                disabled: false,
+                library_access: LibraryAccess::all(),
+            })
+            .await
+            .unwrap();
+        let viewer = state
+            .auth
+            .login("viewer", "fixture-password", false, "test", None)
+            .await
+            .unwrap();
+        *state.scraper.mock.lock().unwrap() = Some(|method, url, options| {
+            assert_eq!(method, "GET");
+            let body = match url.strip_prefix(URL).unwrap() {
+                "" => {
+                    assert_eq!(
+                        options.headers,
+                        BTreeMap::from([("referer".into(), REFERER.into())])
+                    );
+                    PNG.to_vec()
+                }
+                "/no-referer" => {
+                    assert!(options.headers.is_empty());
+                    PNG.to_vec()
+                }
+                "/corrupt" => b"<html>".to_vec(),
+                "/oversize" => {
+                    let mut body = vec![0; MAX_IMAGE_BYTES + 1];
+                    body[..PNG.len()].copy_from_slice(PNG);
+                    body
+                }
+                _ => panic!("unexpected upstream URL"),
+            };
+            Ok(HttpResponse {
+                status: 200,
+                headers: Default::default(),
+                body,
+            })
+        });
+        let router = api_router(state);
+        let request = |id: &str, url: &str, referer: Option<&str>, token: Option<&str>| {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("url", url);
+            if let Some(referer) = referer {
+                query.append_pair("referer", referer);
+            }
+            let mut request = Request::builder().uri(format!(
+                "/api/v1/admin/plugins/{id}/thumb?{}",
+                query.finish(),
+            ));
+            if let Some(token) = token {
+                request = request.header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={token}"));
+            }
+            router.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+        let admin = Some(admin.raw_token.as_str());
+        for (token, status) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(viewer.raw_token.as_str()), StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                request("steam", URL, Some(REFERER), token)
+                    .await
+                    .unwrap()
+                    .status(),
+                status
+            );
+        }
+        assert_eq!(
+            request("missing", URL, None, admin).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        for (url, referer) in [
+            ("https://example.org/image", Some(REFERER)),
+            ("ftp://cdn.akamai.steamstatic.com/image", None),
+            (URL, Some("https://example.org/page")),
+            (URL, Some("ftp://store.steampowered.com/")),
+        ] {
+            assert_eq!(
+                request("steam", url, referer, admin)
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        for suffix in ["/corrupt", "/oversize"] {
+            let url = format!("{URL}{suffix}");
+            let response = request("steam", &url, None, admin).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        }
+        for (url, referer) in [(URL, Some(REFERER)), (&format!("{URL}/no-referer"), None)] {
+            let response = request("steam", url, referer, admin).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "private, max-age=300"
+            );
+            assert_eq!(
+                to_bytes(response.into_body(), PNG.len()).await.unwrap(),
+                PNG
+            );
+        }
+    }
 }

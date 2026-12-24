@@ -122,11 +122,28 @@ impl LoadedPlugin {
         let current = game.external_ids.get(&self.manifest.external_id_key);
         candidates
             .into_iter()
-            .map(|candidate| AggregatedSearchCandidate {
-                is_current: current == Some(&candidate.id),
-                candidate,
-                plugin_id: self.manifest.id.clone(),
-                plugin_name: self.manifest.name.clone(),
+            .map(|mut candidate| {
+                if let Some(url) = candidate.thumb_url.as_mut().filter(|url| !url.is_empty()) {
+                    if let Some((_, referer)) = candidate
+                        .thumb_headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("referer"))
+                    {
+                        *url = format!(
+                            "/api/v1/admin/plugins/{}/thumb?url={}&referer={}",
+                            self.manifest.id,
+                            runtime::percent_encode(url.as_bytes()),
+                            runtime::percent_encode(referer.as_bytes()),
+                        );
+                    }
+                }
+                candidate.thumb_headers.clear();
+                AggregatedSearchCandidate {
+                    is_current: current == Some(&candidate.id),
+                    candidate,
+                    plugin_id: self.manifest.id.clone(),
+                    plugin_name: self.manifest.name.clone(),
+                }
             })
             .collect()
     }
@@ -207,6 +224,27 @@ pub struct ScraperManager {
 }
 
 impl ScraperManager {
+    pub(crate) fn plugin_http_client(
+        &self,
+        id: &str,
+    ) -> Result<Option<http::PluginHttpClient>, &'static str> {
+        let registry = self.registry();
+        let Some(plugin) = registry.plugins.get(id) else {
+            return Ok(None);
+        };
+        let client = http::PluginHttpClient::new(
+            plugin.manifest.allowed_hosts.clone(),
+            registry.settings.network(),
+        )?;
+        #[cfg(test)]
+        let client = {
+            let mut client = client;
+            client.mock = *self.mock.lock().unwrap();
+            client
+        };
+        Ok(Some(client))
+    }
+
     pub(crate) fn new(
         data_dir: PathBuf,
         catalog: Arc<RwLock<Catalog>>,
@@ -285,6 +323,92 @@ mod tests {
             &[],
             Path::new("."),
         )))
+    }
+
+    #[tokio::test]
+    async fn tagged_candidates_proxy_referer_and_hide_request_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, _, id) =
+            context_matching_library(dir.path(), "Game", json!({"steam": "42"})).await;
+        let registry = manager.registry();
+        let plugin = registry.plugin("steam").unwrap();
+        let game = manager.game(&id).unwrap();
+        let url = "https://cdn.akamai.steamstatic.com/image?size=2&tag=a+b";
+        let referer = "https://store.steampowered.com/app/42?q=a%20b";
+        let candidates = serde_json::from_value(json!([
+            {"id": "42", "title": "Proxy", "thumb_url": url,
+             "thumb_headers": {"rEfErEr": referer, "Cookie": "private"}},
+            {"id": "43", "title": "Plain", "thumb_url": url},
+            {"id": "44", "title": "Other header", "thumb_url": url,
+             "thumb_headers": {"Cookie": "private"}},
+            {"id": "45", "title": "Empty URL", "thumb_url": "", "thumb_headers": {"Referer": referer}}
+        ]))
+        .unwrap();
+        let tagged = plugin.tag_candidates(candidates, &game);
+        assert!(tagged[0].is_current);
+        let proxy = tagged[0].candidate.thumb_url.as_deref().unwrap();
+        let query = proxy
+            .strip_prefix("/api/v1/admin/plugins/steam/thumb?")
+            .unwrap();
+        assert_eq!(
+            url::form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>(),
+            [
+                ("url".into(), url.into()),
+                ("referer".into(), referer.into())
+            ]
+        );
+        assert_eq!(tagged[1].candidate.thumb_url.as_deref(), Some(url));
+        assert_eq!(tagged[2].candidate.thumb_url.as_deref(), Some(url));
+        assert_eq!(tagged[3].candidate.thumb_url.as_deref(), Some(""));
+        for tagged in tagged {
+            assert!(tagged.candidate.thumb_headers.is_empty());
+            assert!(serde_json::to_value(tagged)
+                .unwrap()
+                .get("thumb_headers")
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_downloads_artwork_with_asset_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, _, id) = context_matching_library(dir.path(), "Game", json!({})).await;
+        *manager.mock.lock().unwrap() = Some(|method, url, options| {
+            assert_eq!(method, "GET");
+            assert_eq!(url, "https://cdn.akamai.steamstatic.com/cover");
+            assert_eq!(
+                options.headers,
+                BTreeMap::from([("Referer".into(), "https://store.steampowered.com/".into())])
+            );
+            Ok(HttpResponse {
+                status: 200,
+                headers: Default::default(),
+                body: b"\xff\xd8\xff\xe0JPEG".to_vec(),
+            })
+        });
+        let payload = serde_json::from_value(json!({
+            "external_id": "42",
+            "assets": {"cover_p": {
+                "url": "https://cdn.akamai.steamstatic.com/cover",
+                "headers": {"Referer": "https://store.steampowered.com/"}
+            }}
+        }))
+        .unwrap();
+        let applied = merge_and_write_meta(
+            &manager,
+            &id,
+            "steam",
+            payload,
+            ScrapeMode::ReplaceAll,
+            &manager.plugin_http_client("steam").unwrap().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.updated_assets, [AssetSlot::CoverP]);
+        assert_eq!(
+            fs::read(&applied.game.assets[&AssetSlot::CoverP]).unwrap(),
+            b"\xff\xd8\xff\xe0JPEG"
+        );
     }
 
     async fn context_matching_library(
@@ -931,9 +1055,15 @@ mod tests {
         }
     }
 
-    fn urls<'a>(payload: &'a runtime::ScrapePayload, slot: &str) -> &'a [String] {
+    fn urls<'a>(payload: &'a runtime::ScrapePayload, slot: &str) -> Vec<&'a str> {
         match &payload.assets[slot] {
-            runtime::AssetUrls::Multiple(urls) => urls,
+            runtime::AssetUrls::Multiple(urls) => urls
+                .iter()
+                .map(|source| match source {
+                    runtime::AssetSource::Url(url) => url.as_str(),
+                    _ => panic!("expected a plain URL"),
+                })
+                .collect(),
             runtime::AssetUrls::Single(_) => panic!("expected ordered URL candidates"),
         }
     }
