@@ -1226,7 +1226,7 @@ mod tests {
     }
 
     const GETCHU_HOME: &str = "https://www.getchu.com/";
-    const GETCHU_DETAIL: &str = "https://www.getchu.com/soft.phtml?id=42";
+    const GETCHU_DETAIL: &str = "https://www.getchu.com/item/42/";
     const GETCHU_THUMB: &str = "https://www.getchu.com/brandnew/42/c42package_ss.jpg";
     const GETCHU_GATE: &str = r#"<h1>年齢確認</h1><form><input name="getchu_adalt_flag"></form>"#;
     const GETCHU_SEARCH_HTML: &str = r#"
@@ -1240,20 +1240,26 @@ mod tests {
   </LI>
 </UL>"#;
     const GETCHU_DETAIL_HTML: &str = r#"
-<H1 ID="soft-title">千恋＊万花 初回限定版 <a href="/related">（このタイトルの関連商品）</a></H1>
-<table class="layout"><tr><td>
-<TABLE ID="soft_table">
-  <TR><TH>ブランド：</TH><TD><a href="/brand/3">ゆずソフト</a></TD></TR>
-  <tr><th>発売日：</th><td>2016/07/29</td></tr>
-  <tr><td>ジャンル：</td><td>恋愛ADV</td></tr>
-  <tr><td>サブジャンル：</td><td><a>恋愛ADV</a>、<a>学園</a></td></tr>
-  <tr><td>カテゴリ：</td><td><a>和風</a><br><a>ファンタジー</a></td></tr>
-  <tr><td>原画：</td><td>こぶいち、むりりん</td></tr>
-  <tr><td>シナリオ：</td><td>天宮りつ、こぶいち</td></tr>
+<TABLE ID="soft_table" width="100%">
+  <tr>
+    <td rowspan="2"><a href="/brandnew/42/rc42package.jpg">裏面</a><IMG SRC="/brandnew/42/c42package.jpg"></td>
+    <th colspan="2"><H2 ID="soft-title">千恋＊万花 初回限定版 <a href="/related">（このタイトルの関連商品）</a></H2></th>
+  </tr>
+  <tr>
+    <th>
+      <table>
+        <TR><TD>ブランド：</TD><TD><a href="/brand/3">ゆずソフト</a><a href="/php/search.phtml?search_brand_id=3">（このブランドの作品一覧）</a></TD></TR>
+        <tr><td>発売日：</td><td>2016/07/29</td></tr>
+        <tr><td>ジャンル：</td><td>恋愛ADV</td></tr>
+        <tr><td colspan="2"><table class="deadline"><tr><th>予約締切</th><td>2016/06/24</td></tr></table></td></tr>
+        <tr><td>サブジャンル：</td><td><a>恋愛ADV</a>、<a>学園</a> <a href="/php/sub_genre.phtml">[一覧]</a></td></tr>
+        <tr><td>カテゴリ：</td><td><a>和風</a><br><a>ファンタジー</a></td></tr>
+        <tr><td>原画：</td><td>こぶいち、むりりん</td></tr>
+        <tr><td>シナリオ：</td><td>天宮りつ、こぶいち</td></tr>
+      </table>
+    </th>
+  </tr>
 </TABLE>
-</td></tr></table>
-<a href="/brandnew/42/rc42package.jpg">裏面</a>
-<IMG SRC="/brandnew/42/c42package.jpg">
 <h3 class="tabletitle soft">作品紹介</h3>
 <div class="tablebody"><div>舞台は　<b>温泉街</b>。</div><br> 出会い &amp; 物語。</div>
 <h3 class="tabletitle">あらすじ</h3>
@@ -1309,11 +1315,11 @@ mod tests {
                 Ok(getchu_html(options, GETCHU_SEARCH_HTML))
             }
             GETCHU_DETAIL => Ok(getchu_html(options, GETCHU_DETAIL_HTML)),
-            "https://www.getchu.com/soft.phtml?id=43" => {
+            "https://www.getchu.com/item/43/" => {
                 let html = GETCHU_DETAIL_HTML.replace("2016/07/29", "2027年春 予定");
                 Ok(getchu_html(options, &html))
             }
-            "https://www.getchu.com/soft.phtml?id=44" => {
+            "https://www.getchu.com/item/44/" => {
                 Ok(getchu_html(options, r#"<h2 id="soft-title">千恋＊万花</h2>"#))
             }
             "https://www.getchu.com/brandnew/42/c42package.jpg"

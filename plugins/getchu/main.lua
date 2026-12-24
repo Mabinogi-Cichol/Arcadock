@@ -75,7 +75,23 @@ local function title_for(ctx, original)
 end
 
 local function detail_url(id)
-  return base .. "soft.phtml?id=" .. id
+  return base .. "item/" .. id .. "/"
+end
+
+local function balanced_block(html, tag, start)
+  local depth = 1
+  local pattern = "()<(/?)" .. tag .. "%f[%s>][^>]*>"
+  for offset, slash in html:sub(start):gmatch(pattern) do
+    depth = depth + (slash == "/" and -1 or 1)
+    if depth == 0 then return html:sub(start, start + offset - 2) end
+  end
+end
+
+local function clean_brand(html)
+  local brand = clean(html)
+  if not brand then return nil end
+  brand = trim(brand:gsub("（%s*このブランドの作品一覧%s*）$", ""))
+  return brand ~= "" and brand or nil
 end
 
 local function absolute_url(url)
@@ -111,7 +127,7 @@ local function detail(id)
   end
   for attributes, start in html:gmatch("<table(%s[^>]*)>()") do
     if attr(attributes, "id") == "soft_table" then
-      specs = html:match("(.-)</table%s*>", start)
+      specs = balanced_block(html, "table", start)
       break
     end
   end
@@ -121,13 +137,20 @@ local function detail(id)
   end
 
   local fields = {}
-  for row in specs:gmatch("<tr%f[%s>][^>]*>(.-)</tr%s*>") do
-    local cells = row:gmatch("<t[dh]%f[%s>][^>]*>(.-)</t[dh]%s*>")
-    local label = clean(cells())
-    local value = cells()
-    if label and value then
-      fields[trim(label:gsub("：$", ""):gsub(":$", ""))] = value
+  local pos = 1
+  while true do
+    local tr_start, tr_end = specs:find("<tr%f[%s>][^>]*>", pos)
+    if not tr_start then break end
+    local body = balanced_block(specs, "tr", tr_end + 1)
+    if body and not body:find("<tr%f[%s>]") and not body:find("<table%f[%s>]") then
+      local cells = body:gmatch("<t[dh]%f[%s>][^>]*>(.-)</t[dh]%s*>")
+      local label = clean(cells())
+      local value = cells()
+      if label and value then
+        fields[trim(label:gsub("：$", ""):gsub(":$", ""))] = value
+      end
     end
+    pos = tr_end + 1
   end
   return html, original, fields
 end
@@ -188,7 +211,7 @@ function M.search(ctx, term)
   if id then
     local html, original, fields = detail(id)
     local covers = image_paths(html, id)
-    local result = candidate(ctx, id, original, clean(fields["ブランド"]), clean(fields["発売日"]),
+    local result = candidate(ctx, id, original, clean_brand(fields["ブランド"]), clean(fields["発売日"]),
       covers[1] or covers[2])
     result.confidence = 1
     return { result }
@@ -220,15 +243,9 @@ local function summary_from(html)
     local body_attrs, start = html:match("^%s*<div(%s[^>]*)>()", after)
     if body_attrs and has_class(attributes, "tabletitle") and has_class(body_attrs, "tablebody")
         and summary_headings[clean(heading)] then
-      local depth = 1
-      for offset, slash in html:sub(start):gmatch("()<(/?)div%f[%s>][^>]*>") do
-        depth = depth + (slash == "/" and -1 or 1)
-        if depth == 0 then
-          local body = clean(html:sub(start, start + offset - 2))
-          if body then sections[#sections + 1] = body end
-          break
-        end
-      end
+      local inner = balanced_block(html, "div", start)
+      local body = inner and clean(inner)
+      if body then sections[#sections + 1] = body end
     end
   end
   return #sections > 0 and table.concat(sections, "\n\n") or nil
@@ -243,7 +260,8 @@ local function tags_from(ctx, fields)
   local tags, seen = {}, {}
   for _, key in ipairs(keys) do
     local value = (fields[key] or ""):gsub("</a>%s*(<a%f[%s>])", "</a>,%1")
-    local text = arcadock.html.strip_tags(value):gsub("、", ","):gsub("，", ","):gsub("／", "/")
+    local text = arcadock.html.strip_tags(value):gsub("%[%s*一覧%s*%]", "")
+      :gsub("、", ","):gsub("，", ","):gsub("／", "/")
     for part in text:gmatch("[^,/\r\n]+") do
       local tag = trim((part:gsub("%s+", " ")))
       if tag ~= "" and not seen[tag] then
@@ -271,14 +289,14 @@ local function artwork(id, html, slots)
       for i, url in ipairs(samples) do assets[slot][i] = source(url) end
     end
   end
-  return assets
+  return next(assets) and assets or nil
 end
 
 function M.fetch(ctx, req)
   local id = req.id:match("^%d+$")
   if not id then error("无效的 Getchu ID，必须为纯数字") end
   local html, original, fields = detail(id)
-  local brand = clean(fields["ブランド"])
+  local brand = clean_brand(fields["ブランド"])
   local date = clean(fields["発売日"])
   local year, month, day = (date or ""):match("^(%d%d%d%d)/(%d%d)/(%d%d)%f[^%d]")
   return {
