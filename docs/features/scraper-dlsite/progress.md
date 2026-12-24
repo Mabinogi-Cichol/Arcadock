@@ -1,6 +1,6 @@
 # DLsite 刮削源插件（含内嵌 ID 直达与独立截图画廊）施工记录
 
-- **当前状态**：施工中（阶段 1 已完成，准备进入阶段 2）
+- **当前状态**：施工中（阶段 2 已完成，准备进入阶段 3）
 - **所在分支**：`feature/scraper-dlsite`（独立 Worktree：`E:/ProjectFiles/Git/Arcadock-dlsite`，基线 `main` `dcbda56`）
 
 ## 进度日志
@@ -40,11 +40,18 @@
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（125 单测 + 64 HTTP 集成测试）全部通过。
 - 遗留观察项：`get_screenshot` 当前在 `spawn_blocking` 内持有库级写锁调用 `runtime.block_on(serve_private_asset)`，高并发下存在阻塞线程池风险，待后续按需优化。
 
+### 2026-12-25：完成阶段 2 DLsite 内置 Lua 插件与离线夹具单测
+
+- 调度 Codex（`sol`，`workspace-write`，`thread_id`: `01a2a937-f503-76b3-ac86-a9c801eae04f`）新增 `plugins/dlsite/plugin.toml`、`plugins/dlsite/main.lua` 并更新 `core/src/plugin/mod.rs`（内置插件列表断言 + 真实结构 JSON/HTML 离线夹具单测；既有测试虚拟插件前缀避让 `RJ`/`VJ` 改为 `XJ`/`YJ`）。
+- 同步更新 `core/tests/http.rs` 中 `scraper_settings_redact_credentials_and_survive_reload` 的插件列表下标断言（`dlsite`、`steam`、`vndb`）。
+- 确认：`DEFAULT_SCRAPER_PROVIDERS` 仍为 Steam、VNDB；完全排除 `books`/`BJ`；`image_samples` 仅写入 `assets.screenshots`，不混入 `cover_wide`/`hero`。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（127 单测 + 64 HTTP 集成测试）全部通过；真实联网 `inspect scrape --online` 验证 `[RJ01636910] ルナと色欲の孤島` 与 `[VJ013196] まいてつ` 均以内嵌 ID 直达精准匹配（`score: 1.0`，486ms）。
+
 ## 待办阶段
 
 - [x] 阶段 0：DLsite 实时接口与图片 CDN 探测（已确认 `product.json`、`fsr/ajax`、`allowed_hosts` 与无 `Referer` 图片下载行为）
 - [x] 阶段 1：宿主内嵌 ID 提取直达 + 独立 `screenshot` 模型/存储/API/插件写入
-- [ ] 阶段 2：DLsite 内置 Lua 插件与离线夹具单测
+- [x] 阶段 2：DLsite 内置 Lua 插件与离线夹具单测
 - [ ] 阶段 3：Web 详情页画廊、灯箱、素材管理与刮削反馈
 - [ ] 阶段 4：等待会话 `1840951d-f90f-4621-ac1f-7e7c6e9e1341`（`feature/scraper-getchu`）完工并整合通用宿主能力
 - [ ] 双分支合流全量验证并一起合并回 `main`（清理独立 worktree）
