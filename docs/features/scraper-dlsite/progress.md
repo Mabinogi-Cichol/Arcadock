@@ -1,0 +1,42 @@
+# DLsite 刮削源插件（含内嵌 ID 直达与独立截图画廊）施工记录
+
+- **当前状态**：施工中（阶段 0 已完成，准备进入阶段 1）
+- **所在分支**：`feature/scraper-dlsite`（独立 Worktree：`E:/ProjectFiles/Git/Arcadock-dlsite`，基线 `main` `dcbda56`）
+
+## 进度日志
+
+### 2026-12-25：完成只读调研、独立 Worktree 创建与设计落盘
+
+- 调度 Codex（`sol`，只读模式，`thread_id`: `01a2a91e-4aed-7b83-a9ec-b4a2fdaac12b`）完成两轮调研：
+  1. 现有插件体系、宿主 API、统一匹配引擎与 DLsite 数据源适配要点调研；
+  2. 基于 `main`（`dcbda56`）的独立 `screenshot`（预览图集，多图）资产全链路调研（模型、磁盘扫描、HTTP 分发、管理员编辑、插件 v1 兼容契约与 Web 详情页布局）。
+- 确认并锁定关键设计决策：
+  1. 基于 `main` 新建独立 worktree `E:/ProjectFiles/Git/Arcadock-dlsite`（分支 `feature/scraper-dlsite`）与 `feature/scraper-getchu` 并行开发；
+  2. 首版纳入目录名内嵌 `RJ`/`VJ` 唯一 ID 自动提取直达；
+  3. 完全排除 `books` / `BJ`；
+  4. 同步新增独立有序 `screenshots` 资产槽，补齐后端存储/分发/管理 API、插件 v1 多图写入与 Web 详情页画廊灯箱及管理抽屉。
+- 已落盘 [design.md](design.md)、本文件并更新 [docs/features/README.md](../README.md) 索引，等待用户评审设计方案后再进入代码施工。
+- 方案修订：将“等待会话 `1840951d-f90f-4621-ac1f-7e7c6e9e1341` 的 `feature/scraper-getchu` 开发完毕、整合通用宿主能力（`arcadock.encoding.percent_encode`、`AssetSource` / `download_image_with_headers`、`thumb_headers` / `plugin_thumb`）并一并合并回 `main`”纳入设计边界与阶段 4 施工计划。
+
+### 2026-12-25：完成阶段 0 实时接口与图片 CDN 探测
+
+- **详情接口**：`https://www.dlsite.com/maniax/api/=/product.json?workno={id}&locale={locale}` 跨专区通吃 `RJ` 与 `VJ`：
+  - 实测 `RJ01636910` 返回 `site_id=maniax`、`work_category=doujin`、`work_type=RPG`、`samples=9`、`intro_s_len=54`；
+  - 实测 `VJ013196` 在 `pro` 与 `maniax` 入口下均返回 `site_id=pro`、`work_category=pc`、`work_type=ADV`、`samples=32`、`intro_s_len=102`；
+  - 无效 ID `RJ99999999` 返回 `200 OK` 与空数组 `[]`。
+  - 核心字段确认：`workno`、`site_id`、`work_category`、`work_type`、`work_name`、`maker_name`、`regist_date`、`intro_s`（优先，其次 `intro` / `introductions`）、`genres[].name`、`image_main.url`、`image_samples[].url`。
+- **搜索接口**：
+  - 同人游戏：`https://www.dlsite.com/{home|maniax}/fsr/ajax/=/language/jp/work_type_category/game/keyword/{encoded_kw}`；
+  - 商业游戏：`https://www.dlsite.com/{soft|pro}/fsr/ajax/=/language/jp/keyword/{encoded_kw}`；
+  - 返回 JSON `{ search_result: "<html>", page_info: {...} }`；结果卡包含 `data-list_item_product_id="RJ/VJ..."`、`:thumb-candidates="['//img.dlsite.jp/...']"`、`link="https://www.dlsite.com/..."`、`alt="标题 [社团]"`。
+- **图片 CDN 与 Cookie**：`https://img.dlsite.jp/...` 在无 `Referer` 下返回 `200 OK`（`image/jpeg`），无防盗链限制；`allowed_hosts` 收敛为 `["www.dlsite.com", "img.dlsite.jp"]`，接口请求统一附带 `Cookie: adultchecked=1`。
+
+## 待办阶段
+
+- [x] 阶段 0：DLsite 实时接口与图片 CDN 探测（已确认 `product.json`、`fsr/ajax`、`allowed_hosts` 与无 `Referer` 图片下载行为）
+- [ ] 阶段 1：宿主内嵌 ID 提取直达 + 独立 `screenshot` 模型/存储/API/插件写入
+- [ ] 阶段 2：DLsite 内置 Lua 插件与离线夹具单测
+- [ ] 阶段 3：Web 详情页画廊、灯箱、素材管理与刮削反馈
+- [ ] 阶段 4：等待会话 `1840951d-f90f-4621-ac1f-7e7c6e9e1341`（`feature/scraper-getchu`）完工并整合通用宿主能力
+- [ ] 双分支合流全量验证并一起合并回 `main`（清理独立 worktree）
+- [ ] 全链路验证与 `web-ui-verify` 多模态验收
