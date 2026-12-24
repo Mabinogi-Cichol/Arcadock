@@ -18,5 +18,6 @@
 | Web UI 多模态自动化验收脚手架与 Skill | 已完成 | [design.md](web-ui-verify/design.md) | [progress.md](web-ui-verify/progress.md) |
 | 系统性代码质量重构（解耦、去硬编码与性能优化） | 待实现 | [design.md](codebase-quality-audit/design.md) | [progress.md](codebase-quality-audit/progress.md) |
 | 统一刮削匹配引擎重构（双向公共前缀、竞争消歧与词边界上下文） | 已完成 | [design.md](scraper-unified-matching/design.md) | [progress.md](scraper-unified-matching/progress.md) |
+| Getchu.com 刮削源插件（含多编码与防盗链宿主能力） | 待实现 | [design.md](scraper-getchu/design.md) | [progress.md](scraper-getchu/progress.md) |
 
 功能目录位于 `docs/features/<feature-name>/`（kebab-case），至少包含 `design.md` 和 `progress.md`，额外的调研、修复计划及验收材料也放在所属功能目录内。新增功能时同步更新本索引，具体完成范围与验证证据以各功能的施工记录为准。
