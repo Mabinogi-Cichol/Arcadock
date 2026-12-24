@@ -1,6 +1,6 @@
 # DLsite 刮削源插件（含内嵌 ID 直达与独立截图画廊）施工记录
 
-- **当前状态**：施工中（阶段 2 已完成，准备进入阶段 3）
+- **当前状态**：阶段 0～3 已完成，等待 `feature/scraper-getchu` 完工后进入阶段 4 整合与双分支合流回 `main`
 - **所在分支**：`feature/scraper-dlsite`（独立 Worktree：`E:/ProjectFiles/Git/Arcadock-dlsite`，基线 `main` `dcbda56`）
 
 ## 进度日志
@@ -47,12 +47,23 @@
 - 确认：`DEFAULT_SCRAPER_PROVIDERS` 仍为 Steam、VNDB；完全排除 `books`/`BJ`；`image_samples` 仅写入 `assets.screenshots`，不混入 `cover_wide`/`hero`。
 - 验证：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（127 单测 + 64 HTTP 集成测试）全部通过；真实联网 `inspect scrape --online` 验证 `[RJ01636910] ルナと色欲の孤島` 与 `[VJ013196] まいてつ` 均以内嵌 ID 直达精准匹配（`score: 1.0`，486ms）。
 
+### 2026-12-25：完成阶段 3 Web 详情页画廊灯箱、素材管理与刮削反馈
+
+- 调度 Codex（`terra`，`workspace-write`，`thread_id`: `01a2a93d-bad8-78d2-8aaf-34837b9dd3fd`）修改 5 个前端文件：
+  - `web/src/api/games.ts`：详情类型新增 `screenshots`，新增上传追加与单张删除请求；
+  - `web/src/api/plugins.ts` & `web/src/components/GameScrapeDialog.vue`：接入 `updated_screenshots` 并在刮削成功反馈中展示更新数量；
+  - `web/src/views/GameDetailView.vue`：在 Hero 下方、「包含内容」上方新增预览图集画廊与 `BaseModal` 灯箱（支持页码、前后切换与键盘方向键/Esc）；
+  - `web/src/components/GameManageDrawer.vue`：在「艺术图槽位」下方新增预览图集管理区（显示数量/16、上传追加与单张删除）。
+- 质检清理了 Codex 验证过程中残留的未跟踪 `.pnpm-store/` 目录。
+- 验证：`pnpm run typecheck`（`vue-tsc --noEmit`）与 `pnpm run build`（`vite build` 1.55s）全部通过。
+- 待办：合流阶段再补齐 `web-ui-verify` Mock 夹具中的 `screenshots` 字段并执行多模态截图验收。
+
 ## 待办阶段
 
 - [x] 阶段 0：DLsite 实时接口与图片 CDN 探测（已确认 `product.json`、`fsr/ajax`、`allowed_hosts` 与无 `Referer` 图片下载行为）
 - [x] 阶段 1：宿主内嵌 ID 提取直达 + 独立 `screenshot` 模型/存储/API/插件写入
 - [x] 阶段 2：DLsite 内置 Lua 插件与离线夹具单测
-- [ ] 阶段 3：Web 详情页画廊、灯箱、素材管理与刮削反馈
+- [x] 阶段 3：Web 详情页画廊、灯箱、素材管理与刮削反馈
 - [ ] 阶段 4：等待会话 `1840951d-f90f-4621-ac1f-7e7c6e9e1341`（`feature/scraper-getchu`）完工并整合通用宿主能力
 - [ ] 双分支合流全量验证并一起合并回 `main`（清理独立 worktree）
 - [ ] 全链路验证与 `web-ui-verify` 多模态验收

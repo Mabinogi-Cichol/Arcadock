@@ -10,6 +10,7 @@ import { gamePath, libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
 import GameScrapeDialog from '../components/GameScrapeDialog.vue'
 import GameManageDrawer from '../components/GameManageDrawer.vue'
+import BaseModal from '../components/BaseModal.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -20,6 +21,22 @@ const error = ref('')
 const drawer = ref(false)
 const scraping = ref(false)
 const tagsExpanded = ref(false)
+const screenshotIndex = ref<number | null>(null)
+function moveScreenshot(step: number) {
+  if (screenshotIndex.value === null || !game.value?.screenshots.length) return
+  screenshotIndex.value = (screenshotIndex.value + step + game.value.screenshots.length) % game.value.screenshots.length
+}
+watch(screenshotIndex, (index, _, onCleanup) => {
+  if (index === null) return
+  const onKey = (event: KeyboardEvent) => {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault()
+      moveScreenshot(event.key === 'ArrowLeft' ? -1 : 1)
+    }
+  }
+  document.addEventListener('keydown', onKey)
+  onCleanup(() => document.removeEventListener('keydown', onKey))
+})
 const visibleTags = computed(() => {
   const tags = game.value?.steam?.tags ?? []
   return tagsExpanded.value ? tags : tags.slice(0, 8)
@@ -27,6 +44,7 @@ const visibleTags = computed(() => {
 watch(gameId, () => {
   scraping.value = false
   tagsExpanded.value = false
+  screenshotIndex.value = null
 })
 const hint = ref(false)
 const logoFailed = ref(false)
@@ -254,6 +272,15 @@ const backLabel = computed(() => {
         </div>
       </div>
 
+      <section v-if="game.screenshots.length" class="about">
+        <h2>预览图集</h2>
+        <div class="gallery">
+          <button v-for="(item, index) in game.screenshots" :key="item.id" class="gallery-thumb" :aria-label="`查看预览图 ${index + 1}`" @click="screenshotIndex = index">
+            <img :src="image(item.url)" :alt="`预览图 ${index + 1}`" loading="lazy">
+          </button>
+        </div>
+      </section>
+
       <section v-if="game.components?.length" class="about">
         <h2>包含内容</h2>
         <ul class="component-list" aria-label="组件明细">
@@ -288,6 +315,17 @@ const backLabel = computed(() => {
         @close="scraping = false"
         @applied="updated"
       />
+      <BaseModal v-if="screenshotIndex !== null" class="lightbox" @close="screenshotIndex = null">
+        <div class="lightbox-header">
+          <span>{{ screenshotIndex + 1 }} / {{ game.screenshots.length }}</span>
+          <button aria-label="关闭预览" @click="screenshotIndex = null">关闭</button>
+        </div>
+        <img class="lightbox-image" :src="image(game.screenshots[screenshotIndex].url)" :alt="`预览图 ${screenshotIndex + 1}`">
+        <div class="lightbox-controls">
+          <button :disabled="game.screenshots.length <= 1" @click="moveScreenshot(-1)">上一张</button>
+          <button :disabled="game.screenshots.length <= 1" @click="moveScreenshot(1)">下一张</button>
+        </div>
+      </BaseModal>
       <GameManageDrawer
         v-if="isAdmin && drawer"
         :game="game"
@@ -300,6 +338,15 @@ const backLabel = computed(() => {
 </template>
 
 <style scoped>
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr)); gap: 12px; }
+.gallery-thumb { padding: 0; overflow: hidden; border-radius: 8px; aspect-ratio: 16 / 9; transition: transform .18s ease; }
+.gallery-thumb:hover { transform: translateY(-3px); }
+.gallery-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.lightbox { width: min(1000px, calc(100vw - 40px)); }
+.lightbox-header, .lightbox-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.lightbox-image { display: block; width: 100%; max-height: 70vh; object-fit: contain; margin: 12px 0; }
+.lightbox-controls { justify-content: center; }
+@media (prefers-reduced-motion: reduce) { .gallery-thumb { transition: none; } }
 .detail-tags {
   display: flex;
   align-items: center;

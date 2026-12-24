@@ -2,6 +2,7 @@ import { request, sendJson, adminGamePath } from './client'
 
 export type Slot = 'cover_p' | 'cover_wide' | 'hero' | 'logo' | 'icon'
 export type Assets = Partial<Record<Slot, string>>
+export interface ScreenshotAsset { id: string; url: string }
 
 export interface Launch {
   exe: string | null
@@ -42,6 +43,7 @@ export interface GameComponent {
 }
 
 export interface Detail extends Omit<Game, 'tags'> {
+  screenshots: ScreenshotAsset[]
   source_kind: string
   sort_title: string
   summary: string | null
@@ -88,6 +90,15 @@ export const gamesApi = {
     }),
   deleteAsset: (id: string, slot: Slot) =>
     request<{ assets: Assets }>(`${adminGamePath(id)}/assets/${slot}`, {
+      method: 'DELETE',
+    }),
+  uploadScreenshot: (id: string, file: File) =>
+    request<{ screenshots: ScreenshotAsset[] }>(`${adminGamePath(id)}/screenshots`, {
+      method: 'POST',
+      body: file,
+    }),
+  deleteScreenshot: (id: string, screenshotId: string) =>
+    request<{ screenshots: ScreenshotAsset[] }>(`${adminGamePath(id)}/screenshots/${encodeURIComponent(screenshotId)}`, {
       method: 'DELETE',
     }),
 }

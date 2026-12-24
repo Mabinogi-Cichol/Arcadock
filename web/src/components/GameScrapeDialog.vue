@@ -171,6 +171,7 @@ async function apply(candidate?: ScrapeCandidate) {
         </template>
         <template v-else>
           <strong>已更新 {{ result.updated_fields.length }} 个字段和 {{ result.updated_assets.length }} 张艺术图</strong>
+          <div v-if="result.updated_screenshots">已更新 {{ result.updated_screenshots }} 张预览图</div>
           <div v-if="result.updated_fields.length">字段 {{ result.updated_fields.join('、') }}</div>
           <div v-if="result.updated_assets.length">艺术图 {{ result.updated_assets.join('、') }}</div>
         </template>

@@ -146,6 +146,29 @@ function upload(slot: Slot, event: Event) {
   input.value = ''
 }
 
+async function screenshot(file?: File, screenshotId?: string) {
+  if (busy.value) return
+  busy.value = true
+  try {
+    const result = file
+      ? await api.uploadScreenshot(props.game.id, file)
+      : await api.deleteScreenshot(props.game.id, screenshotId!)
+    emit('updated', { ...props.game, screenshots: result.screenshots })
+    await refreshCatalog()
+    toast(file ? '预览图已上传' : '预览图已删除')
+  } catch (e) {
+    toast(`操作失败：${errorMessage(e)}`)
+  } finally {
+    busy.value = false
+  }
+}
+
+function uploadScreenshot(event: Event) {
+  const input = event.target as HTMLInputElement
+  if (input.files?.[0]) screenshot(input.files[0])
+  input.value = ''
+}
+
 function close() {
   visible.value = false
 }
@@ -340,6 +363,19 @@ onUnmounted(() => {
               </div>
             </div>
           </section>
+          <section class="drawer-section">
+            <h3>预览图集 <span class="muted">{{ game.screenshots.length }} / 16</span></h3>
+            <div class="screenshot-list">
+              <div v-for="(item, index) in game.screenshots" :key="item.id" class="screenshot-item">
+                <img :src="`${item.url}?v=${stamp}`" :alt="`预览图 ${index + 1}`">
+                <button :disabled="busy" :aria-label="`删除预览图 ${index + 1}`" @click="screenshot(undefined, item.id)">删除</button>
+              </div>
+            </div>
+            <label :class="['upload', 'button', { disabled: busy || game.screenshots.length >= 16 }]">
+              上传预览图
+              <input type="file" accept="image/png,image/jpeg,image/webp" :disabled="busy || game.screenshots.length >= 16" @change="uploadScreenshot">
+            </label>
+          </section>
           <details v-if="isAdmin" class="drawer-section">
             <summary>高级 / 存储路径</summary>
             <div class="copy-row">
@@ -493,4 +529,7 @@ onUnmounted(() => {
 @media (prefers-reduced-transparency: reduce) { .drawer { background: var(--acrylic-fallback); } }
 @supports not (backdrop-filter: blur(1px)) { .drawer { background: var(--acrylic-fallback); } }
 .upload.disabled { opacity: .5; cursor: not-allowed; }
+.screenshot-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 12px; margin-bottom: 12px; }
+.screenshot-item { min-width: 0; display: grid; gap: 6px; }
+.screenshot-item img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 8px; background: var(--bg); }
 </style>
