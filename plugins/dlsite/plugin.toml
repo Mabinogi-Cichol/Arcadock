@@ -1,0 +1,24 @@
+api_version = 1
+id = "dlsite"
+name = "DLsite"
+version = "0.1.0"
+description = "使用 DLsite 获取游戏与视觉小说的元数据、封面和预览图。"
+author = "Arcadock"
+external_id_key = "dlsite"
+capabilities = ["metadata", "artwork"]
+id_patterns = [
+  { prefix = "rj", include_prefix = true, digit_lengths = [6, 8] },
+  { prefix = "vj", include_prefix = true, digit_lengths = [6, 8] },
+]
+allowed_hosts = ["www.dlsite.com", "img.dlsite.jp"]
+
+[[settings]]
+key = "sections"
+label = "搜索专区"
+type = "select"
+default = "all"
+options = [
+  { value = "all", label = "全部" },
+  { value = "all_ages", label = "全年龄" },
+  { value = "r18", label = "R18" },
+]

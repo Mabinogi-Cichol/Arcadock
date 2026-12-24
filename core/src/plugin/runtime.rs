@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use encoding_rs::Encoding;
 use mlua::{
     ChunkMode, Function, HookTriggers, IntoLuaMulti, Lua, LuaOptions, LuaSerdeExt, StdLib, Table,
     Value, VmState,
@@ -41,6 +42,8 @@ pub struct SearchCandidate {
     pub publishers: Vec<String>,
     pub subtitle: Option<String>,
     pub thumb_url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub thumb_headers: BTreeMap<String, String>,
     pub year: Option<String>,
     pub confidence: Option<f64>,
 }
@@ -50,6 +53,20 @@ pub struct FetchRequest {
     pub id: String,
     pub want_artwork: bool,
     pub slots: Vec<String>,
+}
+
+impl FetchRequest {
+    pub(crate) fn scrape(id: String, want_artwork: bool) -> Self {
+        Self {
+            id,
+            want_artwork,
+            slots: crate::catalog::AssetSlot::ALL
+                .iter()
+                .map(|slot| slot.as_str().into())
+                .chain(std::iter::once("screenshots".into()))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -64,8 +81,28 @@ pub struct ScrapePayload {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum AssetUrls {
-    Single(String),
-    Multiple(Vec<String>),
+    Single(AssetSource),
+    Multiple(Vec<AssetSource>),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum AssetSource {
+    Url(String),
+    WithHeaders {
+        url: String,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+}
+
+impl AssetSource {
+    pub(super) fn into_request(self) -> (String, BTreeMap<String, String>) {
+        match self {
+            Self::Url(url) => (url, BTreeMap::new()),
+            Self::WithHeaders { url, headers } => (url, headers),
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -350,6 +387,29 @@ impl PluginRuntime {
         )?;
         arcadock.raw_set("http", http)?;
 
+        let encoding = lua.create_table()?;
+        encoding.raw_set(
+            "decode",
+            lua.create_function(|lua, (bytes, label): (mlua::String, mlua::String)| {
+                let bytes = bytes.as_bytes();
+                let (text, _, _) = encoding_for_label(&label)?.decode(&bytes);
+                lua.create_string(text.as_bytes())
+            })?,
+        )?;
+        encoding.raw_set(
+            "encode",
+            lua.create_function(|lua, (text, label): (mlua::String, mlua::String)| {
+                let text = text.to_str()?;
+                let (bytes, _, _) = encoding_for_label(&label)?.encode(&text);
+                lua.create_string(bytes.as_ref())
+            })?,
+        )?;
+        encoding.raw_set(
+            "percent_encode",
+            lua.create_function(|_, bytes: mlua::String| Ok(percent_encode(&bytes.as_bytes())))?,
+        )?;
+        arcadock.raw_set("encoding", encoding)?;
+
         let json = lua.create_table()?;
         json.raw_set(
             "decode",
@@ -402,6 +462,26 @@ impl PluginRuntime {
         globals.raw_set("arcadock", arcadock)?;
         Ok(lua)
     }
+}
+
+fn encoding_for_label(label: &mlua::String) -> mlua::Result<&'static Encoding> {
+    Encoding::for_label(&label.as_bytes())
+        .ok_or_else(|| mlua::Error::runtime("unknown or invalid encoding label"))
+}
+
+pub(super) fn percent_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    encoded
 }
 
 fn redact_urls(message: &str) -> String {
@@ -674,6 +754,81 @@ mod tests {
         let manifest =
             PluginManifest::parse(super::super::manifest::tests::MANIFEST, None).unwrap();
         PluginRuntime::new(&manifest, script.into(), &NetworkSettings::default()).unwrap()
+    }
+
+    #[test]
+    fn sandbox_encoding_handles_euc_jp_and_raw_bytes() {
+        let lua = runtime("return {}").sandbox(Default::default()).unwrap();
+        lua.load(
+            r#"
+local encoding = arcadock.encoding
+local bytes = string.char(0xC0, 0xE9, 0xCE, 0xF8)
+assert(encoding.encode("千恋", " EUC-JP ") == bytes)
+assert(encoding.decode(bytes, "euc-jp") == "千恋")
+assert(encoding.percent_encode(bytes) == "%C0%E9%CE%F8")
+assert(encoding.percent_encode("Az09-._~ /+%*" .. string.char(0, 255)) == "Az09-._~%20%2F%2B%25%2A%00%FF")
+"#,
+        )
+        .exec()
+        .unwrap();
+        for operation in ["decode", "encode"] {
+            for label in [r#""unknown-encoding""#, "string.char(255)"] {
+                let error = lua
+                    .load(format!(r#"arcadock.encoding.{operation}("test", {label})"#))
+                    .exec()
+                    .unwrap_err();
+                assert!(error
+                    .to_string()
+                    .contains("unknown or invalid encoding label"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_accepts_plain_urls_and_asset_objects() {
+        let runtime = runtime(
+            r#"
+return { fetch = function()
+    return {
+        external_id = "42",
+        assets = {
+            cover_p = "https://example.com/cover",
+            hero = {"https://example.com/hero", {url = "https://example.com/fallback"}},
+            icon = {url = "https://example.com/icon", headers = {Referer = "https://example.com/"}},
+        },
+    }
+end }
+"#,
+        );
+        let payload = runtime
+            .call_fetch(
+                &PluginContext::default(),
+                &FetchRequest {
+                    id: "42".into(),
+                    want_artwork: true,
+                    slots: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            &payload.assets["cover_p"],
+            AssetUrls::Single(AssetSource::Url(url)) if url == "https://example.com/cover"
+        ));
+        assert!(matches!(
+            &payload.assets["hero"],
+            AssetUrls::Multiple(sources) if matches!(
+                sources.as_slice(),
+                [AssetSource::Url(url), AssetSource::WithHeaders { url: fallback, headers }]
+                    if url == "https://example.com/hero"
+                        && fallback == "https://example.com/fallback" && headers.is_empty()
+            )
+        ));
+        assert!(matches!(
+            &payload.assets["icon"],
+            AssetUrls::Single(AssetSource::WithHeaders { url, headers })
+                if url == "https://example.com/icon" && headers["Referer"] == "https://example.com/"
+        ));
     }
 
     #[tokio::test]

@@ -42,23 +42,38 @@ pub async fn inspect_scrape(
     ]);
     let mut items = Vec::new();
     for item in preview.items {
+        let explicit = unique_embedded_id(
+            &item.folder_name,
+            providers.iter().filter_map(|(_, invocation)| {
+                invocation.as_ref().ok().map(|(_, _, manifest)| manifest)
+            }),
+        );
         let queries = build_search_queries(&item.folder_name);
         let mut candidates = Vec::new();
         let mut matched = None;
         let mut errors = Vec::new();
-        let (status, reason) = if queries.is_empty() {
+        let (status, reason) = if queries.is_empty() && explicit.is_none() {
             ("skipped_invalid", Some("invalid_query"))
         } else if !online {
             ("planned", None)
         } else {
-            for (id, invocation) in &providers {
+            let (direct, others): (Vec<_>, Vec<_>) = providers.iter().partition(|(id, _)| {
+                explicit
+                    .as_ref()
+                    .is_some_and(|matched| **id == matched.manifest.id)
+            });
+            for (id, invocation) in direct.into_iter().chain(others) {
                 match invocation {
-                    Ok((runtime, ctx, manifest)) => {
+                    Ok((runtime, ctx, _)) => {
+                        let queries = provider_queries(id, explicit.as_ref(), &queries);
+                        if queries.is_empty() {
+                            continue;
+                        }
                         match search_best(
                             id,
                             runtime,
                             ctx,
-                            &manifest.match_queries(&queries),
+                            &queries,
                             &item.category_path,
                             &mut candidates,
                         )

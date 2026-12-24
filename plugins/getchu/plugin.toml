@@ -1,0 +1,35 @@
+api_version = 1
+id = "getchu"
+name = "Getchu.com"
+version = "1.0.0"
+description = "获取日系美少女游戏元数据、包装封面与样本 CG。"
+author = "Arcadock"
+capabilities = ["metadata", "artwork"]
+external_id_key = "getchu"
+id_patterns = [{ prefix = "getchu", separators = [":", "=", "-"] }, { prefix = "gc", separators = [":", "=", "-"] }]
+allowed_hosts = ["www.getchu.com"]
+
+[[settings]]
+key = "genre"
+label = "搜索范围"
+type = "select"
+default = "pc_soft"
+options = [
+  { value = "pc_soft", label = "PC 游戏" },
+  { value = "doujin", label = "同人" },
+  { value = "all", label = "全部" },
+]
+
+[[settings]]
+key = "strip_edition_suffix"
+label = "清理贩售版后缀"
+type = "boolean"
+default = true
+description = "清理通常版、初回限定版、豪華限定版、抱きまくらカバーセット等后缀，并保留完整原始标题。"
+
+[[settings]]
+key = "include_staff_tags"
+label = "收录制作人员标签"
+type = "boolean"
+default = false
+description = "将原画与剧本人员收录为标签。"

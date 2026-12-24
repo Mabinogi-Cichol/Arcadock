@@ -9,13 +9,17 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
 
-use crate::catalog::{preview_library_scan, AssetSlot, Catalog, GameRecord};
+#[cfg(test)]
+use crate::catalog::AssetSlot;
+use crate::catalog::{preview_library_scan, Catalog, GameRecord};
 use crate::config::{LibraryConfig, ScrapeMode, ScraperConfig};
 use crate::db::{Db, DbError};
 use crate::util::LibraryWriteLocks;
 
 use manifest::{PluginManifest, PluginSettingType};
-use matcher::{build_search_queries, effective_score, search_best};
+use matcher::{
+    build_search_queries, effective_score, provider_queries, search_best, unique_embedded_id,
+};
 use runtime::{
     FetchRequest, PluginContext, PluginRuntime, PluginScript, PluginTestResult, SearchCandidate,
 };
@@ -122,11 +126,28 @@ impl LoadedPlugin {
         let current = game.external_ids.get(&self.manifest.external_id_key);
         candidates
             .into_iter()
-            .map(|candidate| AggregatedSearchCandidate {
-                is_current: current == Some(&candidate.id),
-                candidate,
-                plugin_id: self.manifest.id.clone(),
-                plugin_name: self.manifest.name.clone(),
+            .map(|mut candidate| {
+                if let Some(url) = candidate.thumb_url.as_mut().filter(|url| !url.is_empty()) {
+                    if let Some((_, referer)) = candidate
+                        .thumb_headers
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case("referer"))
+                    {
+                        *url = format!(
+                            "/api/v1/admin/plugins/{}/thumb?url={}&referer={}",
+                            self.manifest.id,
+                            runtime::percent_encode(url.as_bytes()),
+                            runtime::percent_encode(referer.as_bytes()),
+                        );
+                    }
+                }
+                candidate.thumb_headers.clear();
+                AggregatedSearchCandidate {
+                    is_current: current == Some(&candidate.id),
+                    candidate,
+                    plugin_id: self.manifest.id.clone(),
+                    plugin_name: self.manifest.name.clone(),
+                }
             })
             .collect()
     }
@@ -207,6 +228,27 @@ pub struct ScraperManager {
 }
 
 impl ScraperManager {
+    pub(crate) fn plugin_http_client(
+        &self,
+        id: &str,
+    ) -> Result<Option<http::PluginHttpClient>, &'static str> {
+        let registry = self.registry();
+        let Some(plugin) = registry.plugins.get(id) else {
+            return Ok(None);
+        };
+        let client = http::PluginHttpClient::new(
+            plugin.manifest.allowed_hosts.clone(),
+            registry.settings.network(),
+        )?;
+        #[cfg(test)]
+        let client = {
+            let mut client = client;
+            client.mock = *self.mock.lock().unwrap();
+            client
+        };
+        Ok(Some(client))
+    }
+
     pub(crate) fn new(
         data_dir: PathBuf,
         catalog: Arc<RwLock<Catalog>>,
@@ -285,6 +327,92 @@ mod tests {
             &[],
             Path::new("."),
         )))
+    }
+
+    #[tokio::test]
+    async fn tagged_candidates_proxy_referer_and_hide_request_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, _, id) =
+            context_matching_library(dir.path(), "Game", json!({"steam": "42"})).await;
+        let registry = manager.registry();
+        let plugin = registry.plugin("steam").unwrap();
+        let game = manager.game(&id).unwrap();
+        let url = "https://cdn.akamai.steamstatic.com/image?size=2&tag=a+b";
+        let referer = "https://store.steampowered.com/app/42?q=a%20b";
+        let candidates = serde_json::from_value(json!([
+            {"id": "42", "title": "Proxy", "thumb_url": url,
+             "thumb_headers": {"rEfErEr": referer, "Cookie": "private"}},
+            {"id": "43", "title": "Plain", "thumb_url": url},
+            {"id": "44", "title": "Other header", "thumb_url": url,
+             "thumb_headers": {"Cookie": "private"}},
+            {"id": "45", "title": "Empty URL", "thumb_url": "", "thumb_headers": {"Referer": referer}}
+        ]))
+        .unwrap();
+        let tagged = plugin.tag_candidates(candidates, &game);
+        assert!(tagged[0].is_current);
+        let proxy = tagged[0].candidate.thumb_url.as_deref().unwrap();
+        let query = proxy
+            .strip_prefix("/api/v1/admin/plugins/steam/thumb?")
+            .unwrap();
+        assert_eq!(
+            url::form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>(),
+            [
+                ("url".into(), url.into()),
+                ("referer".into(), referer.into())
+            ]
+        );
+        assert_eq!(tagged[1].candidate.thumb_url.as_deref(), Some(url));
+        assert_eq!(tagged[2].candidate.thumb_url.as_deref(), Some(url));
+        assert_eq!(tagged[3].candidate.thumb_url.as_deref(), Some(""));
+        for tagged in tagged {
+            assert!(tagged.candidate.thumb_headers.is_empty());
+            assert!(serde_json::to_value(tagged)
+                .unwrap()
+                .get("thumb_headers")
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_downloads_artwork_with_asset_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, _, id) = context_matching_library(dir.path(), "Game", json!({})).await;
+        *manager.mock.lock().unwrap() = Some(|method, url, options| {
+            assert_eq!(method, "GET");
+            assert_eq!(url, "https://cdn.akamai.steamstatic.com/cover");
+            assert_eq!(
+                options.headers,
+                BTreeMap::from([("Referer".into(), "https://store.steampowered.com/".into())])
+            );
+            Ok(HttpResponse {
+                status: 200,
+                headers: Default::default(),
+                body: b"\xff\xd8\xff\xe0JPEG".to_vec(),
+            })
+        });
+        let payload = serde_json::from_value(json!({
+            "external_id": "42",
+            "assets": {"cover_p": {
+                "url": "https://cdn.akamai.steamstatic.com/cover",
+                "headers": {"Referer": "https://store.steampowered.com/"}
+            }}
+        }))
+        .unwrap();
+        let applied = merge_and_write_meta(
+            &manager,
+            &id,
+            "steam",
+            payload,
+            ScrapeMode::ReplaceAll,
+            &manager.plugin_http_client("steam").unwrap().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.updated_assets, [AssetSlot::CoverP]);
+        assert_eq!(
+            fs::read(&applied.game.assets[&AssetSlot::CoverP]).unwrap(),
+            b"\xff\xd8\xff\xe0JPEG"
+        );
     }
 
     async fn context_matching_library(
@@ -613,10 +741,11 @@ mod tests {
             &NetworkSettings::default(),
         )
         .unwrap();
-        let queries = ["GAME # 123".into(), "title".into()];
-        let queries = manifest.match_queries(&queries);
+        let titles = ["title".into()];
+        let explicit = unique_embedded_id("GAME # 123", [&manifest]);
+        let queries = provider_queries("virtual", explicit.as_ref(), &titles);
         assert_eq!(queries, [("GAME # 123", Some("123")), ("title", None)]);
-        assert_eq!(manifest.explicit_id("game#123beta"), None);
+        assert!(unique_embedded_id("game#123beta", [&manifest]).is_none());
         let mut scored = Vec::new();
         let matched = search_best(
             "virtual",
@@ -631,6 +760,159 @@ mod tests {
         assert_eq!(matched, Some(0));
         assert!(scored[0].accepted);
         assert_eq!(scored[0].score, 1.0);
+    }
+
+    #[test]
+    fn embedded_ids_require_boundaries_lengths_and_global_uniqueness() {
+        let manifest = PluginManifest::parse(
+            &manifest::tests::MANIFEST.replace(
+                "[[settings]]",
+                r#"id_patterns = [
+                    { prefix = "rj", include_prefix = true, digit_lengths = [6, 8] },
+                    { prefix = "vj", include_prefix = true, digit_lengths = [6, 8] }
+                ]
+                [[settings]]"#,
+            ),
+            Some("steam"),
+        )
+        .unwrap();
+        let raw = "[rj123456] Game (RJ123456)";
+        let explicit = unique_embedded_id(raw, [&manifest]).unwrap();
+        assert_eq!(explicit.query, "RJ123456");
+        let titles = build_search_queries(raw);
+        assert_eq!(
+            provider_queries("steam", Some(&explicit), &titles),
+            [("RJ123456", Some("RJ123456")), ("Game", None)]
+        );
+        for query in [
+            "XRJ123456",
+            "Title_RJ123456",
+            "RJ123456_suffix",
+            "RJ123456beta",
+            "界RJ123456",
+            "RJ123456図",
+            "RJ１２３４５６",
+            "RJ12345",
+            "RJ1234567",
+            "RJ123456789",
+        ] {
+            assert!(unique_embedded_id(query, [&manifest]).is_none(), "{query}");
+        }
+        assert_eq!(
+            unique_embedded_id("Title (vJ01234567)", [&manifest])
+                .unwrap()
+                .query,
+            "VJ01234567"
+        );
+        let ambiguous = "[RJ123456] Game (vj01234567)";
+        let titles = build_search_queries(ambiguous);
+        let explicit = unique_embedded_id(ambiguous, [&manifest]);
+        assert_eq!(
+            provider_queries("steam", explicit.as_ref(), &titles),
+            [("Game", None)]
+        );
+
+        let vndb =
+            PluginManifest::parse(include_str!("../../../plugins/vndb/plugin.toml"), None).unwrap();
+        assert!(unique_embedded_id("RJ123456 (v114)", [&manifest, &vndb]).is_none());
+    }
+
+    #[tokio::test]
+    async fn embedded_ids_drive_auto_interactive_and_inspect_searches() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        let direct = repo.join("[xj123456] Direct Game");
+        let ambiguous = repo.join("[XJ123456] Ambiguous Game (YJ01234567)");
+        for root in [&direct, &ambiguous] {
+            fs::create_dir_all(root).unwrap();
+            fs::write(root.join("game.exe"), "game").unwrap();
+        }
+        let data = fixture.path().join("data");
+        let plugin = data.join("plugins/virtual");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(
+            plugin.join("plugin.toml"),
+            manifest::tests::MANIFEST
+                .replace("steam", "virtual")
+                .replace(
+                    "[[settings]]",
+                    r#"id_patterns = [
+                    { prefix = "xj", include_prefix = true, digit_lengths = [6, 8] },
+                    { prefix = "yj", include_prefix = true, digit_lengths = [6, 8] }
+                ]
+                [[settings]]"#,
+                ),
+        )
+        .unwrap();
+        fs::write(
+            plugin.join("main.lua"),
+            r#"return {
+                search = function(_, query)
+                    if query == "XJ123456" then
+                        return {{ id = "XJ123456", title = "Unrelated Title" }}
+                    end
+                    assert(query == "Ambiguous Game", query)
+                    return {{ id = "XJ999999", title = query }}
+                end,
+                fetch = function(_, request)
+                    assert(request.slots[6] == "screenshots")
+                    return {external_id = request.id, metadata = {}}
+                end,
+            }"#,
+        )
+        .unwrap();
+        let library = LibraryConfig {
+            slug: None,
+            id: "pc".into(),
+            name: "PC".into(),
+            paths: vec![repo],
+            scan: crate::config::ScanConfig {
+                mode: crate::config::ScanMode::Flat,
+                ..Default::default()
+            },
+            scraper: ScraperConfig {
+                providers: vec!["virtual".into()],
+                ..Default::default()
+            },
+        };
+        let catalog = Arc::new(RwLock::new(crate::catalog::scan(
+            std::slice::from_ref(&library),
+            &data,
+        )));
+        let manager = ScraperManager::load(data.clone(), catalog).await.unwrap();
+        manager.seed_test_library(&library);
+        let report = inspect_scrape(&data, &library, 10, true).await.unwrap();
+        for (root, expected) in [(&direct, "XJ123456"), (&ambiguous, "XJ999999")] {
+            let id = crate::catalog::compute_item_id(&library.id, root);
+            let inspected = report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["folder_name"] == root.file_name().unwrap().to_str().unwrap())
+                .unwrap();
+            assert_eq!(inspected["match"]["external_id"], expected);
+            let applied = manager
+                .auto_scrape_game(&id, &library.scraper, None, None)
+                .await
+                .unwrap();
+            assert_eq!(applied.status, AutoScrapeStatus::Succeeded);
+            assert_eq!(applied.applied[0].1, expected);
+        }
+        let id = crate::catalog::compute_item_id(&library.id, &ambiguous);
+        let query = Some("Identify (xJ123456)");
+        for result in [
+            manager
+                .search_game(&id, "virtual", &library.scraper, query)
+                .await
+                .unwrap(),
+            manager
+                .search_game_all(&id, &library.scraper, query)
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(result.query, "XJ123456");
+            assert_eq!(result.candidates[0].candidate.id, "XJ123456");
+        }
     }
 
     #[tokio::test]
@@ -650,7 +932,7 @@ mod tests {
                 .iter()
                 .map(|plugin| plugin.manifest.id.as_str())
                 .collect::<Vec<_>>(),
-            ["steam", "vndb"]
+            ["dlsite", "getchu", "steam", "vndb"]
         );
         assert!(builtin
             .iter()
@@ -681,10 +963,16 @@ mod tests {
         fs::write(broken.join("plugin.toml"), "invalid").unwrap();
         fs::write(broken.join("main.lua"), "return {}").unwrap();
         manager.reload().await.unwrap();
-        let plugins = manager.list_plugins();
-        assert_eq!(plugins[0].manifest.name, "External Steam");
-        assert!(matches!(plugins[0].source, PluginSource::External));
-        assert!(matches!(plugins[1].source, PluginSource::Builtin));
+        let plugins: BTreeMap<_, _> = manager
+            .list_plugins()
+            .into_iter()
+            .map(|plugin| (plugin.manifest.id.clone(), plugin))
+            .collect();
+        assert_eq!(plugins["steam"].manifest.name, "External Steam");
+        assert!(matches!(plugins["steam"].source, PluginSource::External));
+        assert!(matches!(plugins["vndb"].source, PluginSource::Builtin));
+        assert!(matches!(plugins["dlsite"].source, PluginSource::Builtin));
+        assert!(matches!(plugins["getchu"].source, PluginSource::Builtin));
         assert_eq!(
             manager
                 .load_errors()
@@ -931,9 +1219,15 @@ mod tests {
         }
     }
 
-    fn urls<'a>(payload: &'a runtime::ScrapePayload, slot: &str) -> &'a [String] {
+    fn urls<'a>(payload: &'a runtime::ScrapePayload, slot: &str) -> Vec<&'a str> {
         match &payload.assets[slot] {
-            runtime::AssetUrls::Multiple(urls) => urls,
+            runtime::AssetUrls::Multiple(urls) => urls
+                .iter()
+                .map(|source| match source {
+                    runtime::AssetSource::Url(url) => url.as_str(),
+                    _ => panic!("expected a plain URL"),
+                })
+                .collect(),
             runtime::AssetUrls::Single(_) => panic!("expected ordered URL candidates"),
         }
     }
@@ -1093,6 +1387,602 @@ mod tests {
         let payload = runtime.call_fetch(&ctx, &fetch("21")).await.unwrap();
         assert_eq!(payload.metadata.title, None);
         assert_eq!(payload.metadata.summary.as_deref(), Some("原文簡介"));
+    }
+
+    async fn dlsite_invocation(
+        mock: http::MockTransport,
+    ) -> (runtime::PluginRuntime, PluginContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ScraperManager::load(dir.path().into(), manager_catalog())
+            .await
+            .unwrap();
+        let registry = manager.registry();
+        let (mut runtime, ctx) = manager
+            .invocation(
+                &registry,
+                registry.plugin("dlsite").unwrap(),
+                &ScraperConfig::default(),
+                BTreeMap::new(),
+                true,
+            )
+            .unwrap();
+        runtime.http.mock = Some(mock);
+        (runtime, ctx)
+    }
+
+    fn dlsite_response(method: &str, options: HttpOptions, body: Value) -> HttpResponse {
+        assert_eq!(method, "GET");
+        assert_eq!(options.headers["Cookie"], "adultchecked=1");
+        assert!(!options.headers["User-Agent"].is_empty());
+        assert!(!options.headers.contains_key("Referer"));
+        HttpResponse {
+            status: 200,
+            headers: Default::default(),
+            body: serde_json::to_vec(&body).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn dlsite_product_maps_ids_locales_metadata_and_requested_artwork() {
+        let (runtime, mut ctx) = dlsite_invocation(|method, url, options| {
+            let (id, locale) = url
+                .strip_prefix("https://www.dlsite.com/maniax/api/=/product.json?workno=")
+                .unwrap()
+                .split_once("&locale=")
+                .unwrap();
+            let title = match locale {
+                "zh_CN" => "简体标题",
+                "zh_TW" => "繁體標題",
+                "en_US" => "English title",
+                "ja_JP" => "日本語の題名",
+                _ => panic!("unexpected locale {locale}"),
+            };
+            let (site, category) = match id {
+                "RJ000001" | "RJ00000001" => ("maniax", "doujin"),
+                "VJ000001" | "VJ00000001" => ("soft", "pc"),
+                "RJ000002" => ("books", "doujin"),
+                "VJ000002" => ("soft", "books"),
+                "RJ000003" => return Ok(dlsite_response(method, options, json!([]))),
+                _ => panic!("unexpected ID {id}"),
+            };
+            let row = json!([{
+                "workno": id,
+                "site_id": site,
+                "work_category": category,
+                "work_type": "ADV",
+                "work_name": title,
+                "maker_name": "サークル",
+                "regist_date": "2026-12-20 00:00:00",
+                "intro_s": if id == "RJ00000001" { "<p> 概要 &amp; 紹介 </p>" } else { "" },
+                "intro": if id.starts_with("VJ") { "" } else { "<b>次の紹介</b>" },
+                "introductions": "<p>別の紹介</p>",
+                "genres": [{"name": "ADV"}, {"name": "ADV"}, {"name": "RPG"}],
+                "image_main": {"url": "//img.dlsite.jp/cover.jpg"},
+                "image_samples": [
+                    {"url": "//img.dlsite.jp/sample1.jpg"},
+                    {"url": "https://img.dlsite.jp/sample2.jpg"}
+                ]
+            }]);
+            Ok(dlsite_response(method, options, row))
+        })
+        .await;
+
+        for (language, expected) in [
+            ("zh-CN", "简体标题"),
+            ("zh_CN", "简体标题"),
+            ("zh-Hans", "简体标题"),
+            ("zh-TW", "繁體標題"),
+            ("zh_TW", "繁體標題"),
+            ("zh-Hant", "繁體標題"),
+            ("en", "English title"),
+            ("en-US", "English title"),
+            ("ja", "日本語の題名"),
+            ("ja-JP", "日本語の題名"),
+        ] {
+            ctx.languages = vec!["ko".into(), language.into(), "en-US".into()];
+            for id in ["rj000001", "rj00000001", "vj000001", "vj00000001"] {
+                let candidates = runtime.call_search(&ctx, id).await.unwrap();
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates[0].id, id.to_ascii_uppercase());
+                assert_eq!(candidates[0].title, expected);
+                assert_eq!(candidates[0].confidence, Some(1.0));
+            }
+        }
+
+        ctx.languages = vec!["zh-Hans".into(), "en-US".into()];
+        let mut request = FetchRequest::scrape("rj00000001".into(), true);
+        let payload = runtime.call_fetch(&ctx, &request).await.unwrap();
+        assert_eq!(payload.external_id, "RJ00000001");
+        assert_eq!(payload.metadata.title.as_deref(), Some("简体标题"));
+        assert_eq!(
+            payload.metadata.details.original_title.as_deref(),
+            Some("日本語の題名")
+        );
+        assert_eq!(payload.metadata.details.developers, ["サークル"]);
+        assert_eq!(
+            payload.metadata.details.release_date.as_deref(),
+            Some("2026-12-20")
+        );
+        assert_eq!(payload.metadata.summary.as_deref(), Some("概要 & 紹介"));
+        assert_eq!(payload.metadata.tags, ["ADV", "RPG"]);
+        assert_eq!(
+            urls(&payload, "cover_wide"),
+            ["https://img.dlsite.jp/cover.jpg"]
+        );
+        assert_eq!(urls(&payload, "cover_p"), urls(&payload, "cover_wide"));
+        assert_eq!(
+            urls(&payload, "screenshots"),
+            [
+                "https://img.dlsite.jp/sample1.jpg",
+                "https://img.dlsite.jp/sample2.jpg"
+            ]
+        );
+        assert!(!payload.assets.contains_key("hero"));
+
+        request.slots = vec!["screenshots".into(), "hero".into()];
+        assert_eq!(
+            runtime
+                .call_fetch(&ctx, &request)
+                .await
+                .unwrap()
+                .assets
+                .keys()
+                .collect::<Vec<_>>(),
+            ["screenshots"]
+        );
+        request.want_artwork = false;
+        for (id, summary) in [("RJ000001", "次の紹介"), ("VJ000001", "別の紹介")] {
+            request.id = id.into();
+            let payload = runtime.call_fetch(&ctx, &request).await.unwrap();
+            assert_eq!(payload.metadata.summary.as_deref(), Some(summary));
+            assert!(payload.assets.is_empty());
+        }
+
+        for id in ["BJ000001", "RJ000002", "VJ000002", "RJ000003"] {
+            assert!(runtime.call_search(&ctx, id).await.unwrap().is_empty());
+            request.id = id.into();
+            let error = runtime.call_fetch(&ctx, &request).await.unwrap_err();
+            assert!(error.contains(if id.starts_with("BJ") {
+                "无效的 DLsite ID"
+            } else {
+                "DLsite 未找到该 ID"
+            }));
+        }
+        for id in ["RJ12345", "VJ1234567", "RJ123456789", "RJ１２３４５６"] {
+            request.id = id.into();
+            assert!(runtime
+                .call_fetch(&ctx, &request)
+                .await
+                .unwrap_err()
+                .contains("无效的 DLsite ID"));
+        }
+    }
+
+    #[tokio::test]
+    async fn dlsite_search_reads_cards_and_respects_section_scope() {
+        let (mut runtime, mut ctx) = dlsite_invocation(|method, url, options| {
+            let path = url.strip_prefix("https://www.dlsite.com/").unwrap();
+            if path == "home/fsr/ajax/=/language/jp/work_type_category/game/keyword/RPG" {
+                return Ok(dlsite_response(
+                    method,
+                    options,
+                    json!({"search_result": "", "page_info": {}}),
+                ));
+            }
+            let (section, route) = path.split_once('/').unwrap();
+            let (category, id) = match section {
+                "maniax" => ("/work_type_category/game", "RJ01799631"),
+                "home" => ("/work_type_category/game", "RJ000001"),
+                "pro" => ("", "VJ00000001"),
+                "soft" => ("", "VJ000001"),
+                _ => panic!("unexpected section {section}"),
+            };
+            assert_eq!(
+                route,
+                format!("fsr/ajax/=/language/jp{category}/keyword/%E9%9B%AA%20%2F%25~")
+            );
+            let card = |id, title, section| {
+                format!(
+                    r#"<li class="search_result" data-list_item_product_id="{id}" data-type="game">
+                  <a link="https://www.dlsite.com/{section}/work/=/product_id/{id}.html">
+                    <img :thumb-candidates="['//img.dlsite.jp/thumb.jpg']" alt="{title}">
+                  </a>
+                </li>"#
+                )
+            };
+            let title = if section == "maniax" {
+                "雪 &amp; 月 [社団]"
+            } else {
+                "別題"
+            };
+            let html = format!(
+                "{}{}{}{}",
+                card(id, title, section),
+                card("RJ01799631", "重複", section),
+                card("BJ000001", "電子書籍", section),
+                card("RJ000002", "電子書籍", "books"),
+            );
+            Ok(dlsite_response(
+                method,
+                options,
+                json!({
+                    "search_result": html,
+                    "page_info": {"page": 1}
+                }),
+            ))
+        })
+        .await;
+        assert_eq!(ctx.settings["sections"], "all");
+        for (scope, ids) in [
+            (
+                "all",
+                &["RJ01799631", "RJ000001", "VJ00000001", "VJ000001"][..],
+            ),
+            ("all_ages", &["RJ000001", "RJ01799631", "VJ000001"][..]),
+            ("r18", &["RJ01799631", "VJ00000001"][..]),
+        ] {
+            ctx.settings.insert("sections".into(), json!(scope));
+            let results = runtime.call_search(&ctx, "雪 /%~").await.unwrap();
+            assert_eq!(
+                results
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            if scope != "all_ages" {
+                assert_eq!(results[0].title, "雪 & 月");
+                assert_eq!(results[0].developers, ["社団"]);
+                assert_eq!(
+                    results[0].thumb_url.as_deref(),
+                    Some("https://img.dlsite.jp/thumb.jpg")
+                );
+            }
+            assert!(results[1].developers.is_empty());
+        }
+        assert!(runtime.call_test(&ctx).await.unwrap().ok);
+        runtime.http.mock = Some(|_, _, _| Err("mock connection failure"));
+        assert!(!runtime.call_test(&ctx).await.unwrap().ok);
+    }
+
+    const GETCHU_HOME: &str = "https://www.getchu.com/";
+    const GETCHU_DETAIL: &str = "https://www.getchu.com/item/42/";
+    const GETCHU_THUMB: &str = "https://www.getchu.com/brandnew/42/c42package_ss.jpg";
+    const GETCHU_GATE: &str = r#"<h1>年齢確認</h1><form><input name="getchu_adalt_flag"></form>"#;
+    const GETCHU_SEARCH_HTML: &str = r#"
+<script>document.cookie = "getchu_adalt_flag=getchu.com";</script>
+<UL CLASS="display">
+  <!--作品ループ部分-->
+  <LI><A HREF="../soft.phtml?id=42"><IMG SRC="/blank.gif"
+    DATA-ORIGINAL="../brandnew/42/c42package_ss.jpg"></A>
+    <A HREF="../soft.phtml?id=42" CLASS="blueb">千恋＊万花 初回限定版</A>
+    <BR>発売日：2016/07/29<BR>ブランド名：<A HREF="/brand/3">ゆずソフト</A>
+  </LI>
+</UL>"#;
+    const GETCHU_DETAIL_HTML: &str = r#"
+<TABLE ID="soft_table" width="100%">
+  <tr>
+    <td rowspan="2"><a href="/brandnew/42/rc42package.jpg">裏面</a><IMG SRC="/brandnew/42/c42package.jpg"></td>
+    <th colspan="2"><H2 ID="soft-title">千恋＊万花 初回限定版 <a href="/related">（このタイトルの関連商品）</a></H2></th>
+  </tr>
+  <tr>
+    <th>
+      <table>
+        <TR><TD>ブランド：</TD><TD><a href="/brand/3">ゆずソフト</a><a href="/php/search.phtml?search_brand_id=3">（このブランドの作品一覧）</a></TD></TR>
+        <tr><td>発売日：</td><td>2016/07/29</td></tr>
+        <tr><td>ジャンル：</td><td>恋愛ADV</td></tr>
+        <tr><td colspan="2"><table class="deadline"><tr><th>予約締切</th><td>2016/06/24</td></tr></table></td></tr>
+        <tr><td>サブジャンル：</td><td><a>恋愛ADV</a>、<a>学園</a> <a href="/php/sub_genre.phtml">[一覧]</a></td></tr>
+        <tr><td>カテゴリ：</td><td><a>和風</a><br><a>ファンタジー</a></td></tr>
+        <tr><td>原画：</td><td>こぶいち、むりりん</td></tr>
+        <tr><td>シナリオ：</td><td>天宮りつ、こぶいち</td></tr>
+      </table>
+    </th>
+  </tr>
+</TABLE>
+<h3 class="tabletitle soft">作品紹介</h3>
+<div class="tablebody"><div>舞台は　<b>温泉街</b>。</div><br> 出会い &amp; 物語。</div>
+<h3 class="tabletitle">あらすじ</h3>
+<div class="tablebody"><p>剣を抜いた少年。</p><script>hide()</script></div>
+<h3 class="tabletitle">特典情報</h3><div class="tablebody">予約特典</div>
+<img src="/brandnew/42/c42sample3_s.jpg">
+<a href="https://www.getchu.com/brandnew/42/c42sample2.jpg"><img src="/brandnew/42/c42sample2_s.jpg"></a>
+<img src="/brandnew/42/c42sample1.jpg"><a href="/brandnew/42/c42sample2.jpg">拡大</a>
+"#;
+
+    fn getchu_html(options: HttpOptions, html: &str) -> HttpResponse {
+        assert_eq!(
+            options.headers,
+            BTreeMap::from([
+                ("Cookie".into(), "getchu_adalt_flag=getchu.com".into()),
+                ("User-Agent".into(), "Mozilla/5.0".into()),
+                ("Referer".into(), GETCHU_HOME.into())
+            ])
+        );
+        let (body, _, malformed) = encoding_rs::EUC_JP.encode(html);
+        assert!(!malformed);
+        HttpResponse {
+            status: 200,
+            headers: reqwest::header::HeaderMap::from_iter([(
+                reqwest::header::CONTENT_TYPE,
+                "text/html; charset=EUC-JP".parse().unwrap(),
+            )]),
+            body: body.into_owned(),
+        }
+    }
+
+    fn getchu_mock(
+        method: &str,
+        url: &str,
+        options: HttpOptions,
+    ) -> Result<HttpResponse, &'static str> {
+        assert_eq!(method, "GET");
+        match url {
+            "https://www.getchu.com/php/search.phtml?genre=pc_soft&search_keyword=%C0%E9%CE%F8&gc=gc&list_count=30" => {
+                let extra: String = (43..55)
+                    .map(|id| format!(r#"<LI><A HREF="../soft.phtml?id={id}" CLASS="blueb">作品 {id}</A>"#))
+                    .collect();
+                Ok(getchu_html(options, &GETCHU_SEARCH_HTML.replace("</UL>", &(extra + "</UL>"))))
+            }
+            "https://www.getchu.com/php/search.phtml?genre=doujin&search_keyword=%C0%E9%CE%F8&gc=gc&list_count=30" => {
+                let html = GETCHU_SEARCH_HTML.replace("<LI>", "").replace("</LI>", "");
+                Ok(getchu_html(options, &html))
+            }
+            "https://www.getchu.com/php/search.phtml?genre=all&search_keyword=Missing&gc=gc&list_count=30" => {
+                Ok(getchu_html(options, r#"<ul class="display"></ul>"#))
+            }
+            "https://www.getchu.com/php/search.phtml?genre=pc_soft&gc=gc" => {
+                Ok(getchu_html(options, GETCHU_SEARCH_HTML))
+            }
+            GETCHU_DETAIL => Ok(getchu_html(options, GETCHU_DETAIL_HTML)),
+            "https://www.getchu.com/item/43/" => {
+                let html = GETCHU_DETAIL_HTML.replace("2016/07/29", "2027年春 予定");
+                Ok(getchu_html(options, &html))
+            }
+            "https://www.getchu.com/item/44/" => {
+                Ok(getchu_html(options, r#"<h2 id="soft-title">千恋＊万花</h2>"#))
+            }
+            "https://www.getchu.com/brandnew/42/c42package.jpg"
+            | "https://www.getchu.com/brandnew/42/rc42package.jpg"
+            | "https://www.getchu.com/brandnew/42/c42sample2.jpg" => {
+                assert_eq!(options.headers, BTreeMap::from([("Referer".into(), GETCHU_DETAIL.into())]));
+                Ok(HttpResponse {
+                    status: if url.ends_with("/c42package.jpg") { 404 } else { 200 },
+                    headers: Default::default(),
+                    body: [b"\xff\xd8\xff\xe0".as_slice(), url.as_bytes()].concat(),
+                })
+            }
+            _ => panic!("unexpected Getchu fixture request {url}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn getchu_search_euc_jp_and_same_origin_thumbnails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, config, item_id) =
+            context_matching_library(dir.path(), "Game", json!({})).await;
+        *manager.mock.lock().unwrap() = Some(getchu_mock);
+        let result = manager
+            .search_game(&item_id, "getchu", &config, Some("千恋"))
+            .await
+            .unwrap();
+        assert_eq!(result.candidates.len(), 10);
+        let first = &result.candidates[0].candidate;
+        assert_eq!(first.id, "42");
+        assert_eq!(first.title, "千恋＊万花");
+        assert_eq!(first.aliases, ["千恋＊万花 初回限定版", "千恋＊万花"]);
+        assert_eq!(first.developers, ["ゆずソフト"]);
+        assert_eq!(first.year.as_deref(), Some("2016"));
+        assert_eq!(first.subtitle.as_deref(), Some("2016 · ゆずソフト"));
+        assert!(first.thumb_headers.is_empty());
+        let query = first
+            .thumb_url
+            .as_deref()
+            .unwrap()
+            .strip_prefix("/api/v1/admin/plugins/getchu/thumb?")
+            .unwrap();
+        assert_eq!(
+            url::form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>(),
+            [
+                ("url".into(), GETCHU_THUMB.into()),
+                ("referer".into(), GETCHU_HOME.into())
+            ]
+        );
+        let registry = manager.registry();
+        let (runtime, mut ctx) = manager
+            .invocation(
+                &registry,
+                registry.plugin("getchu").unwrap(),
+                &config,
+                BTreeMap::new(),
+                true,
+            )
+            .unwrap();
+        for term in ["getchu:42", "gc:42", "GC-42", "getchu=42", "42"] {
+            let direct = runtime.call_search(&ctx, term).await.unwrap();
+            assert_eq!(direct.len(), 1);
+            assert_eq!(direct[0].confidence, Some(1.0));
+            assert_eq!(direct[0].id, "42");
+            assert_eq!(direct[0].title, "千恋＊万花");
+        }
+        ctx.external_ids.insert("getchu".into(), "42".into());
+        assert_eq!(
+            runtime.call_search(&ctx, "Folder").await.unwrap()[0].confidence,
+            Some(1.0)
+        );
+        ctx.external_ids.clear();
+        ctx.settings.insert("genre".into(), json!("doujin"));
+        ctx.settings
+            .insert("strip_edition_suffix".into(), json!(false));
+        let doujin = runtime.call_search(&ctx, "千恋").await.unwrap();
+        assert_eq!(doujin.len(), 1);
+        assert_eq!(doujin[0].title, "千恋＊万花 初回限定版");
+        assert_eq!(doujin[0].aliases, ["千恋＊万花 初回限定版"]);
+        ctx.settings.insert("genre".into(), json!("all"));
+        assert!(runtime
+            .call_search(&ctx, "Missing")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn getchu_fetch_metadata_and_download_artwork_with_referer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, config, item_id) =
+            context_matching_library(dir.path(), "Game", json!({})).await;
+        *manager.mock.lock().unwrap() = Some(getchu_mock);
+        let registry = manager.registry();
+        let (runtime, mut ctx) = manager
+            .invocation(
+                &registry,
+                registry.plugin("getchu").unwrap(),
+                &config,
+                BTreeMap::new(),
+                true,
+            )
+            .unwrap();
+        let request = all_artwork("42");
+        let payload = runtime.call_fetch(&ctx, &request).await.unwrap();
+        let meta = &payload.metadata;
+        assert_eq!(meta.title.as_deref(), Some("千恋＊万花"));
+        assert_eq!(
+            meta.details.original_title.as_deref(),
+            Some("千恋＊万花 初回限定版")
+        );
+        assert_eq!(meta.details.developers, ["ゆずソフト"]);
+        assert_eq!(meta.details.release_date.as_deref(), Some("2016-07-29"));
+        assert_eq!(
+            meta.summary.as_deref(),
+            Some("舞台は 温泉街。 出会い & 物語。\n\n剣を抜いた少年。")
+        );
+        assert_eq!(meta.tags, ["恋愛ADV", "学園", "和風", "ファンタジー"]);
+        let cover = |file| json!({"url": format!("{GETCHU_HOME}brandnew/42/{file}"), "headers": {"Referer": GETCHU_DETAIL}});
+        let samples = json!([cover("c42sample2.jpg"), cover("c42sample1.jpg")]);
+        assert_eq!(
+            serde_json::to_value(&payload.assets).unwrap(),
+            json!({
+                "cover_p": [cover("c42package.jpg"), cover("rc42package.jpg")],
+                "hero": samples,
+                "cover_wide": samples,
+            })
+        );
+        ctx.settings
+            .insert("include_staff_tags".into(), json!(true));
+        ctx.settings
+            .insert("strip_edition_suffix".into(), json!(false));
+        let metadata_only = runtime
+            .call_fetch(
+                &ctx,
+                &FetchRequest {
+                    id: "43".into(),
+                    want_artwork: false,
+                    slots: request.slots.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            metadata_only.metadata.title.as_deref(),
+            Some("千恋＊万花 初回限定版")
+        );
+        assert_eq!(
+            metadata_only.metadata.details.release_date.as_deref(),
+            Some("2027年春 予定")
+        );
+        assert_eq!(
+            metadata_only.metadata.tags,
+            [
+                "恋愛ADV",
+                "学園",
+                "和風",
+                "ファンタジー",
+                "こぶいち",
+                "むりりん",
+                "天宮りつ"
+            ]
+        );
+        assert!(metadata_only.assets.is_empty());
+        let applied = manager
+            .apply_game(
+                &item_id,
+                "getchu",
+                &config,
+                &request,
+                ScrapeMode::ReplaceAll,
+            )
+            .await
+            .unwrap();
+        assert!(applied.warnings.is_empty());
+        assert_eq!(applied.game.external_ids["getchu"], "42");
+        assert_eq!(applied.game.title, "千恋＊万花");
+        assert_eq!(
+            applied.updated_assets,
+            [AssetSlot::CoverP, AssetSlot::CoverWide, AssetSlot::Hero]
+        );
+        for (slot, file) in [
+            (AssetSlot::CoverP, "rc42package.jpg"),
+            (AssetSlot::CoverWide, "c42sample2.jpg"),
+            (AssetSlot::Hero, "c42sample2.jpg"),
+        ] {
+            let path = &applied.game.assets[&slot];
+            assert!(path.starts_with(manager.data_dir.join("meta").join(&item_id)));
+            let url = format!("{GETCHU_HOME}brandnew/42/{file}");
+            assert_eq!(
+                fs::read(path).unwrap(),
+                [b"\xff\xd8\xff\xe0".as_slice(), url.as_bytes()].concat()
+            );
+        }
+        assert!(runtime
+            .call_fetch(&ctx, &all_artwork("gc:42"))
+            .await
+            .unwrap_err()
+            .contains("必须为纯数字"));
+        assert!(runtime
+            .call_fetch(&ctx, &all_artwork("44"))
+            .await
+            .unwrap_err()
+            .contains("缺少标题或规格表"));
+    }
+
+    #[tokio::test]
+    async fn getchu_connectivity_and_age_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (manager, config, item_id) =
+            context_matching_library(dir.path(), "Game", json!({})).await;
+        *manager.mock.lock().unwrap() = Some(getchu_mock);
+        assert!(manager.test_plugin("getchu", &config).await.unwrap().ok);
+        *manager.mock.lock().unwrap() = Some(|method, url, options| {
+            assert_eq!(method, "GET");
+            assert!(matches!(
+                url,
+                GETCHU_DETAIL
+                    | "https://www.getchu.com/php/search.phtml?genre=pc_soft&search_keyword=%C0%E9%CE%F8&gc=gc&list_count=30"
+                    | "https://www.getchu.com/php/search.phtml?genre=pc_soft&gc=gc"
+            ));
+            Ok(getchu_html(options, GETCHU_GATE))
+        });
+        let Err(error) = manager
+            .search_game(&item_id, "getchu", &config, Some("千恋"))
+            .await
+        else {
+            panic!("search should reject the age gate");
+        };
+        assert!(error.contains("Getchu 年龄确认未通过"), "{error}");
+        assert!(manager
+            .apply_game(
+                &item_id,
+                "getchu",
+                &config,
+                &all_artwork("42"),
+                ScrapeMode::ReplaceAll
+            )
+            .await
+            .unwrap_err()
+            .contains("Getchu 年龄确认未通过"));
+        let probe = manager.test_plugin("getchu", &config).await.unwrap();
+        assert!(!probe.ok);
+        assert_eq!(probe.message, "Getchu 年龄确认未通过");
     }
 
     fn vndb_mock(

@@ -30,6 +30,8 @@ pub struct IdPattern {
     separators: Vec<char>,
     #[serde(default)]
     include_prefix: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    digit_lengths: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -107,9 +109,10 @@ impl PluginManifest {
                     .separators
                     .iter()
                     .any(|ch| !ch.is_ascii_punctuation())
+                || pattern.digit_lengths.contains(&0)
                 || (pattern.include_prefix && !pattern.separators.is_empty())
         }) {
-            return Err("id_patterns require an ASCII alphanumeric prefix and optional punctuation separators; include_prefix requires no separators".into());
+            return Err("id_patterns require an ASCII alphanumeric prefix and optional punctuation separators; digit_lengths must be positive and include_prefix requires no separators".into());
         }
         let mut keys = HashSet::new();
         for setting in &manifest.settings {
@@ -130,35 +133,53 @@ impl PluginManifest {
         Ok(manifest)
     }
 
-    // A pattern matches a case-insensitive prefix followed by ASCII digits.
-    // With separators, whitespace around the separator is allowed.
-    pub(super) fn explicit_id<'a>(&self, query: &'a str) -> Option<&'a str> {
-        let query = query.trim();
-        self.id_patterns.iter().find_map(|pattern| {
-            let (prefix, rest) = if pattern.separators.is_empty() {
-                (
-                    query.get(..pattern.prefix.len())?,
-                    query.get(pattern.prefix.len()..)?,
-                )
-            } else {
-                let (prefix, digits) = query.split_once(pattern.separators.as_slice())?;
-                (prefix.trim_end(), digits.trim_start())
-            };
-            (prefix.eq_ignore_ascii_case(&pattern.prefix)
-                && !rest.is_empty()
-                && rest.bytes().all(|byte| byte.is_ascii_digit()))
-            .then_some(if pattern.include_prefix { query } else { rest })
-        })
+    pub(super) fn embedded_ids<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> impl Iterator<Item = (String, String)> + 'a {
+        text.char_indices()
+            .filter(|(start, _)| !text[..*start].chars().next_back().is_some_and(word_char))
+            .flat_map(move |(start, _)| {
+                self.id_patterns
+                    .iter()
+                    .filter_map(move |pattern| pattern.match_start(&text[start..]))
+            })
     }
+}
 
-    pub(super) fn match_queries<'a>(
-        &self,
-        queries: &'a [String],
-    ) -> Vec<(&'a str, Option<&'a str>)> {
-        queries
-            .iter()
-            .map(|query| (query.as_str(), self.explicit_id(query)))
-            .collect()
+fn word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+impl IdPattern {
+    fn match_start(&self, text: &str) -> Option<(String, String)> {
+        let prefix = text.get(..self.prefix.len())?;
+        if !prefix.eq_ignore_ascii_case(&self.prefix) {
+            return None;
+        }
+        let rest = &text[prefix.len()..];
+        let digits = if self.separators.is_empty() {
+            rest
+        } else {
+            rest.trim_start()
+                .strip_prefix(self.separators.as_slice())?
+                .trim_start()
+        };
+        let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+        if len == 0
+            || (!self.digit_lengths.is_empty() && !self.digit_lengths.contains(&len))
+            || digits[len..].chars().next().is_some_and(word_char)
+        {
+            return None;
+        }
+        let id = &digits[..len];
+        if self.include_prefix {
+            let id = format!("{}{id}", prefix.to_ascii_uppercase());
+            Some((id.clone(), id))
+        } else {
+            let query = &text[..text.len() - digits.len() + len];
+            Some((query.to_owned(), id.to_owned()))
+        }
     }
 }
 

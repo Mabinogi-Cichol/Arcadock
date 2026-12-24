@@ -72,10 +72,20 @@ impl ScraperManager {
         query: Option<&str>,
     ) -> Result<AggregatedSearchResult, String> {
         let game = self.game(item_id)?;
-        let query = interactive_query(&game, query);
-        let external_ids = interactive_external_ids(&game, &query);
         let registry = self.registry();
         let plugin = registry.plugin(id)?;
+        let explicit = unique_embedded_id(
+            interactive_input(&game, query),
+            registry
+                .plugins
+                .values()
+                .filter(|plugin| registry.settings.effective_plugin(&plugin.manifest).enabled)
+                .map(|plugin| &plugin.manifest),
+        );
+        let query = explicit
+            .filter(|matched| matched.manifest.id == id)
+            .map_or_else(|| interactive_query(&game, query), |matched| matched.query);
+        let external_ids = interactive_external_ids(&game, &query);
         let (runtime, ctx) = self.invocation(&registry, plugin, config, external_ids, true)?;
         let candidates = if query.is_empty()
             && !ctx
@@ -100,16 +110,7 @@ impl ScraperManager {
         query: Option<&str>,
     ) -> Result<AggregatedSearchResult, ScrapeError> {
         let game = self.game(item_id)?;
-        let query_override = query;
-        let query = interactive_query(&game, query);
-        let external_ids = interactive_external_ids(&game, &query);
         let registry = self.registry();
-        let explicit_id = query_override.is_some_and(|term| {
-            registry
-                .plugins
-                .values()
-                .any(|plugin| plugin.manifest.explicit_id(term).is_some())
-        });
         let enabled = |plugin: &&Arc<LoadedPlugin>| {
             registry.settings.effective_plugin(&plugin.manifest).enabled
         };
@@ -122,6 +123,18 @@ impl ScraperManager {
         if plugins.is_empty() {
             plugins.extend(registry.plugins.values().filter(enabled));
         }
+
+        let explicit = unique_embedded_id(
+            interactive_input(&game, query),
+            plugins.iter().map(|plugin| &plugin.manifest),
+        );
+        let explicit_id = explicit.is_some();
+        if let Some(matched) = &explicit {
+            plugins.retain(|plugin| plugin.manifest.id == matched.manifest.id);
+        }
+        let query =
+            explicit.map_or_else(|| interactive_query(&game, query), |matched| matched.query);
+        let external_ids = interactive_external_ids(&game, &query);
 
         let mut result = tokio::task::LocalSet::new()
             .run_until(async {
@@ -241,9 +254,8 @@ impl ScraperManager {
         let _guard = self.lock_item(item_id).await;
         let mut game = self.game(item_id)?;
         let prebound_ids = game.external_ids.clone();
-        let queries = build_search_queries(&game.folder_name);
         let mode = mode.unwrap_or(config.default_mode);
-        let providers: Vec<_> = plugin_id.map_or_else(
+        let mut providers: Vec<_> = plugin_id.map_or_else(
             || config.providers.iter().map(String::as_str).collect(),
             |id| vec![id],
         );
@@ -251,10 +263,27 @@ impl ScraperManager {
         if let Some(id) = plugin_id {
             registry.plugin(id)?;
         }
+        let explicit = unique_embedded_id(
+            &game.folder_name,
+            providers
+                .iter()
+                .filter_map(|id| registry.plugins.get(*id))
+                .filter(|plugin| registry.settings.effective_plugin(&plugin.manifest).enabled)
+                .map(|plugin| &plugin.manifest),
+        );
+        if let Some(matched) = &explicit {
+            let index = providers
+                .iter()
+                .position(|id| *id == matched.manifest.id)
+                .expect("explicit match came from a configured provider");
+            let provider = providers.remove(index);
+            providers.insert(0, provider);
+        }
+        let queries = build_search_queries(&game.folder_name);
         let mut result = AutoScrapeResult::default();
         let mut failed = false;
         for id in providers {
-            if queries.is_empty() && game.external_ids.is_empty() {
+            if queries.is_empty() && explicit.is_none() && game.external_ids.is_empty() {
                 break;
             }
             let applied = async {
@@ -263,6 +292,7 @@ impl ScraperManager {
                     .get(&plugin.manifest.external_id_key)
                     .filter(|id| !id.trim().is_empty());
                 let already_matched = result.status == AutoScrapeStatus::Succeeded;
+                let queries = provider_queries(id, explicit.as_ref(), &queries);
                 if bound_id.is_none() && (already_matched || queries.is_empty()) {
                     return Ok(None);
                 }
@@ -282,7 +312,7 @@ impl ScraperManager {
                         id,
                         &runtime,
                         &ctx,
-                        &plugin.manifest.match_queries(&queries),
+                        &queries,
                         &game.category_path,
                         &mut candidates,
                     )
@@ -305,14 +335,7 @@ impl ScraperManager {
                     };
                     candidates[matched].external_id.clone()
                 };
-                let request = FetchRequest {
-                    id: matched,
-                    want_artwork: true,
-                    slots: AssetSlot::ALL
-                        .iter()
-                        .map(|slot| slot.as_str().into())
-                        .collect(),
-                };
+                let request = FetchRequest::scrape(matched, true);
                 // Subsequent providers can only fill slots left by the first match.
                 let mode = if already_matched {
                     ScrapeMode::FillMissing
@@ -355,6 +378,12 @@ pub(super) struct ScoredCandidate {
     pub(super) score: f64,
     pub(super) accepted: bool,
     pub(super) rejection: Option<&'static str>,
+}
+
+fn interactive_input<'a>(game: &'a GameRecord, query: Option<&'a str>) -> &'a str {
+    query
+        .filter(|query| !query.trim().is_empty())
+        .unwrap_or(&game.folder_name)
 }
 
 fn interactive_query(game: &GameRecord, query: Option<&str>) -> String {

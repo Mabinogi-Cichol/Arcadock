@@ -90,6 +90,7 @@ export interface ScrapeApplyResult {
   game: Detail
   updated_fields: string[]
   updated_assets: Slot[]
+  updated_screenshots?: number
   warnings: string[]
 }
 export interface ScrapeAutoResult {

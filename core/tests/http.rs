@@ -534,9 +534,10 @@ async fn r5_returns_complete_game_detail_or_json_404() {
             ("/steam/proton/launch_options", json!("")),
             ("/external_ids", json!({"steam":"42"})),
             ("/assets", json!({"cover_p":fixture.url("/assets/cover_p")})),
+            ("/screenshots", json!([])),
         ],
     );
-    assert_eq!(game.as_object().unwrap().len(), 18);
+    assert_eq!(game.as_object().unwrap().len(), 19);
     assert_eq!(game["steam"].as_object().unwrap().len(), 2);
     assert_eq!(game["steam"]["proton"].as_object().unwrap().len(), 3);
     assert_not_found(client.get("/api/v1/games/missing").await).await;
@@ -969,8 +970,15 @@ async fn scraper_settings_redact_credentials_and_survive_reload() {
     let admin = fixture.admin();
     let send = |method, path, body| admin.send(method, path, body);
     let initial = ok(send("GET", ADMIN_PLUGINS, "").await).await;
-    assert_eq!(initial["plugins"][0]["manifest"]["id"], "steam");
-    assert_eq!(initial["plugins"][1]["manifest"]["id"], "vndb");
+    assert_eq!(
+        initial["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|plugin| plugin["manifest"]["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["dlsite", "getchu", "steam", "vndb"]
+    );
     assert_eq!(initial["errors"], json!([]));
     assert_eq!(initial["network"]["request_timeout_secs"], 15);
     let network_url = "/api/v1/admin/plugins/settings";
@@ -1009,7 +1017,7 @@ async fn scraper_settings_redact_credentials_and_survive_reload() {
     }
     assert_not_found(send("PUT", "/api/v1/admin/plugins/missing", "{}").await).await;
     let reloaded = ok(send("POST", "/api/v1/admin/plugins/reload", "").await).await;
-    assert_eq!(settings(&reloaded["plugins"][0]), json!({"has_value":true}));
+    assert_eq!(settings(&reloaded["plugins"][2]), json!({"has_value":true}));
     assert_eq!(reloaded["errors"], json!([]));
     assert!(!reloaded.to_string().contains("private-steam-key"));
     let listing = ok(send("GET", ADMIN_PLUGINS, "").await).await;

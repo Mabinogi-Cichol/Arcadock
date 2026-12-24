@@ -324,6 +324,10 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/v1/games/{id}", get(get_game))
         .route("/api/v1/games/{id}/download", get(download_game))
         .route("/api/v1/games/{id}/assets/{slot}", get(get_asset))
+        .route(
+            "/api/v1/games/{id}/screenshots/{screenshot_id}",
+            get(get_screenshot),
+        )
         .route_layer(from_fn_with_state(state.clone(), require_auth));
 
     let admin_routes = Router::new()
@@ -359,6 +363,14 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/v1/admin/games/{id}/executables", get(get_executables))
         .route("/api/v1/admin/games/{id}/meta", put(put_meta))
         .route(
+            "/api/v1/admin/games/{id}/screenshots",
+            post(post_screenshot).layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES)),
+        )
+        .route(
+            "/api/v1/admin/games/{id}/screenshots/{screenshot_id}",
+            delete(delete_screenshot),
+        )
+        .route(
             "/api/v1/admin/games/{id}/assets/{slot}",
             put(put_asset)
                 .layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES))
@@ -379,6 +391,7 @@ pub fn api_router(state: AppState) -> Router {
         .route("/api/v1/admin/plugins", get(admin_plugins))
         .route("/api/v1/admin/plugins/settings", put(update_plugin_network))
         .route("/api/v1/admin/plugins/{id}", put(update_plugin))
+        .route("/api/v1/admin/plugins/{id}/thumb", get(plugin_thumb))
         .route("/api/v1/admin/plugins/{id}/test", post(test_plugin))
         .route("/api/v1/admin/plugins/reload", post(reload_plugins))
         .route(

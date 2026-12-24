@@ -5,7 +5,7 @@ use unicode_normalization::UnicodeNormalization;
 use crate::catalog;
 
 use super::runtime::{PluginContext, PluginRuntime, SearchCandidate};
-use super::ScoredCandidate;
+use super::{PluginManifest, ScoredCandidate};
 
 struct MatchScoringConfig {
     threshold: f64,
@@ -190,6 +190,50 @@ fn without_format_suffix(title: &str) -> Option<&str> {
     ((label.eq_ignore_ascii_case("version") && release_version(word))
         || (label.eq_ignore_ascii_case("build") && digits(word)))
     .then_some(core)
+}
+
+pub(super) struct ExplicitMatch<'a> {
+    pub(super) manifest: &'a PluginManifest,
+    pub(super) query: String,
+    id: String,
+}
+
+pub(super) fn unique_embedded_id<'a>(
+    raw: &str,
+    manifests: impl IntoIterator<Item = &'a PluginManifest>,
+) -> Option<ExplicitMatch<'a>> {
+    let mut found: Option<ExplicitMatch<'_>> = None;
+    for manifest in manifests {
+        for (query, id) in manifest.embedded_ids(raw) {
+            if let Some(previous) = &found {
+                if previous.manifest.external_id_key != manifest.external_id_key
+                    || previous.id != id
+                {
+                    return None;
+                }
+            } else {
+                found = Some(ExplicitMatch {
+                    manifest,
+                    query,
+                    id,
+                });
+            }
+        }
+    }
+    found
+}
+
+pub(super) fn provider_queries<'a>(
+    provider: &str,
+    explicit: Option<&'a ExplicitMatch<'_>>,
+    titles: &'a [String],
+) -> Vec<(&'a str, Option<&'a str>)> {
+    explicit
+        .filter(|matched| matched.manifest.id == provider)
+        .map(|matched| (matched.query.as_str(), Some(matched.id.as_str())))
+        .into_iter()
+        .chain(titles.iter().map(|query| (query.as_str(), None)))
+        .collect()
 }
 
 pub(super) fn build_search_queries(folder_name: &str) -> Vec<String> {

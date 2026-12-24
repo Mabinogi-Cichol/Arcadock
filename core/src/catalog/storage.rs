@@ -45,6 +45,7 @@ pub fn from_storage(
                 details: stored.metadata.details,
                 external_ids: stored.metadata.external_ids,
                 assets: BTreeMap::new(),
+                screenshots: Vec::new(),
                 asset_digest: [0; 32],
             };
             read_game_assets(&mut game, data_dir);
