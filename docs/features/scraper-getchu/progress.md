@@ -1,10 +1,27 @@
 # Getchu.com 刮削源插件施工记录
 
-- **状态**：进行中（阶段 2 已完成）
+- **状态**：已完成
 - **关联分支**：`feature/scraper-getchu`
 - **设计方案**：[design.md](design.md)
 
 ## 2026-12-25
+
+### 阶段 3：全量门禁、真实站点端到端冒烟与收口（已完成）
+- **真实冒烟发现并修复的问题**（提交 `1671d6c`）：
+  - `soft.phtml?id=<id>` 会 301 降级跳转到 `http://www.getchu.com/item/<id>/`，触发宿主跨 origin 清空 `Cookie`；改为直接请求规范路径 `https://www.getchu.com/item/<id>/`（同时作为图片防盗链 `Referer`）。
+  - 真实详情页 `<table id="soft_table">` 内嵌 `<table class="deadline">` 导致原正则提前截断；改为深度配对提取完整 `table` 并只解析叶子 `tr` 规格行，同时剥离品牌末尾 `（このブランドの作品一覧）` 与分类末尾 `[一覧]`。
+  - `artwork()` 在空槽位时返回 `nil` 避免序列化成空数组 `[]`。
+  - 同步更新 `core/src/plugin/mod.rs` 中的离线夹具为真实嵌套表结构与 `/item/<id>/` 路径。
+- **全量 Rust 门禁校验**：
+  - `cargo fmt --manifest-path core/Cargo.toml --all -- --check`：通过；
+  - `cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings`：通过；
+  - `cargo test --manifest-path core/Cargo.toml`：通过（129 项单元测试 + 64 项 HTTP 集成测试，0 失败）。
+- **真实站点端到端冒烟**（临时 `data_dir` 与假游戏目录，验毕自动清理）：
+  - `POST /api/v1/admin/plugins/getchu/test`：`ok=true`、`Getchu 连接正常`（1054 ms）；
+  - `POST /api/v1/admin/games/{id}/scrape/search`（`query=小日向柚月`）：7 条候选、0 错误，`thumb_url` 自动改写为同源代理路径；
+  - `POST /api/v1/admin/games/{id}/scrape/search`（`query=getchu:1330787`）：单条 `confidence=1`、`developers=["ユニゾンシフト"]`、`title` 已剥离 `抱きまくらカバーセット` 后缀；
+  - `GET /api/v1/admin/plugins/getchu/thumb?...`：`200 OK`、`image/jpeg`（6162 bytes）；
+  - `POST /api/v1/admin/games/{id}/scrape/apply`（`external_id=1330787`, `mode=fill_missing`, `want_artwork=true`）：零警告，成功写入 `meta.json`（`title`、`original_title`、`developers`、`release_date=2025-06-27`、`summary`、`external_ids.getchu`）及 `assets/cover_p.jpg`（199,895 bytes）、`assets/cover_wide.jpg`（48,788 bytes）、`assets/hero.jpg`（48,788 bytes）。
 
 ### 阶段 2：`plugins/getchu/` 插件实现与离线测试（已完成）
 - 通过 `codex-worker`（`gpt-6.2-sol`，`thread_id`: `01a2a925-9d49-72a1-978e-5d53b840f04c`）新建与实现：

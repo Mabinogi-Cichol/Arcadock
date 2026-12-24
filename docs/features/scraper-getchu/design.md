@@ -81,7 +81,7 @@
 
 ### 3.4 详情接口
 
-- URL：`https://www.getchu.com/soft.phtml?id=<id>`
+- 规范 URL：`https://www.getchu.com/item/<id>/`（实测旧路径 `soft.phtml?id=<id>` 会返回 `301 Moved Permanently` 并降级跳转至 `http://www.getchu.com/item/<id>/`，触发宿主跨 origin 清空 `Cookie` 策略；直接请求 `https://www.getchu.com/item/<id>/` 直接返回 `200 OK`，且作为图片下载的 `Referer` 同样有效）。
 - 实测关键节点：
   - 标题：`id="soft-title"`（兼容 `<h1>` / `<h2>`），剥离末尾 `（このタイトルの関連商品）` 等附加链接文本；
   - 规格表：`id="soft_table"`，按行提取：
