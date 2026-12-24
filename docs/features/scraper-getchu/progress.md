@@ -1,10 +1,18 @@
 # Getchu.com 刮削源插件施工记录
 
-- **状态**：进行中（阶段 1 已完成）
+- **状态**：进行中（阶段 2 已完成）
 - **关联分支**：`feature/scraper-getchu`
 - **设计方案**：[design.md](design.md)
 
 ## 2026-12-25
+
+### 阶段 2：`plugins/getchu/` 插件实现与离线测试（已完成）
+- 通过 `codex-worker`（`gpt-6.2-sol`，`thread_id`: `01a2a925-9d49-72a1-978e-5d53b840f04c`）新建与实现：
+  - `plugins/getchu/plugin.toml`：注册 `getchu` 内置插件（`api_version = 1`）、`id_patterns`、`allowed_hosts = ["www.getchu.com"]` 与 `genre`/`strip_edition_suffix`/`include_staff_tags` 三个设置项；
+  - `plugins/getchu/main.lua`：实现 `EUC-JP` 搜索编码、年龄确认门禁检测、显式 ID 直查、元数据与包装封面/样本 CG（携带防盗链 `Referer`）提取及 `test` 连通性探测；
+  - `core/src/plugin/mod.rs`：同步内置插件断言并新增 3 项基于 EUC-JP HTML 夹具的离线集成测试。
+- 质检与补齐：`core/tests/http.rs` 中 `scraper_settings_redact_credentials_and_survive_reload` 按固定下标假设首个内置插件为 `steam`（新增字母序靠前的 `getchu` 后 `steam` 移至下标 `1`），已更新该测试的两处断言并复测通过。
+- 验证：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、3 项 Getchu 定向测试、129 项单元测试及 64 项 HTTP 集成测试（补修后复测通过）均通过。
 
 ### 阶段 1：宿主通用能力扩展（已完成）
 - 通过 `codex-worker`（`gpt-6.2-sol`，`thread_id`: `01a2a91e-32f9-7163-8b22-d220b9204657`）完成并质检放行：
