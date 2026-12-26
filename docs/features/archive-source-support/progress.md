@@ -1,6 +1,6 @@
 # 压缩包归档源支持进度（archive-source-support）
 
-> 当前状态：**待实现（设计方案已按交互审阅修订，等待确认）**
+> 当前状态：**进行中（阶段 1 已完成）**
 > 设计文档：[design.md](design.md)
 > 工作分支：`feature/archive-source-support`
 
@@ -8,10 +8,10 @@
 
 ## 阶段检查表
 
-- [ ] **阶段 1：数据模型、配置与 SQLite 持久化**
-  - [ ] `core/src/catalog/model.rs`：`SourceKind` 新增 `Archive`，`ScanPreviewItem` 新增 `source_kind`
-  - [ ] `core/src/config.rs`：`ScanConfig` 新增 `include_archives: bool`（默认 `true`）
-  - [ ] `core/src/db.rs`：补充 `source_kind` 的 `"archive"` 读写映射（保持 `SCHEMA_VERSION = 2`）
+- [x] **阶段 1：数据模型、配置与 SQLite 持久化**
+  - [x] `core/src/catalog/model.rs`：`SourceKind` 新增 `Archive`，`ScanPreviewItem` 新增 `source_kind`
+  - [x] `core/src/config.rs`：`ScanConfig` 新增 `include_archives: bool`（默认 `true`）
+  - [x] `core/src/db.rs`：补充 `source_kind` 的 `"archive"` 读写映射（保持 `SCHEMA_VERSION = 2`）
 - [ ] **阶段 2：归档发现、分卷聚合与扫描器**
   - [ ] `core/src/catalog/classification.rs`：支持单/复合扩展名识别与 5 类分卷组归类
   - [ ] `core/src/catalog/discovery.rs`：在 `Flat` / `FixedDepth` / `Auto` 与库根目录支持归档发现、包裹式归档目录识别（保留外层 `root_path` 与 `folder_name`），兼容 `exclude_patterns` 与 `include_archives = false`
@@ -35,3 +35,4 @@
 
 - **2026-12-27**：创建功能分支 `feature/archive-source-support`，完成需求调研并落盘 `design.md` 与 `progress.md`，更新 `docs/features/README.md` 索引。
 - **2026-12-27**：根据人机交互审阅意见修订 `design.md` 与 `progress.md`：`include_archives` 改为默认开启（`true`）；单目录包单归档升级为包裹式归档（保留外层 `root_path` 与标题，分发直传原文件）；移除多卷二次套娃流式 ZIP 打包（缺省 `?component=` 返回 `400`，前端主按钮改为原生逐卷下载）；补充 `GameCard` 格式标识、扫描预览中文标签及 `GameManageDrawer` 隐藏自动发现控件。等待用户确认后启动阶段 1。
+- **2026-12-27**：完成阶段 1 施工（Codex `gpt-6.1-terra`，`thread_id: 01a2b375-edd2-7011-a72b-df26b7933cf0`）：新增 `SourceKind::Archive`、`ScanPreviewItem.source_kind`、`ScanConfig.include_archives`（默认 `true`）及 SQLite `source_kind = "archive"` 读写映射（保持 `SCHEMA_VERSION = 2`）。通过 `cargo fmt --manifest-path core/Cargo.toml --all -- --check`、`cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings` 与 `config::`（17 项）、`db::`（16 项）、`catalog::`（28 项）单测。

@@ -1,6 +1,6 @@
 # 压缩包归档源支持（archive-source-support）设计方案
 
-> 状态：**待实现（已按交互审阅修订，等待确认）**
+> 状态：**进行中**
 > 分支：`feature/archive-source-support`
 > 关联进度：[progress.md](progress.md)
 
