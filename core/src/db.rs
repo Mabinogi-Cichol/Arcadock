@@ -529,6 +529,7 @@ impl Db {
                 let metadata = &game.metadata;
                 let source_kind = match game.source_kind {
                     SourceKind::Directory => "directory",
+                    SourceKind::Archive => "archive",
                 };
                 let root_path = game
                     .root_path
@@ -1187,6 +1188,7 @@ fn read_library(row: &Row<'_>) -> rusqlite::Result<StoredLibrary> {
 fn read_game(row: &Row<'_>) -> rusqlite::Result<StoredGame> {
     let source_kind = match row.get::<_, String>(6)?.as_str() {
         "directory" => SourceKind::Directory,
+        "archive" => SourceKind::Archive,
         value => return Err(invalid_text_value(6, "source_kind", value)),
     };
     let metadata: GameMetadataJson = decode_json(row, 15)?;
@@ -1836,6 +1838,21 @@ mod tests {
         assert!(db.get_library("b").unwrap().is_none());
         assert_eq!(db.list_games(None).unwrap(), replacement);
         assert!(db.list_scan_errors(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn archive_source_kind_persists_across_reopen() {
+        let (temp, db) = open_db();
+        db.insert_library(&library("a"), CREATED).unwrap();
+        let mut archive = game("archive", "a");
+        archive.source_kind = SourceKind::Archive;
+        let games = [archive];
+        db.replace_library_scan("a", &stats(&games, &[]), &games, &[], UPDATED)
+            .unwrap();
+        drop(db);
+
+        let db = Db::open(&temp.path().join("arcadock.db")).unwrap();
+        assert_eq!(db.list_games(Some("a")).unwrap(), games);
     }
 
     #[test]

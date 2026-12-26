@@ -142,6 +142,7 @@ fn adaptive_flat_and_fixed_depth() {
         assert_eq!(
             result.items,
             [ScanPreviewItem {
+                source_kind: SourceKind::Directory,
                 root_path: root.join("Game"),
                 relative_path: "Game".into(),
                 folder_name: "Game".into(),
@@ -164,6 +165,7 @@ fn adaptive_flat_and_fixed_depth() {
     assert_eq!(
         result.items,
         [ScanPreviewItem {
+            source_kind: SourceKind::Directory,
             root_path: root.join("Genre/Game2"),
             relative_path: "Genre/Game2".into(),
             folder_name: "Game2".into(),

@@ -321,6 +321,8 @@ pub struct ScanConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depth: Option<u8>,
     pub max_depth: u8,
+    #[serde(default = "default_include_archives")]
+    pub include_archives: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_patterns: Vec<String>,
     pub use_standard_package_layout: bool,
@@ -338,6 +340,7 @@ impl Default for ScanConfig {
             mode: ScanMode::Auto,
             depth: None,
             max_depth: 5,
+            include_archives: true,
             exclude_patterns: Vec::new(),
             use_standard_package_layout: false,
             component_subdirs: Vec::new(),
@@ -345,6 +348,10 @@ impl Default for ScanConfig {
             force_category_paths: Vec::new(),
         }
     }
+}
+
+fn default_include_archives() -> bool {
+    true
 }
 
 fn dedup_library_paths(id: &str, paths: &mut Vec<PathBuf>) {
@@ -896,6 +903,7 @@ force_category_paths = ["Action"]
                 mode: ScanMode::FixedDepth,
                 depth: Some(2),
                 max_depth: 8,
+                include_archives: true,
                 exclude_patterns: vec!["_tools".into()],
                 use_standard_package_layout: true,
                 component_subdirs: vec!["本体".into()],
@@ -955,6 +963,19 @@ force_category_paths = ["Action"]
                 );
             }
         }
+    }
+
+    #[test]
+    fn include_archives_defaults_and_round_trips() {
+        let default: ScanConfig = toml::from_str("").unwrap();
+        assert!(default.include_archives);
+        assert!(ScanConfig::default().include_archives);
+
+        let disabled: ScanConfig = toml::from_str("include_archives = false").unwrap();
+        assert!(!disabled.include_archives);
+        let serialized = toml::to_string(&disabled).unwrap();
+        assert!(serialized.contains("include_archives = false"));
+        assert_eq!(toml::from_str::<ScanConfig>(&serialized).unwrap(), disabled);
     }
 
     #[test]

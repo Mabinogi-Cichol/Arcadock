@@ -181,6 +181,7 @@ impl Discovery<'_> {
                     emit(DiscoveredGame {
                         id,
                         item: ScanPreviewItem {
+                            source_kind: SourceKind::Directory,
                             root_path: path,
                             relative_path,
                             folder_name,
