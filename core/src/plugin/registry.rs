@@ -24,8 +24,14 @@ impl ScraperManager {
 
     pub async fn reload(&self) -> io::Result<()> {
         let _guard = self.mutation.lock().await;
-        let registry =
-            Self::load_registry(&self.data_dir, self.registry().settings.clone(), None).await?;
+        let old = self.registry();
+        let registry = Self::load_registry(
+            &self.data_dir,
+            old.settings.clone(),
+            old.transport.clone(),
+            None,
+        )
+        .await?;
         *self.registry.write().expect("plugin registry poisoned") = Arc::new(registry);
         Ok(())
     }
@@ -33,15 +39,20 @@ impl ScraperManager {
     pub(super) async fn load_registry(
         data_dir: &Path,
         settings: PluginSettings,
+        transport: Arc<http::HttpTransport>,
         providers: Option<&[String]>,
     ) -> io::Result<PluginRegistry> {
-        let mut plugins = BTreeMap::new();
-        let mut errors = Vec::new();
+        let mut registry = PluginRegistry {
+            plugins: BTreeMap::new(),
+            errors: Vec::new(),
+            settings,
+            transport,
+        };
         let requested = |id: &str| providers.is_none_or(|ids| ids.iter().any(|item| item == id));
         let external = match external_root(data_dir) {
             Ok(root) => root,
             Err(error) => {
-                errors.push(PluginLoadError {
+                registry.errors.push(PluginLoadError {
                     id: "plugins".into(),
                     source: PluginSource::External,
                     message: error.to_string(),
@@ -66,22 +77,14 @@ impl ScraperManager {
                 };
                 Ok((read("plugin.toml")?, read("main.lua")?))
             })();
-            Self::register(
-                &mut plugins,
-                &mut errors,
-                &settings,
-                id,
-                PluginSource::Builtin,
-                files,
-            )
-            .await;
+            Self::register(&mut registry, id, PluginSource::Builtin, files).await;
         }
         if let Some(root) = external {
             for entry in fs::read_dir(&root)? {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
-                        errors.push(PluginLoadError {
+                        registry.errors.push(PluginLoadError {
                             id: "plugins".into(),
                             source: PluginSource::External,
                             message: error.to_string(),
@@ -100,28 +103,14 @@ impl ScraperManager {
                     Err(error) => Err(error),
                 }
                 .map_err(|error| error.to_string());
-                Self::register(
-                    &mut plugins,
-                    &mut errors,
-                    &settings,
-                    id,
-                    PluginSource::External,
-                    files,
-                )
-                .await;
+                Self::register(&mut registry, id, PluginSource::External, files).await;
             }
         }
-        Ok(PluginRegistry {
-            plugins,
-            settings,
-            errors,
-        })
+        Ok(registry)
     }
 
     async fn register(
-        plugins: &mut BTreeMap<String, Arc<LoadedPlugin>>,
-        errors: &mut Vec<PluginLoadError>,
-        settings: &PluginSettings,
+        registry: &mut PluginRegistry,
         id: String,
         source: PluginSource,
         files: Result<(String, String), String>,
@@ -129,7 +118,11 @@ impl ScraperManager {
         let result = async {
             let (manifest, script) = files?;
             let manifest = PluginManifest::parse(&manifest, Some(&id))?;
-            let runtime = PluginRuntime::new(&manifest, script, settings.network())?;
+            let runtime = PluginRuntime::with_script(
+                &manifest,
+                Arc::new(PluginScript::new(script)),
+                registry.transport.clone(),
+            )?;
             runtime
                 .validate_script()
                 .await
@@ -143,9 +136,9 @@ impl ScraperManager {
         .await;
         match result {
             Ok(plugin) => {
-                plugins.insert(id, Arc::new(plugin));
+                registry.plugins.insert(id, Arc::new(plugin));
             }
-            Err(message) => errors.push(PluginLoadError {
+            Err(message) => registry.errors.push(PluginLoadError {
                 id,
                 source,
                 message,
@@ -231,7 +224,11 @@ impl ScraperManager {
             .settings
             .update_network(network)
             .map_err(|_| SettingsError::Invalid)?;
-        let public = registry.settings.network().redacted();
+        let network = registry.settings.network();
+        if let Some(transport) = registry.transport.with_network(network) {
+            registry.transport = Arc::new(transport);
+        }
+        let public = network.redacted();
         self.save_settings(guard, registry, PluginSettings::save_network)
             .await?;
         Ok(public)

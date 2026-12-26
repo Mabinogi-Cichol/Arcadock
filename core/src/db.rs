@@ -582,16 +582,26 @@ impl Db {
         if changed == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
-        tx.execute(
-            "DELETE FROM scan_errors WHERE library_id = ?1 AND item_id = ?2",
+        let existing = query_all(
+            &tx,
+            "SELECT * FROM scan_errors WHERE library_id = ?1 AND item_id = ?2 ORDER BY path, reason",
             [library_id, id],
+            read_scan_error,
         )?;
-        insert_scan_errors(&tx, library_id, errors)?;
-        tx.execute(
-            "UPDATE libraries SET error_count = (SELECT COUNT(*) FROM scan_errors WHERE library_id = ?1)
-             WHERE id = ?1",
-            [library_id],
-        )?;
+        let mut incoming: Vec<_> = errors.iter().collect();
+        incoming.sort_unstable();
+        if existing.iter().ne(incoming) {
+            tx.execute(
+                "DELETE FROM scan_errors WHERE library_id = ?1 AND item_id = ?2",
+                [library_id, id],
+            )?;
+            insert_scan_errors(&tx, library_id, errors)?;
+            tx.execute(
+                "UPDATE libraries SET error_count = (SELECT COUNT(*) FROM scan_errors WHERE library_id = ?1)
+                 WHERE id = ?1",
+                [library_id],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -803,12 +813,20 @@ impl Db {
     }
 
     pub fn record_job_item(&self, job_id: &str, item: &StoredJobItem) -> Result<(), DbError> {
+        self.record_job_items(job_id, std::slice::from_ref(item))
+    }
+
+    pub(crate) fn record_job_items(
+        &self,
+        job_id: &str,
+        items: &[StoredJobItem],
+    ) -> Result<(), DbError> {
         let mut connection = self.lock()?;
         let tx = connection.transaction()?;
-        insert_job_items(&tx, job_id, std::slice::from_ref(item))?;
+        insert_job_items(&tx, job_id, items)?;
         tx.execute(
-            "UPDATE jobs SET processed = processed + 1 WHERE id = ?1",
-            [job_id],
+            "UPDATE jobs SET processed = processed + ?2 WHERE id = ?1",
+            params![job_id, items.len()],
         )?;
         tx.commit()?;
         Ok(())
@@ -1646,6 +1664,99 @@ mod tests {
                 .unwrap(),
             2
         );
+    }
+
+    #[test]
+    fn metadata_update_only_replaces_changed_item_errors() {
+        let (_temp, db) = open_db();
+        let (_reference_temp, reference) = open_db();
+        let mut game = game("game-a", "a");
+        let source_error = scan_error("a", None);
+        let first = scan_error("a", Some("game-a"));
+        let second = ScanError {
+            reason: "missing asset".into(),
+            ..first.clone()
+        };
+        for db in [&db, &reference] {
+            db.insert_library(&library("a"), CREATED).unwrap();
+            db.replace_library_scan(
+                "a",
+                &stats(
+                    std::slice::from_ref(&game),
+                    std::slice::from_ref(&source_error),
+                ),
+                std::slice::from_ref(&game),
+                std::slice::from_ref(&source_error),
+                CREATED,
+            )
+            .unwrap();
+        }
+
+        game.updated_at = UPDATED.into();
+        for errors in [vec![first.clone()], vec![second.clone()], vec![]] {
+            db.update_game_metadata("a", &game.id, &game.metadata, &errors, UPDATED)
+                .unwrap();
+            let all_errors = [vec![source_error.clone()], errors].concat();
+            reference
+                .replace_library_scan(
+                    "a",
+                    &stats(std::slice::from_ref(&game), &all_errors),
+                    std::slice::from_ref(&game),
+                    &all_errors,
+                    UPDATED,
+                )
+                .unwrap();
+            assert_eq!(
+                db.list_scan_errors(Some("a")).unwrap(),
+                reference.list_scan_errors(Some("a")).unwrap()
+            );
+            assert_eq!(
+                db.list_games(Some("a")).unwrap(),
+                reference.list_games(Some("a")).unwrap()
+            );
+            let stored = db.get_library("a").unwrap().unwrap();
+            assert_eq!(
+                stored.scan,
+                reference.get_library("a").unwrap().unwrap().scan
+            );
+            assert_eq!(stored.updated_at, CREATED);
+        }
+        db.update_game_metadata(
+            "a",
+            &game.id,
+            &game.metadata,
+            &[first.clone(), second.clone()],
+            UPDATED,
+        )
+        .unwrap();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_delete BEFORE DELETE ON scan_errors
+                 BEGIN SELECT RAISE(ABORT, 'unexpected error deletion'); END;
+             CREATE TRIGGER reject_insert BEFORE INSERT ON scan_errors
+                 BEGIN SELECT RAISE(ABORT, 'unexpected error insertion'); END;
+             CREATE TRIGGER reject_count BEFORE UPDATE OF error_count ON libraries
+                 BEGIN SELECT RAISE(ABORT, 'unexpected error recount'); END;",
+            )
+            .unwrap();
+        db.update_game_metadata(
+            "a",
+            &game.id,
+            &game.metadata,
+            &[second.clone(), first.clone()],
+            CREATED,
+        )
+        .unwrap();
+        assert_eq!(
+            db.list_scan_errors(Some("a")).unwrap(),
+            [source_error, first, second]
+        );
+        assert_eq!(db.list_games(Some("a")).unwrap()[0].updated_at, CREATED);
+        assert!(db
+            .update_game_metadata("a", &game.id, &game.metadata, &[], UPDATED)
+            .is_err());
+        assert_eq!(db.list_games(Some("a")).unwrap()[0].updated_at, CREATED);
     }
 
     #[test]

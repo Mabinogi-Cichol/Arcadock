@@ -30,6 +30,7 @@ pub mod http;
 pub mod jobs;
 pub mod manifest;
 mod matcher;
+mod outbound;
 mod registry;
 pub mod runtime;
 mod scrape;
@@ -96,17 +97,20 @@ pub struct AggregatedSearchResult {
 impl LoadedPlugin {
     fn invocation(
         &self,
-        settings: &PluginSettings,
+        registry: &PluginRegistry,
         config: &ScraperConfig,
         external_ids: BTreeMap<String, String>,
         require_enabled: bool,
     ) -> Result<(PluginRuntime, PluginContext), String> {
-        let entry = settings.effective_plugin(&self.manifest);
+        let entry = registry.settings.effective_plugin(&self.manifest);
         if require_enabled && !entry.enabled {
             return Err(format!("plugin {:?} is disabled", self.manifest.id));
         }
-        let runtime =
-            PluginRuntime::with_script(&self.manifest, self.script.clone(), settings.network())?;
+        let runtime = PluginRuntime::with_script(
+            &self.manifest,
+            self.script.clone(),
+            registry.transport.clone(),
+        )?;
         let languages = config.languages();
         let ctx = PluginContext {
             language: languages[0].clone(),
@@ -187,10 +191,11 @@ impl From<String> for ScrapeError {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct PluginRegistry {
     plugins: BTreeMap<String, Arc<LoadedPlugin>>,
     settings: PluginSettings,
+    transport: Arc<http::HttpTransport>,
     errors: Vec<PluginLoadError>,
 }
 
@@ -203,15 +208,29 @@ impl PluginRegistry {
     }
 }
 
-// Lua futures are local to the blocking worker. HTTP and timers still use the server runtime.
 pub async fn run_local<F, Fut, T>(operation: F) -> Result<T, tokio::task::JoinError>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = T>,
     T: Send + 'static,
 {
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || handle.block_on(operation())).await
+    runtime::run_local(operation).await
+}
+
+async fn run_blocking<F, T>(
+    limit: &'static tokio::sync::Semaphore,
+    operation: F,
+) -> Result<T, tokio::task::JoinError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = limit.acquire().await.expect("blocking semaphore open");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        operation()
+    })
+    .await
 }
 
 pub struct ScraperManager {
@@ -236,9 +255,10 @@ impl ScraperManager {
         let Some(plugin) = registry.plugins.get(id) else {
             return Ok(None);
         };
-        let client = http::PluginHttpClient::new(
+        let client = http::PluginHttpClient::with_transport(
+            registry.transport.clone(),
             plugin.manifest.allowed_hosts.clone(),
-            registry.settings.network(),
+            &plugin.manifest.id,
         )?;
         #[cfg(test)]
         let client = {
@@ -262,8 +282,10 @@ impl ScraperManager {
             db,
             library_write_locks,
             registry: Arc::new(RwLock::new(Arc::new(PluginRegistry {
+                transport: Arc::new(http::HttpTransport::new(settings.network().clone())),
                 settings,
-                ..PluginRegistry::default()
+                plugins: BTreeMap::new(),
+                errors: Vec::new(),
             }))),
             mutation: Arc::default(),
             initialized: OnceCell::new(),
@@ -322,7 +344,7 @@ mod tests {
     use http::{HttpOptions, HttpResponse};
     use serde_json::json;
 
-    fn manager_catalog() -> Arc<RwLock<Catalog>> {
+    pub(super) fn manager_catalog() -> Arc<RwLock<Catalog>> {
         Arc::new(RwLock::new(crate::catalog::empty_from_config(
             &[],
             Path::new("."),
@@ -1985,6 +2007,382 @@ mod tests {
         assert_eq!(probe.message, "Getchu 年龄确认未通过");
     }
 
+    #[tokio::test]
+    async fn explicit_details_reuse_preserves_search_and_fetch_fields() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ScraperManager::load(dir.path().into(), manager_catalog())
+            .await
+            .unwrap();
+        let registry = manager.registry();
+        let sources: [(&str, &str, http::MockTransport); 3] = [
+            ("steam", "appid:20", |method, url, options| {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                steam_mock(method, url, options)
+            }),
+            ("dlsite", "RJ000001", |method, _, options| {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                Ok(dlsite_response(
+                    method,
+                    options,
+                    json!([{
+                        "workno": "RJ000001", "work_name": "繁體標題", "intro_s": "簡介",
+                        "image_main": {"url": "//img.dlsite.jp/cover.jpg"}
+                    }]),
+                ))
+            }),
+            ("getchu", "42", |method, url, options| {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                getchu_mock(method, url, options)
+            }),
+        ];
+        for (source, term, mock) in sources {
+            let mut baseline = None;
+            for reuse in [false, true] {
+                let config = ScraperConfig {
+                    language: Some(if source == "dlsite" { "ja" } else { "zh-Hans" }.into()),
+                    fallback_language: Some(String::new()),
+                    ..Default::default()
+                };
+                let (mut runtime, ctx) = manager
+                    .invocation(
+                        &registry,
+                        registry.plugin(source).unwrap(),
+                        &config,
+                        BTreeMap::new(),
+                        true,
+                    )
+                    .unwrap();
+                runtime.http.mock = Some(mock);
+                if reuse {
+                    runtime.http.enable_search_reuse();
+                }
+                CALLS.store(0, Ordering::Relaxed);
+                let candidates = runtime.call_search(&ctx, term).await.unwrap();
+                let request = all_artwork(&candidates[0].id);
+                let payload = runtime.call_fetch(&ctx, &request).await.unwrap();
+                assert_eq!(
+                    CALLS.load(Ordering::Relaxed),
+                    if reuse { 1 } else { 2 },
+                    "{source}"
+                );
+                let output = json!([candidates, request.id, payload]);
+                if reuse {
+                    assert_eq!(baseline.as_ref(), Some(&output), "{source}");
+                } else {
+                    baseline = Some(output);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_plugin_without_batch_hook_still_fetches() {
+        let (mut runtime, ctx) = dlsite_invocation(|_, _, _| unreachable!()).await;
+        runtime.script = Arc::new(PluginScript::new(
+            "return { search = function() return {} end, fetch = function(_, req) return { external_id = req.id } end }".into(),
+        ));
+        assert!(runtime
+            .call_fetch_batch(&ctx, &["42".into()])
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            runtime
+                .call_fetch(&ctx, &all_artwork("42"))
+                .await
+                .unwrap()
+                .external_id,
+            "42"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_three_loopback_job_preserves_files_and_isolates_batch_failures() {
+        use crate::config::{ScanConfig, ScanMode};
+        use axum::extract::State;
+        use axum::http::{StatusCode, Uri};
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct Fixture {
+            requests: Mutex<Vec<String>>,
+            split: bool,
+        }
+
+        fn read_files(root: &Path, relative: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(root.join(relative)).unwrap() {
+                let entry = entry.unwrap();
+                let path = relative.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    read_files(root, &path, files);
+                } else {
+                    files.insert(path, fs::read(entry.path()).unwrap());
+                }
+            }
+        }
+
+        async fn reply(
+            State(fixture): State<Arc<Fixture>>,
+            uri: Uri,
+            body: bytes::Bytes,
+        ) -> (StatusCode, Vec<u8>) {
+            let path = uri.path();
+            fixture.requests.lock().unwrap().push(path.into());
+            let output = match path {
+                "/kana/vn" => {
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    let filter = &request["filters"];
+                    let ids: Vec<_> = if filter[0] == "or" {
+                        filter.as_array().unwrap()[1..]
+                            .iter()
+                            .map(|row| row[2].as_str().unwrap())
+                            .collect()
+                    } else {
+                        vec![filter[2].as_str().unwrap()]
+                    };
+                    assert_eq!(request["results"], ids.len());
+                    assert!(ids.len() <= 100);
+                    if fixture.split && ids.len() > 50 {
+                        return (StatusCode::BAD_REQUEST, b"Too much data selected".to_vec());
+                    }
+                    if fixture.split && ids.len() > 25 && ids.contains(&"v1") {
+                        return (StatusCode::OK, vec![b' '; 4 * 1024 * 1024 + 1]);
+                    }
+                    let rows: Vec<_> = ids.into_iter().rev().filter(|id| !fixture.split || *id != "v2")
+                        .map(|id| {
+                            let mut row = json!({
+                                "id": id,
+                                "title": format!("Novel {id}"),
+                                "alttitle": null,
+                                "description": "[b]Summary[/b]",
+                                "titles": [{"lang": "ja", "title": format!("作品 {id}")}],
+                                "developers": [{"name": "Studio"}],
+                                "tags": [{"name": "Drama", "rating": 2, "spoiler": 0}]
+                            });
+                            if id == "v1" {
+                                row["image"] = json!({"url": "http://t.vndb.org/image", "sexual": 0, "violence": 0});
+                            }
+                            if fixture.split && id == "v3" {
+                                row["tags"] = json!([{"name": "Broken"}]);
+                            }
+                            row
+                        }).collect();
+                    json!({"results": rows})
+                }
+                "/api/appdetails" => {
+                    assert!(uri.query().unwrap().contains("appids=20"));
+                    json!({"20":{"success":true,"data":{"name":"Steam fixture","short_description":"Steam summary","about_the_game":"About"}}})
+                }
+                "/maniax/api/=/product.json" => json!([{
+                    "workno": "RJ000001", "work_name": "DLsite fixture", "intro_s": "DLsite summary",
+                    "image_main": {"url": "//img.dlsite.jp/cover.jpg"}
+                }]),
+                "/item/42/" => {
+                    let html = GETCHU_DETAIL_HTML.replace("https:", "http:");
+                    return (
+                        StatusCode::OK,
+                        encoding_rs::EUC_JP.encode(&html).0.into_owned(),
+                    );
+                }
+                _ => return (StatusCode::OK, b"\x89PNG\r\n\x1a\nfixture".to_vec()),
+            };
+            (StatusCode::OK, serde_json::to_vec(&output).unwrap())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let config = ScraperConfig {
+            providers: ["vndb", "steam", "dlsite", "getchu"]
+                .map(str::to_owned)
+                .to_vec(),
+            language: Some("ja".into()),
+            fallback_language: Some(String::new()),
+            ..Default::default()
+        };
+        let library = LibraryConfig {
+            slug: None,
+            id: "pc".into(),
+            name: "PC".into(),
+            paths: vec![repo.clone()],
+            scan: ScanConfig {
+                mode: ScanMode::Flat,
+                ..Default::default()
+            },
+            scraper: config.clone(),
+        };
+        let mut items = Vec::new();
+        for number in 1..=100 {
+            let folder = match number {
+                98 => "appid=20".into(),
+                99 => "RJ000001".into(),
+                100 => "getchu=42".into(),
+                _ => format!("Novel {number}"),
+            };
+            let root = repo.join(folder);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("game.exe"), b"game").unwrap();
+            items.push(crate::catalog::compute_item_id("pc", &root));
+        }
+
+        let mut baseline: Option<(BTreeMap<_, _>, BTreeMap<_, _>)> = None;
+        for (label, optimize, split) in [
+            ("before", false, false),
+            ("after", true, false),
+            ("split", true, true),
+        ] {
+            let fixture = Arc::new(Fixture {
+                split,
+                ..Default::default()
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let router = axum::Router::new()
+                .fallback(reply)
+                .with_state(fixture.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let data = dir.path().join(label);
+            for (index, item) in items.iter().enumerate() {
+                let meta = data.join("meta").join(item);
+                fs::create_dir_all(&meta).unwrap();
+                fs::write(
+                    meta.join("meta.json"),
+                    json!({
+                        "schema_version": 1, "external_ids": {"vndb": format!("v{}", index + 1)}
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            let catalog = Arc::new(RwLock::new(crate::catalog::scan(
+                std::slice::from_ref(&library),
+                &data,
+            )));
+            let manager = Arc::new(ScraperManager::load(data.clone(), catalog).await.unwrap());
+            manager.seed_test_library(&library);
+            {
+                let old = manager.registry();
+                let mut plugins = old.plugins.clone();
+                for (id, script) in [
+                    ("vndb", include_str!("../../../plugins/vndb/main.lua")),
+                    ("steam", include_str!("../../../plugins/steam/main.lua")),
+                    ("dlsite", include_str!("../../../plugins/dlsite/main.lua")),
+                    ("getchu", include_str!("../../../plugins/getchu/main.lua")),
+                ] {
+                    // HTTP over the loopback proxy exercises the production transport
+                    // without trusting a test certificate or reaching the real services.
+                    let plugin = old.plugin(id).unwrap();
+                    plugins.insert(
+                        id.into(),
+                        Arc::new(LoadedPlugin {
+                            manifest: plugin.manifest.clone(),
+                            source: if optimize {
+                                PluginSource::Builtin
+                            } else {
+                                PluginSource::External
+                            },
+                            script: Arc::new(PluginScript::new(script.replace("https:", "http:"))),
+                        }),
+                    );
+                }
+                *manager.registry.write().unwrap() = Arc::new(PluginRegistry {
+                    plugins,
+                    settings: old.settings.clone(),
+                    transport: Arc::new(http::HttpTransport::new(NetworkSettings {
+                        proxy_url: format!("http://{address}"),
+                        ..Default::default()
+                    })),
+                    errors: Vec::new(),
+                });
+            }
+            let jobs = Arc::new(jobs::ScrapeJobManager::load(manager.db.clone()).unwrap());
+            let started = Instant::now();
+            let id = jobs
+                .start_library_job(manager, "pc".into(), items.clone(), config.clone(), None)
+                .unwrap()
+                .summary
+                .id;
+            let result = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let snapshot = jobs.get_job(&id).unwrap();
+                    if matches!(
+                        snapshot.summary.status,
+                        jobs::ScrapeJobStatus::Completed | jobs::ScrapeJobStatus::Failed
+                    ) {
+                        break snapshot;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let elapsed = started.elapsed();
+            server.abort();
+            assert_eq!(result.summary.processed, 100);
+            let mut report = BTreeMap::new();
+            for item in result.items {
+                if split && item.item_id == items[1] {
+                    assert!(matches!(item.status, jobs::ScrapeItemStatus::Failed));
+                    assert!(item.warnings[0].contains("VNDB 未找到该 ID"));
+                } else if split && item.item_id == items[2] {
+                    assert!(matches!(item.status, jobs::ScrapeItemStatus::Failed));
+                    assert!(item.warnings[0].contains("Lua error"));
+                } else {
+                    assert!(
+                        matches!(item.status, jobs::ScrapeItemStatus::Succeeded),
+                        "{:?}",
+                        item.warnings
+                    );
+                    report.insert(item.item_id.clone(), json!(item));
+                }
+            }
+            let mut files = BTreeMap::new();
+            for id in &items {
+                if split && (id == &items[1] || id == &items[2]) {
+                    continue;
+                }
+                read_files(&data.join("meta"), Path::new(id), &mut files);
+            }
+            let paths = fixture.requests.lock().unwrap();
+            let [vndb, steam, dlsite, getchu] = [
+                "/kana/vn",
+                "/api/appdetails",
+                "/maniax/api/=/product.json",
+                "/item/42/",
+            ]
+            .map(|endpoint| paths.iter().filter(|path| *path == endpoint).count());
+            assert_eq!(
+                [vndb, steam, dlsite, getchu],
+                if split {
+                    [5, 1, 1, 1]
+                } else if optimize {
+                    [1, 1, 1, 1]
+                } else {
+                    [100, 2, 2, 2]
+                }
+            );
+            assert!(files.len() > items.len() - usize::from(split) * 2);
+            eprintln!("{label}: {} HTTP (VNDB {vndb}, Steam {steam}, DLsite {dlsite}, Getchu {getchu}), {} ms, {} files", paths.len(), elapsed.as_millis(), files.len());
+            if let Some((before_report, before_files)) = baseline.as_ref() {
+                if split {
+                    for (key, value) in &files {
+                        assert_eq!(before_files.get(key), Some(value));
+                    }
+                    for (key, value) in &report {
+                        assert_eq!(before_report.get(key), Some(value));
+                    }
+                } else {
+                    assert_eq!(before_files, &files);
+                    assert_eq!(before_report, &report);
+                }
+            } else {
+                baseline = Some((report, files));
+            }
+        }
+    }
+
     fn vndb_mock(
         method: &str,
         url: &str,
@@ -2098,6 +2496,17 @@ mod tests {
         );
         let request = all_artwork("v17");
         let payload = runtime.call_fetch(&ctx, &request).await.unwrap();
+        let rows = runtime
+            .call_fetch_batch(&ctx, &["v17".into(), "17".into()])
+            .await
+            .unwrap()
+            .unwrap();
+        let batched = runtime
+            .call_fetch_with_row(&ctx, &request, &rows["v17"])
+            .await
+            .unwrap();
+        assert_eq!(json!(payload), json!(batched));
+        assert_eq!(rows["v17"], rows["17"]);
         assert_eq!(payload.metadata.title.as_deref(), Some("Ever17"));
         assert_eq!(
             payload.metadata.summary.as_deref(),

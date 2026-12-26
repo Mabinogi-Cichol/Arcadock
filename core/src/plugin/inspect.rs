@@ -8,6 +8,10 @@ pub async fn inspect_scrape(
 ) -> io::Result<Value> {
     let start = std::time::Instant::now();
     let preview = preview_library_scan(&library.paths, &library.scan, limit);
+    tracing::debug!(
+        elapsed_ms = start.elapsed().as_millis(),
+        "library scan preview finished"
+    );
     let mut providers = Vec::new();
     let mut load_errors = Vec::new();
     if online && !preview.items.is_empty() {
@@ -15,17 +19,14 @@ pub async fn inspect_scrape(
         let registry = ScraperManager::load_registry(
             data_dir,
             PluginSettings::default(),
+            Arc::new(http::HttpTransport::new(NetworkSettings::default())),
             Some(&library.scraper.providers),
         )
         .await?;
         for id in &library.scraper.providers {
             let invocation = registry.plugin(id).and_then(|plugin| {
-                let (runtime, ctx) = plugin.invocation(
-                    &registry.settings,
-                    &library.scraper,
-                    BTreeMap::new(),
-                    true,
-                )?;
+                let (runtime, ctx) =
+                    plugin.invocation(&registry, &library.scraper, BTreeMap::new(), true)?;
                 Ok((runtime, ctx, plugin.manifest.clone()))
             });
             providers.push((id, invocation));

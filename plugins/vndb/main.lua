@@ -9,7 +9,7 @@ local function normalized_id(input)
   return digits and ("v" .. digits)
 end
 
-local function query(filter, fields, limit)
+local function query(filter, fields, limit, batch)
   local response = arcadock.http.post(api .. "vn", {
     headers = { ["Content-Type"] = "application/json" },
     body = arcadock.json.encode({
@@ -17,6 +17,9 @@ local function query(filter, fields, limit)
       sort = filter[1] == "search" and "searchrank" or "id",
     }),
   })
+  if batch and response.status == 400 and response.body:lower():find("too much data selected", 1, true) then
+    error("VNDB batch response exceeds its size limit")
+  end
   if response.status ~= 200 then error("VNDB HTTP " .. response.status) end
   return arcadock.json.decode(response.body).results
 end
@@ -155,7 +158,12 @@ end
 function M.fetch(ctx, req)
   local id = normalized_id(req.id)
   if not id then error("无效的 VNDB ID") end
-  local row = query({ "id", "=", id }, detail_fields, 1)[1]
+  local row
+  if req.batch_row then
+    row = req.batch_row.row
+  else
+    row = query({ "id", "=", id }, detail_fields, 1)[1]
+  end
   if not row then error("VNDB 未找到该 ID") end
   return {
     external_id = row.id,
@@ -169,6 +177,29 @@ function M.fetch(ctx, req)
     },
     assets = req.want_artwork and artwork(ctx, req, row) or nil,
   }
+end
+
+function M.fetch_batch(_, ids)
+  local filters, requested = { "or" }, {}
+  for _, original in ipairs(ids) do
+    local id = normalized_id(original)
+    if id then
+      if not requested[id] then filters[#filters + 1] = { "id", "=", id } end
+      requested[id] = true
+    end
+  end
+  local rows, results = {}, {}
+  local count = #filters - 1
+  if count > 0 then
+    for _, row in ipairs(query(count == 1 and filters[2] or filters, detail_fields, count, true)) do
+      if type(row) == "table" and requested[row.id] then rows[row.id] = row end
+    end
+  end
+  for _, original in ipairs(ids) do
+    local id = normalized_id(original)
+    if id then results[original] = { row = rows[id] } end
+  end
+  return results
 end
 
 function M.test()
