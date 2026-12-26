@@ -1,11 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::task::JoinSet;
 
 use crate::catalog::meta_io::{
     asset_path, atomic_write, commit_write, game_assets_dir, game_meta_dir, metadata_path,
@@ -14,9 +17,9 @@ use crate::catalog::meta_io::{
 use crate::catalog::{self, AssetSlot, Catalog, GameRecord, RawMetaFile, MAX_SCREENSHOTS};
 use crate::config::ScrapeMode;
 
-use super::http::PluginHttpClient;
+use super::http::{request_headers, PluginHttpClient, MAX_IMAGE_BYTES};
 use super::runtime::{AssetSource, AssetUrls, ScrapeMetadata, ScrapePayload};
-use super::ScraperManager;
+use super::{run_blocking, ScraperManager};
 
 #[derive(Debug)]
 pub struct ApplyResult {
@@ -153,41 +156,202 @@ fn check_source_overlap(target: &Path, catalog: &Catalog) -> io::Result<()> {
     Ok(())
 }
 
-async fn stage_screenshots(
-    parent: &Path,
-    sources: Vec<AssetSource>,
-    http: &PluginHttpClient,
-    warnings: &mut Vec<String>,
-) -> io::Result<Option<(tempfile::TempDir, usize)>> {
-    let mut seen = HashSet::new();
-    let mut staged = None;
-    let mut count = 0;
-    for (url, headers) in sources
-        .into_iter()
-        .map(AssetSource::into_request)
-        .filter(|(url, _)| seen.insert(url.clone()))
-        .take(MAX_SCREENSHOTS)
-    {
-        match http.download_image_with_headers(&url, headers).await {
-            Ok((bytes, ext @ ("png" | "jpg" | "webp"))) => {
-                if staged.is_none() {
-                    ordinary_child_dir(parent.parent().expect("asset directory parent"), parent)?;
-                    let temp = tempfile::tempdir_in(parent)?;
-                    fs::create_dir(temp.path().join("new"))?;
-                    staged = Some(temp);
+const IMAGE_CONCURRENCY: usize = 4;
+// The retained image bodies plus active responses are bounded by 21 destinations
+// (five slots and 16 screenshots), at MAX_IMAGE_BYTES each, per admitted apply.
+const MAX_STAGED_BYTES: usize = 16 * MAX_IMAGE_BYTES;
+static ASSET_APPLIES: Semaphore = Semaphore::const_new(8);
+static STAGING: Semaphore = Semaphore::const_new(4);
+static PUBLISHING: Semaphore = Semaphore::const_new(4);
+
+type Image = Arc<(Box<[u8]>, &'static str)>;
+type ImageKey = (String, BTreeMap<String, Vec<u8>>);
+type CachedImage = Arc<AsyncMutex<Option<Image>>>;
+
+struct ImageDownloads {
+    http: PluginHttpClient,
+    permits: Semaphore,
+    cache: Mutex<HashMap<ImageKey, CachedImage>>,
+}
+
+impl ImageDownloads {
+    async fn get(&self, source: AssetSource) -> Result<Image, &'static str> {
+        let (url, headers) = source.into_request();
+        let effective_headers = request_headers(headers.clone())?
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
+            .collect();
+        let entry = self
+            .cache
+            .lock()
+            .expect("image cache poisoned")
+            .entry((url.clone(), effective_headers))
+            .or_default()
+            .clone();
+        // Serialize equal requests. An error leaves the entry empty so another
+        // candidate can retry it with its own fallback order.
+        let mut cached = entry.lock().await;
+        if let Some(image) = cached.as_ref() {
+            return Ok(image.clone());
+        }
+        let _permit = self.permits.acquire().await.expect("image semaphore open");
+        let (bytes, ext) = self.http.download_image_with_headers(&url, headers).await?;
+        let image = Arc::new((bytes.into_boxed_slice(), ext));
+        *cached = Some(image.clone());
+        Ok(image)
+    }
+}
+
+enum Artwork {
+    Slot(AssetSlot, Vec<AssetSource>),
+    Screenshot(AssetSource),
+    Warning(String),
+}
+
+enum Downloaded {
+    Image(Option<AssetSlot>, Image),
+    Warning(String),
+    Empty,
+}
+
+impl Artwork {
+    async fn download(self, images: &ImageDownloads) -> Downloaded {
+        match self {
+            Self::Slot(slot, sources) => {
+                let mut failure = None;
+                for source in sources {
+                    match images.get(source).await {
+                        Ok(image) => return Downloaded::Image(Some(slot), image),
+                        Err(reason) => failure = Some(reason),
+                    }
                 }
-                let temp = staged.as_ref().unwrap();
-                count += 1;
-                fs::write(
-                    screenshot_path(&temp.path().join("new"), count as u64, ext),
-                    bytes,
-                )?;
+                failure.map_or(Downloaded::Empty, |reason| {
+                    Downloaded::Warning(format!("{}: {reason}", slot.as_str()))
+                })
             }
-            Ok(_) => warnings.push("screenshots: unsupported image format".into()),
-            Err(reason) => warnings.push(format!("screenshots: {reason}")),
+            Self::Screenshot(source) => match images.get(source).await {
+                Ok(image) if matches!(image.1, "png" | "jpg" | "webp") => {
+                    Downloaded::Image(None, image)
+                }
+                Ok(_) => Downloaded::Warning("screenshots: unsupported image format".into()),
+                Err(reason) => Downloaded::Warning(format!("screenshots: {reason}")),
+            },
+            Self::Warning(warning) => Downloaded::Warning(warning),
         }
     }
-    Ok(staged.map(|temp| (temp, count)))
+}
+
+async fn download_artwork(
+    requests: Vec<Artwork>,
+    http: &PluginHttpClient,
+) -> io::Result<Vec<Downloaded>> {
+    let images = Arc::new(ImageDownloads {
+        http: http.clone(),
+        permits: Semaphore::new(IMAGE_CONCURRENCY),
+        cache: Mutex::default(),
+    });
+    let mut tasks = JoinSet::new();
+    for (index, request) in requests.into_iter().enumerate() {
+        let images = images.clone();
+        tasks.spawn(async move { (index, request.download(&images).await) });
+    }
+    let mut results = Vec::with_capacity(tasks.len());
+    while let Some(result) = tasks.join_next().await {
+        results.push(result.map_err(io::Error::other)?);
+    }
+    results.sort_unstable_by_key(|(index, _)| *index);
+    Ok(results.into_iter().map(|(_, result)| result).collect())
+}
+
+#[derive(Default)]
+struct StagedArtwork {
+    slots: Vec<(AssetSlot, &'static str, tempfile::NamedTempFile)>,
+    screenshots: Option<(tempfile::TempDir, usize)>,
+    warnings: Vec<String>,
+}
+
+fn stage_artwork(dir: &Path, results: Vec<Downloaded>) -> io::Result<StagedArtwork> {
+    let bytes: usize = results
+        .iter()
+        .filter_map(|result| match result {
+            Downloaded::Image(_, image) => Some(image.0.len()),
+            _ => None,
+        })
+        .sum();
+    if bytes > MAX_STAGED_BYTES {
+        return Err(io::Error::other("scrape artwork staging limit exceeded"));
+    }
+    let mut staged = StagedArtwork::default();
+    for result in results {
+        match result {
+            Downloaded::Image(slot, image) => {
+                ordinary_child_dir(dir.parent().expect("asset directory parent"), dir)?;
+                if let Some(slot) = slot {
+                    staged
+                        .slots
+                        .push((slot, image.1, stage_write(dir, &image.0)?));
+                } else {
+                    if staged.screenshots.is_none() {
+                        let temp = tempfile::tempdir_in(dir)?;
+                        fs::create_dir(temp.path().join("new"))?;
+                        staged.screenshots = Some((temp, 0));
+                    }
+                    let (temp, count) = staged.screenshots.as_mut().unwrap();
+                    *count += 1;
+                    fs::write(
+                        screenshot_path(&temp.path().join("new"), *count as u64, image.1),
+                        &image.0,
+                    )?;
+                }
+            }
+            Downloaded::Warning(warning) => staged.warnings.push(warning),
+            Downloaded::Empty => {}
+        }
+    }
+    Ok(staged)
+}
+
+fn read_meta_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => fs::read(path).map(Some),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "meta.json must be a regular file",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn artwork_stamp(
+    data_dir: &Path,
+    item_id: &str,
+    dir: &Path,
+    slots: &[AssetSlot],
+    screenshots: bool,
+) -> io::Result<BTreeMap<PathBuf, (u64, SystemTime)>> {
+    let mut paths: Vec<_> = slots
+        .iter()
+        .flat_map(|slot| AssetSlot::EXTENSIONS.map(|ext| asset_path(dir, *slot, ext)))
+        .collect();
+    if screenshots {
+        paths.extend(
+            read_screenshots(data_dir, item_id)?
+                .into_iter()
+                .map(|(_, asset, _)| asset.path),
+        );
+    }
+    let mut stamp = BTreeMap::new();
+    for path in paths {
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                stamp.insert(path, (metadata.len(), metadata.modified()?));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(stamp)
 }
 
 fn commit_screenshots(
@@ -242,89 +406,125 @@ pub(super) async fn merge_and_write_meta(
         ));
     }
     let started = Instant::now();
-    let data_dir = &scraper.data_dir;
-    let target = game_meta_dir(data_dir, item_id);
-    let library_id = {
-        let index = scraper.catalog.read().expect("catalog lock poisoned");
-        check_source_overlap(&target, &index)?;
-        index
-            .get_game(item_id)
-            .ok_or_else(game_left_catalog)?
-            .library_id
-            .clone()
-    };
-    fs::create_dir_all(data_dir)?;
-    let data_root = data_dir.canonicalize()?;
-    let meta_dir = game_meta_dir(&data_root, item_id);
-    let meta_root = meta_dir
-        .parent()
-        .expect("game metadata has a parent")
-        .to_owned();
-    ensure_dir(&data_root, &meta_root)?;
-    ensure_dir(&meta_root, &meta_dir)?;
-    let meta_path = metadata_path(&meta_dir);
-    let mut warnings = Vec::new();
-    let mut pending_assets = Vec::new();
-    let mut pending_screenshots = None;
     let ScrapePayload {
         assets,
         external_id,
         metadata,
     } = payload;
-    if !assets.is_empty() {
-        let dir = game_assets_dir(&meta_dir);
-        ensure_dir(&meta_dir, &dir)?;
-        for (name, urls) in assets {
-            if name == "screenshots" {
-                let AssetUrls::Multiple(urls) = urls else {
-                    warnings.push("screenshots requires an array of URLs".into());
-                    continue;
-                };
-                if mode == ScrapeMode::ReplaceAll || read_screenshots(data_dir, item_id)?.is_empty()
-                {
-                    pending_screenshots =
-                        stage_screenshots(&dir, urls, http, &mut warnings).await?;
-                }
-                continue;
-            }
-            let Some(slot) = AssetSlot::parse(&name) else {
-                warnings.push(format!("unknown asset slot {name:?}"));
-                continue;
-            };
-            if mode == ScrapeMode::FillMissing && has_asset(&dir, slot) {
-                continue;
-            }
-            let urls = match urls {
-                AssetUrls::Single(url) => vec![url],
-                AssetUrls::Multiple(urls) => urls,
-            };
-            let mut failure = None;
-            for source in urls {
-                let (url, headers) = source.into_request();
-                match http.download_image_with_headers(&url, headers).await {
-                    Ok((bytes, ext)) => {
-                        ordinary_child_dir(&meta_dir, &dir)?;
-                        let temp = stage_write(&dir, &bytes)?;
-                        pending_assets.push((slot, ext, temp));
-                        failure = None;
-                        break;
-                    }
-                    Err(reason) => failure = Some(reason),
-                }
-            }
-            if let Some(reason) = failure {
-                warnings.push(format!("{}: {reason}", slot.as_str()));
-            }
-        }
-    }
-    let lock = scraper.library_write_locks.for_library(&library_id);
+    let asset_permit = if assets.is_empty() {
+        None
+    } else {
+        Some(ASSET_APPLIES.acquire().await.expect("asset semaphore open"))
+    };
     let catalog = scraper.catalog.clone();
     let db = scraper.db.clone();
-    let data_dir = data_dir.clone();
+    let data_dir = scraper.data_dir.clone();
     let item_id = item_id.to_owned();
     let external_id_key = external_id_key.to_owned();
+    let target = game_meta_dir(&data_dir, &item_id);
+    let game = scraper.game(&item_id).map_err(|_| game_left_catalog())?;
+    let library_id = game.library_id;
+    let root_path = game.root_path;
+    let lock = scraper.library_write_locks.for_library(&library_id);
+    let (data_root, meta_root, meta_dir, requests, before) = {
+        let catalog = catalog.clone();
+        let data_dir = data_dir.clone();
+        let item_id = item_id.clone();
+        let target = target.clone();
+        let lock = lock.clone();
+        run_blocking(&STAGING, move || -> io::Result<_> {
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            {
+                let index = catalog.read().expect("catalog lock poisoned");
+                index.get_game(&item_id).ok_or_else(game_left_catalog)?;
+                check_source_overlap(&target, &index)?;
+            }
+            fs::create_dir_all(&data_dir)?;
+            let data_root = data_dir.canonicalize()?;
+            let meta_dir = game_meta_dir(&data_root, &item_id);
+            let meta_root = meta_dir
+                .parent()
+                .expect("game metadata has a parent")
+                .to_owned();
+            ensure_dir(&data_root, &meta_root)?;
+            ensure_dir(&meta_root, &meta_dir)?;
+            let dir = game_assets_dir(&meta_dir);
+            if !assets.is_empty() {
+                ensure_dir(&meta_dir, &dir)?;
+            }
+            let mut requests = Vec::new();
+            let mut slots = Vec::new();
+            let mut screenshots = false;
+            for (name, urls) in assets {
+                if name == "screenshots" {
+                    let AssetUrls::Multiple(urls) = urls else {
+                        requests.push(Artwork::Warning(
+                            "screenshots requires an array of URLs".into(),
+                        ));
+                        continue;
+                    };
+                    if mode == ScrapeMode::ReplaceAll
+                        || read_screenshots(&data_dir, &item_id)?.is_empty()
+                    {
+                        let mut seen = HashSet::new();
+                        screenshots = true;
+                        requests.extend(
+                            urls.into_iter()
+                                .filter(|source| {
+                                    let url = match source {
+                                        AssetSource::Url(url)
+                                        | AssetSource::WithHeaders { url, .. } => url,
+                                    };
+                                    seen.insert(url.clone())
+                                })
+                                .take(MAX_SCREENSHOTS)
+                                .map(Artwork::Screenshot),
+                        );
+                    }
+                    continue;
+                }
+                let Some(slot) = AssetSlot::parse(&name) else {
+                    requests.push(Artwork::Warning(format!("unknown asset slot {name:?}")));
+                    continue;
+                };
+                if mode == ScrapeMode::FillMissing && has_asset(&dir, slot) {
+                    continue;
+                }
+                slots.push(slot);
+                let sources = match urls {
+                    AssetUrls::Single(url) => vec![url],
+                    AssetUrls::Multiple(urls) => urls,
+                };
+                requests.push(Artwork::Slot(slot, sources));
+            }
+            let before = if mode == ScrapeMode::ReplaceAll {
+                let meta = read_meta_bytes(&metadata_path(&meta_dir))?;
+                let artwork = artwork_stamp(&data_dir, &item_id, &dir, &slots, screenshots)?;
+                Some((meta, artwork, slots, screenshots))
+            } else {
+                None
+            };
+            Ok((data_root, meta_root, meta_dir, requests, before))
+        })
+        .await
+        .map_err(io::Error::other)??
+    };
+    let downloaded = download_artwork(requests, http).await?;
+    let dir = game_assets_dir(&meta_dir);
+    let staged = run_blocking(&STAGING, move || stage_artwork(&dir, downloaded))
+        .await
+        .map_err(io::Error::other)??;
+    let StagedArtwork {
+        slots: pending_assets,
+        screenshots: pending_screenshots,
+        mut warnings,
+    } = staged;
+    let meta_path = metadata_path(&meta_dir);
     let source = http.source();
-    tokio::task::spawn_blocking(move || {
+    run_blocking(&PUBLISHING, move || {
+        let _asset_permit = asset_permit;
         let wait_started = Instant::now();
         let _guard = lock
             .lock()
@@ -337,6 +537,9 @@ pub(super) async fn merge_and_write_meta(
                 .get_game(&item_id)
                 .cloned()
                 .ok_or_else(game_left_catalog)?;
+            if game.library_id != library_id || game.root_path != root_path {
+                return Err(game_left_catalog());
+            }
             check_source_overlap(&target, &index)?;
             let path = metadata_path(&target);
             let errors: Vec<_> = index
@@ -353,20 +556,32 @@ pub(super) async fn merge_and_write_meta(
         ordinary_child_dir(&data_root, &meta_root)?;
         ordinary_child_dir(&meta_root, &meta_dir)?;
         let dir = game_assets_dir(&meta_dir);
-        if !pending_assets.is_empty() {
+        if data_dir.canonicalize()? != data_root
+            || !game.root_path.exists()
+            || db
+                .get_library(&library_id)
+                .map_err(io::Error::other)?
+                .is_none()
+        {
+            return Err(game_left_catalog());
+        }
+        if !pending_assets.is_empty() || pending_screenshots.is_some() {
             ordinary_child_dir(&meta_dir, &dir)?;
         }
-        if fs::symlink_metadata(&meta_path).is_ok_and(|metadata| !metadata.is_file()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "meta.json must be a regular file",
-            ));
+        let existing = read_meta_bytes(&meta_path)?;
+        if let Some((meta, artwork, slots, screenshots)) = before {
+            if existing != meta
+                || artwork_stamp(&data_dir, &item_id, &dir, &slots, screenshots)? != artwork
+            {
+                return Err(io::Error::other(
+                    "metadata or artwork changed while scraping",
+                ));
+            }
         }
-        let existing = match fs::read(&meta_path) {
-            Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes)?),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
+        let existing = existing
+            .as_deref()
+            .map(serde_json::from_slice::<Value>)
+            .transpose()?;
         let create_meta = existing.is_none();
         let mut document = existing.unwrap_or_else(|| json!({"schema_version": 1}));
         let local = RawMetaFile::deserialize(&document)?;
@@ -470,7 +685,26 @@ mod tests {
     use crate::config::{LibraryConfig, ScanConfig, ScanMode};
     use crate::db::Db;
     use serde_json::json;
-    use std::sync::{Arc, RwLock};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, RwLock};
+    use std::time::Duration;
+    use tokio::sync::{oneshot, Notify};
+
+    type DownloadGate = (oneshot::Sender<()>, mpsc::Receiver<()>);
+    static DOWNLOAD_GATE: Mutex<Option<DownloadGate>> = Mutex::new(None);
+    static FAST_DOWNLOADED: Notify = Notify::const_new();
+    static RACE_GATE: Mutex<Option<DownloadGate>> = Mutex::new(None);
+    static CACHE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+    static FAILED_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+
+    fn gate_download(
+        gate: &Mutex<Option<DownloadGate>>,
+    ) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (started, observed) = oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        *gate.lock().unwrap() = Some((started, wait));
+        (observed, release)
+    }
 
     fn image_mock(
         method: &str,
@@ -480,6 +714,35 @@ mod tests {
         assert_eq!(method, "GET");
         let body = match url {
             "https://example.org/corrupt" => b"<html>".to_vec(),
+            "https://example.org/cache-corrupt" => {
+                FAILED_REQUESTS.fetch_add(1, Ordering::Relaxed);
+                b"<html>".to_vec()
+            }
+            "https://example.org/cache-image" => {
+                CACHE_REQUESTS.fetch_add(1, Ordering::Relaxed);
+                let referer = options
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("referer"))
+                    .unwrap()
+                    .1;
+                [b"\xff\xd8\xff".as_slice(), referer.as_bytes()].concat()
+            }
+            "https://example.org/slow" | "https://example.org/race" => {
+                let gate = if url.ends_with("/slow") {
+                    &DOWNLOAD_GATE
+                } else {
+                    &RACE_GATE
+                };
+                let (started, wait) = gate.lock().unwrap().take().unwrap();
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                b"\x89PNG\r\n\x1a\nslow".to_vec()
+            }
+            "https://example.org/fast" => {
+                FAST_DOWNLOADED.notify_one();
+                b"\x89PNG\r\n\x1a\nfast".to_vec()
+            }
             "https://example.org/jpg" => b"\xff\xd8\xff\xe0JPEG".to_vec(),
             "https://example.org/protected-jpg" => {
                 assert_eq!(options.headers["Referer"], "https://example.org/");
@@ -521,7 +784,53 @@ mod tests {
         })).unwrap()
     }
 
-    #[tokio::test]
+    #[test]
+    fn staging_rejects_the_sum_of_published_files_including_shared_images() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().canonicalize().unwrap().join("assets");
+        fs::create_dir(&dir).unwrap();
+        let image = Arc::new((vec![0; MAX_IMAGE_BYTES].into_boxed_slice(), "png"));
+        let results = (0..=MAX_SCREENSHOTS)
+            .map(|_| Downloaded::Image(None, image.clone()))
+            .collect();
+        let error = stage_artwork(&dir, results).err().unwrap();
+        assert_eq!(error.to_string(), "scrape artwork staging limit exceeded");
+        assert!(fs::read_dir(dir).unwrap().next().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn out_of_order_downloads_stage_in_source_order_without_numbering_failures() {
+        let mut http =
+            PluginHttpClient::new(vec!["example.org".into()], &Default::default()).unwrap();
+        http.mock = Some(image_mock);
+        let (started, release) = gate_download(&DOWNLOAD_GATE);
+        let requests = ["slow", "corrupt", "fast"].map(|name| {
+            Artwork::Screenshot(AssetSource::Url(format!("https://example.org/{name}")))
+        });
+        let downloads = download_artwork(requests.into(), &http);
+        let release_slow = async {
+            started.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), FAST_DOWNLOADED.notified())
+                .await
+                .unwrap();
+            release.send(()).unwrap();
+        };
+        let (results, ()) = tokio::join!(downloads, release_slow);
+        let results = results.unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().canonicalize().unwrap().join("assets");
+        fs::create_dir(&dir).unwrap();
+        let (temp, count) = stage_artwork(&dir, results).unwrap().screenshots.unwrap();
+        assert_eq!(count, 2);
+        assert!(fs::read(temp.path().join("new/01.png"))
+            .unwrap()
+            .ends_with(b"slow"));
+        assert!(fs::read(temp.path().join("new/02.png"))
+            .unwrap()
+            .ends_with(b"fast"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn atomically_merges_replaces_assets_and_refreshes_catalog() {
         let fixture = tempfile::tempdir().unwrap();
         let repo = fixture.path().join("repo");
@@ -785,30 +1094,98 @@ mod tests {
             );
         }
 
-        scraper.db.delete_library("pc").unwrap();
-        let mut version = payload("3.0");
-        version.assets.clear();
-        assert!(merge_and_write_meta(
+        let artwork = ScrapePayload {
+            assets: serde_json::from_value(json!({
+                "hero": [
+                    "https://example.org/cache-corrupt",
+                    {"url": "https://example.org/cache-image", "headers": {"Referer": "https://a.example/"}}
+                ],
+                "cover_wide": [
+                    "https://example.org/cache-corrupt",
+                    {"url": "https://example.org/cache-image", "headers": {"referer": "https://a.example/"}}
+                ],
+                "icon": {"url": "https://example.org/cache-image", "headers": {"Referer": "https://b.example/"}}
+            })).unwrap(),
+            ..payload("2.0")
+        };
+        let applied = merge_and_write_meta(
             &scraper,
             &id,
             "steam",
-            version,
+            artwork,
             ScrapeMode::ReplaceAll,
-            &http
+            &http,
         )
         .await
-        .is_err());
-        let disk: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
-        assert_eq!(disk["version"], "3.0");
+        .unwrap();
+        assert_eq!(CACHE_REQUESTS.load(Ordering::Relaxed), 2);
+        assert_eq!(FAILED_REQUESTS.load(Ordering::Relaxed), 2);
+        assert!(applied.warnings.is_empty());
+        let hero = fs::read(&applied.game.assets[&AssetSlot::Hero]).unwrap();
         assert_eq!(
-            index
-                .read()
-                .unwrap()
-                .get_game(&id)
-                .unwrap()
-                .version
-                .as_deref(),
-            Some("2.0")
+            hero,
+            fs::read(&applied.game.assets[&AssetSlot::CoverWide]).unwrap()
         );
+        assert!(hero.ends_with(b"https://a.example/"));
+        assert!(fs::read(&applied.game.assets[&AssetSlot::Icon])
+            .unwrap()
+            .ends_with(b"https://b.example/"));
+
+        let delayed_payload = || ScrapePayload {
+            assets: [(
+                "hero".into(),
+                AssetUrls::Single(AssetSource::Url("https://example.org/race".into())),
+            )]
+            .into(),
+            ..payload("3.0")
+        };
+        let (started, release) = gate_download(&RACE_GATE);
+        let apply = merge_and_write_meta(
+            &scraper,
+            &id,
+            "steam",
+            delayed_payload(),
+            ScrapeMode::ReplaceAll,
+            &http,
+        );
+        let edit = async {
+            started.await.unwrap();
+            let lock = scraper.library_write_locks.for_library("pc");
+            let _guard = lock.lock().unwrap();
+            let mut document: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+            document["title"] = json!("Updated manually");
+            fs::write(&meta, serde_json::to_vec(&document).unwrap()).unwrap();
+            fs::write(assets.join("hero.jpg"), b"manual art").unwrap();
+            release.send(()).unwrap();
+        };
+        let (applied, ()) = tokio::join!(apply, edit);
+        assert!(applied.is_err());
+        let disk: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        assert_eq!(disk["title"], "Updated manually");
+        assert_eq!(fs::read(assets.join("hero.jpg")).unwrap(), b"manual art");
+
+        let (started, release) = gate_download(&RACE_GATE);
+        let apply = merge_and_write_meta(
+            &scraper,
+            &id,
+            "steam",
+            delayed_payload(),
+            ScrapeMode::ReplaceAll,
+            &http,
+        );
+        let delete = async {
+            started.await.unwrap();
+            let lock = scraper.library_write_locks.for_library("pc");
+            let _guard = lock.lock().unwrap();
+            scraper.db.delete_library("pc").unwrap();
+            index.write().unwrap().remove_library("pc", Vec::new());
+            release.send(()).unwrap();
+        };
+        let (applied, ()) = tokio::join!(apply, delete);
+        assert_eq!(applied.unwrap_err().kind(), io::ErrorKind::NotFound);
+        let disk: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        assert_eq!(disk["version"], "2.0");
+        assert!(!assets.join("hero.png").exists());
+        assert!(index.read().unwrap().get_game(&id).is_none());
     }
 }

@@ -208,15 +208,29 @@ impl PluginRegistry {
     }
 }
 
-// Lua futures are local to the blocking worker. HTTP and timers still use the server runtime.
 pub async fn run_local<F, Fut, T>(operation: F) -> Result<T, tokio::task::JoinError>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = T>,
     T: Send + 'static,
 {
-    let handle = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || handle.block_on(operation())).await
+    runtime::run_local(operation).await
+}
+
+async fn run_blocking<F, T>(
+    limit: &'static tokio::sync::Semaphore,
+    operation: F,
+) -> Result<T, tokio::task::JoinError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = limit.acquire().await.expect("blocking semaphore open");
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        operation()
+    })
+    .await
 }
 
 pub struct ScraperManager {

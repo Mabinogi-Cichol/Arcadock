@@ -359,19 +359,7 @@ impl PluginHttpClient {
         let mut method =
             Method::from_bytes(method.as_bytes()).map_err(|_| "invalid HTTP method")?;
         let mut url = Url::parse(url).map_err(|_| "invalid request URL")?;
-        let mut headers = HeaderMap::new();
-        for (name, value) in options.headers {
-            let name = reqwest::header::HeaderName::try_from(name.as_str())
-                .map_err(|_| "invalid request header name")?;
-            if name == HOST || name == PROXY_AUTHORIZATION {
-                return Err("request header is controlled by the HTTP client".into());
-            }
-            headers.insert(
-                name,
-                reqwest::header::HeaderValue::try_from(value)
-                    .map_err(|_| "invalid request header value")?,
-            );
-        }
+        let mut headers = request_headers(options.headers)?;
         for (key, value) in options.query {
             let value = match value {
                 serde_json::Value::String(value) => value,
@@ -509,6 +497,23 @@ impl PluginHttpClient {
 
 fn retryable(status: u16) -> bool {
     status == 429 || (500..600).contains(&status)
+}
+
+pub(super) fn request_headers(input: BTreeMap<String, String>) -> Result<HeaderMap, &'static str> {
+    let mut headers = HeaderMap::new();
+    for (name, value) in input {
+        let name = reqwest::header::HeaderName::try_from(name.as_str())
+            .map_err(|_| "invalid request header name")?;
+        if name == HOST || name == PROXY_AUTHORIZATION {
+            return Err("request header is controlled by the HTTP client");
+        }
+        headers.insert(
+            name,
+            reqwest::header::HeaderValue::try_from(value)
+                .map_err(|_| "invalid request header value")?,
+        );
+    }
+    Ok(headers)
 }
 
 fn retry_after(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
@@ -1016,7 +1021,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(origin.available_permits(), 2);
+        assert_eq!(origin.available_permits(), 4);
         let no_budget = client.for_hook(
             "search",
             std::time::Instant::now() + Duration::from_millis(100),
@@ -1044,7 +1049,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(origin.available_permits(), 2);
+        assert_eq!(origin.available_permits(), 4);
         assert_eq!(get(&client, "/other").await, Ok(200));
         assert_eq!(backing_off.await, Ok(200));
         assert_eq!(proxy.paths(), ["/backoff", "/other", "/backoff"]);

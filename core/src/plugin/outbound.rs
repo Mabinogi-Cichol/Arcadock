@@ -15,15 +15,15 @@ impl OutboundLimits {
         origins
             .entry(url.origin())
             .or_insert_with(|| {
-                let (capacity, window) = if url.host_str() == Some("api.vndb.org") {
-                    (200, Duration::from_secs(300))
+                let (capacity, window, in_flight) = if url.host_str() == Some("api.vndb.org") {
+                    (200, Duration::from_secs(300), 2)
                 } else {
-                    (4, Duration::from_secs(1))
+                    (4, Duration::from_secs(1), 4)
                 };
                 Arc::new(OriginLimit {
                     capacity,
                     window,
-                    in_flight: Semaphore::new(2),
+                    in_flight: Semaphore::new(in_flight),
                     cooldown_changed: Notify::new(),
                     state: Mutex::default(),
                 })
@@ -151,7 +151,7 @@ mod tests {
     async fn cooldown_wakes_requests_already_queued_for_a_permit() {
         let limits = OutboundLimits::default();
         let origin = limits.for_url(&Url::parse("https://example.com").unwrap());
-        let all_permits = origin.in_flight.acquire_many(2).await.unwrap();
+        let all_permits = origin.in_flight.acquire_many(4).await.unwrap();
         let mut waits = OutboundWait::default();
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut queued = std::pin::pin!(origin.acquire(deadline, &mut waits));
