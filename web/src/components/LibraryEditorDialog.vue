@@ -91,6 +91,7 @@ const mode = ref(initialScan.mode)
 const depth = ref<number | string>(initialScan.depth ?? 1)
 const maxDepth = ref<number | string>(initialScan.max_depth ?? 5)
 const standardLayout = ref(initialScan.use_standard_package_layout ?? false)
+const includeArchives = ref(initialScan.include_archives ?? true)
 const scanListFields = [
   { key: 'exclude_patterns', label: '排除目录模式', placeholder: '_tools, cache*' },
   { key: 'component_subdirs', label: '自定义组件子目录', placeholder: '本体, 补丁, 原始资源, 附加内容' },
@@ -103,11 +104,34 @@ const modes: Record<ScanMode, string> = {
   fixed_depth: '固定层级',
   flat: '扁平直铺',
 }
+const matchedByLabels = new Map([
+  ['archive_file', '归档包'],
+  ['archive_volume', '分卷归档'],
+  ['wrapped_archive', '包裹归档'],
+  ['wrapped_archive_volume', '包裹分卷'],
+  ['archive_with_payload', '混合游戏目录'],
+  ['wrapped_same_name', '同名套层目录'],
+  ['flat', '平铺目录'],
+  ['force_game_path', '指定游戏目录'],
+  ['marker_file', '标记游戏目录'],
+  ['leaf_dir', '游戏目录'],
+  ['max_depth', '最深层目录'],
+  ['fixed_depth:', '固定深度目录'],
+  ['engine_dir:', '引擎游戏目录'],
+  ['component_dir:', '组件包目录'],
+  ['file_ext:', '可执行游戏目录'],
+])
+function matchedByLabel(value: string) {
+  const separator = value.indexOf(':')
+  const key = separator === -1 ? value : value.slice(0, separator + 1)
+  return matchedByLabels.get(key) ?? value
+}
 const scanSummary = computed(() => {
-  if (mode.value === 'fixed_depth') return `固定层级 · 深度 ${depth.value}`
-  if (mode.value === 'flat') return modes.flat
+  const suffix = includeArchives.value ? '' : ' · 不含压缩包'
+  if (mode.value === 'fixed_depth') return `固定层级 · 深度 ${depth.value}${suffix}`
+  if (mode.value === 'flat') return modes.flat + suffix
   const customized = maxDepth.value !== 5 || standardLayout.value || scanLists.value.some(value => value.trim())
-  return customized ? `自动识别 · 最大深度 ${maxDepth.value}` : '自动识别（默认）'
+  return (customized ? `自动识别 · 最大深度 ${maxDepth.value}` : '自动识别（默认）') + suffix
 })
 const scan = computed<ScanConfig | null>(() => {
   const activeDepth = mode.value === 'fixed_depth' ? depth.value : maxDepth.value
@@ -117,6 +141,9 @@ const scan = computed<ScanConfig | null>(() => {
   }
   const changes: Partial<ScanConfig> = {}
   if (mode.value !== initialScan.mode) changes.mode = mode.value
+  if (!includeArchives.value || initialScan.include_archives === false) {
+    changes.include_archives = includeArchives.value
+  }
   if (mode.value === 'fixed_depth' && depth.value !== initialScan.depth) {
     changes.depth = Number(depth.value)
   }
@@ -363,6 +390,13 @@ async function save() {
             <textarea v-model="scanLists[index]" rows="2" :placeholder="field.placeholder" :disabled="busy"></textarea>
           </label>
           <p class="muted small section-hint">列表可按行或用逗号分隔。强制路径相对于目录源。</p>
+          <label class="scan-layout-toggle">
+            <input v-model="includeArchives" type="checkbox" role="switch" :disabled="busy" aria-describedby="archive-scan-hint">
+            扫描压缩包归档
+          </label>
+          <p id="archive-scan-hint" class="muted small section-hint">
+            支持 .zip / .7z / .rar / .tar.* 及多卷归档，免解压直传下载。
+          </p>
         </template>
 
         <p v-if="previewError" class="error" role="alert">{{ previewError }}</p>
@@ -375,7 +409,7 @@ async function save() {
             <li v-for="(item, index) in preview.items" :key="index" class="scan-preview-item">
               <strong :title="item.relative_path">{{ item.folder_name }}</strong>
               <span v-if="item.category_path.length" class="chip">{{ item.category_path.join(' / ') }}</span>
-              <span class="status-badge badge-user">{{ item.matched_by }}</span>
+              <span class="status-badge badge-user" :title="item.matched_by">{{ matchedByLabel(item.matched_by) }}</span>
             </li>
           </ul>
           <ul v-if="preview.errors.length" class="scan-preview-list error" aria-label="扫描错误">

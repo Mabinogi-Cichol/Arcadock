@@ -33,6 +33,7 @@ function makeGame(id, library_id, title, overflow) {
     category_path: ['冒险', '剧情'],
     assets: Object.fromEntries(slots.filter(slot => !overflow || slot !== 'logo')
       .map(slot => [slot, gameAsset(id, slot)])),
+    screenshots: [],
     summary: '沿着海岸探索一座废弃的观测站，找回散落的航海日志。',
     download_url: gameUrl(id) + '/download',
     components: [
@@ -196,6 +197,21 @@ export async function installMocks(page, preset, baseUrl) {
     ))
     games.set('game-2', makeGame('game-2', 'lib-1', '雾中航线', overflow))
     games.set('game-3', makeGame('game-3', 'lib-2', '夜行列车', overflow))
+    if (preset === 'default') {
+      games.set('game-archive-1', {
+        ...makeGame('game-archive-1', 'lib-1', 'White Album 2', false),
+        source_kind: 'archive', archive_format: '7z', source_file_name: 'White Album 2.7z',
+        file_count: 1, components: [],
+      })
+      games.set('game-archive-2', {
+        ...makeGame('game-archive-2', 'lib-1', 'Steins Gate', false),
+        source_kind: 'archive', archive_format: 'rar', file_count: 2,
+        components: [
+          { name: 'SteinsGate.part1.rar', kind: 'volume', size_bytes: 2_147_483_648, file_count: 1 },
+          { name: 'SteinsGate.part2.rar', kind: 'volume', size_bytes: 536_870_912, file_count: 1 },
+        ],
+      })
+    }
     makeJob('lib-1')
   }
 
@@ -275,8 +291,8 @@ export async function installMocks(page, preset, baseUrl) {
         const filtered = gameList(targetLibrary?.id).filter(game =>
           category.every((segment, index) => game.category_path[index]?.toLowerCase() === segment))
         return send({ games: filtered.map(game => {
-          const { id, library_id, folder_name, title, version, size_bytes, file_count, has_metadata, assets, category_path } = game
-          return { id, library_id, folder_name, title, version, size_bytes, file_count, has_metadata, assets, category_path, tags: game.steam.tags }
+          const { id, library_id, folder_name, title, version, size_bytes, file_count, has_metadata, assets, category_path, source_kind, archive_format } = game
+          return { id, library_id, folder_name, title, version, size_bytes, file_count, has_metadata, assets, category_path, source_kind, archive_format, tags: game.steam.tags }
         }) })
       }
       case 'GET /admin/overview': {
@@ -292,11 +308,24 @@ export async function installMocks(page, preset, baseUrl) {
         return send({ ...adminLibraries(), ...scanSummary() }, 201)
       }
       case 'POST /admin/libraries/scan-preview': {
-        const { paths } = body()
-        const items = paths.length ? gameList().map(game => ({
-          relative_path: [...game.category_path, game.folder_name].join('/'),
-          folder_name: game.folder_name, category_path: game.category_path, matched_by: 'component_dir:base',
-        })) : []
+        const { paths, scan } = body()
+        const includeArchives = scan?.include_archives !== false
+        const items = paths.length ? gameList()
+          .filter(game => includeArchives || game.source_kind !== 'archive')
+          .map(game => {
+            const { category_path, folder_name, source_kind, source_file_name } = game
+            const relativeName = source_file_name ?? (source_kind === 'archive' ? game.components[0].name : folder_name)
+            const matched_by = source_kind === 'archive'
+              ? (source_file_name ? 'archive_file' : 'archive_volume')
+              : (preset === 'default' ? 'leaf_dir' : 'component_dir:base')
+            return { relative_path: [...category_path, relativeName].join('/'), folder_name, category_path, source_kind, matched_by }
+          }) : []
+        if (paths.length && includeArchives && preset === 'default') {
+          items.push({
+            relative_path: '归档收藏/秋日故事', folder_name: '秋日故事', category_path: ['归档收藏'],
+            source_kind: 'archive', matched_by: 'wrapped_archive',
+          })
+        }
         return send({ items, total_games: items.length, ignored_count: 0, truncated: false, duration_ms: 12, errors: [] })
       }
       case 'GET /admin/fs/dirs': {

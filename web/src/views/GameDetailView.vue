@@ -22,6 +22,32 @@ const drawer = ref(false)
 const scraping = ref(false)
 const tagsExpanded = ref(false)
 const screenshotIndex = ref<number | null>(null)
+const downloadingVolumes = ref(false)
+const archiveFormat = computed(() => game.value?.archive_format?.toUpperCase())
+const volumeComponents = computed(() => game.value?.source_kind === 'archive'
+  ? game.value.components.filter(component => component.kind === 'volume')
+  : [])
+
+async function downloadVolumes(downloadUrl: string) {
+  if (downloadingVolumes.value) return
+  const volumes = volumeComponents.value
+  downloadingVolumes.value = true
+  const link = document.createElement('a')
+  link.hidden = true
+  link.download = ''
+  document.body.append(link)
+  try {
+    for (const [index, volume] of volumes.entries()) {
+      if (index > 0) await new Promise(resolve => setTimeout(resolve, 275))
+      link.href = api.downloadUrl(downloadUrl, volume.name)
+      link.click()
+    }
+  } finally {
+    link.remove()
+    downloadingVolumes.value = false
+  }
+}
+
 function moveScreenshot(step: number) {
   if (screenshotIndex.value === null || !game.value?.screenshots.length) return
   screenshotIndex.value = (screenshotIndex.value + step + game.value.screenshots.length) % game.value.screenshots.length
@@ -60,6 +86,7 @@ const componentLabels: Record<string, string> = {
   mod: 'Mod',
   hack: 'Mod',
   archive: '原始归档',
+  volume: '分卷',
   extras: '附加内容',
   manual: '手册',
   soundtrack: '原声音乐',
@@ -226,7 +253,9 @@ const backLabel = computed(() => {
               <template v-if="game.version">{{ game.version }} · </template>
               {{ formatSize(game.size_bytes) }}
               · {{ formatNumber(game.file_count) }} 个文件
-              · 源目录名：{{ game.folder_name }}
+              <template v-if="volumeComponents.length">· 分卷归档：共 {{ volumeComponents.length }} 卷</template>
+              <template v-else-if="game.source_kind === 'archive'">· 归档文件：{{ game.source_file_name || game.folder_name }}</template>
+              <template v-else>· 源目录名：{{ game.folder_name }}</template>
             </div>
 
             <div class="detail-tags">
@@ -242,8 +271,19 @@ const backLabel = computed(() => {
             </div>
 
             <div class="actions">
-              <a :href="game.download_url" download class="button primary">
-                <FluentIcon name="download" /> 下载游戏 (ZIP)
+              <button
+                v-if="volumeComponents.length"
+                type="button"
+                class="button primary"
+                :disabled="downloadingVolumes"
+                @click="downloadVolumes(game.download_url)"
+              >
+                <FluentIcon name="download" /> 下载全部分卷（共 {{ volumeComponents.length }} 卷）
+              </button>
+              <a v-else :href="game.download_url" download class="button primary">
+                <FluentIcon name="download" />
+                <template v-if="game.source_kind === 'archive'">下载归档{{ archiveFormat ? ` (${archiveFormat})` : '' }}</template>
+                <template v-else>下载游戏 (ZIP)</template>
               </a>
               <button class="button steam-coming-soon" title="敬请期待" @click="hint = !hint">
                 <FluentIcon name="gamepad" /> 一键安装至 Steam
@@ -287,17 +327,18 @@ const backLabel = computed(() => {
           <li v-for="component in game.components" :key="component.name" class="component-row">
             <div class="component-info">
               <strong class="chip">{{ (component.kind && componentLabels[component.kind]) || component.name }}</strong>
+              <span v-if="component.kind === 'volume'">{{ component.name }}</span>
               <span class="muted small">
-                {{ formatNumber(component.file_count) }} 个文件 · {{ formatSize(component.size_bytes) }}
+                <template v-if="component.kind !== 'volume'">{{ formatNumber(component.file_count) }} 个文件 · </template>{{ formatSize(component.size_bytes) }}
               </span>
             </div>
             <a
               :href="api.downloadUrl(game.download_url, component.name)"
-              :aria-label="`仅下载此项：${component.name}`"
+              :aria-label="`${component.kind === 'volume' ? '下载此卷' : '仅下载此项'}：${component.name}`"
               download
               class="button"
             >
-              <FluentIcon name="download" /> 仅下载此项
+              <FluentIcon name="download" /> {{ component.kind === 'volume' ? '下载此卷' : '仅下载此项' }}
             </a>
           </li>
         </ul>

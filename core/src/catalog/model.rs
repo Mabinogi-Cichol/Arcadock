@@ -46,6 +46,7 @@ impl LibrarySnapshot {
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {
     Directory,
+    Archive,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -129,6 +130,7 @@ pub struct GameComponent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScanPreviewItem {
+    pub source_kind: SourceKind,
     #[serde(skip)]
     pub root_path: PathBuf,
     pub relative_path: String,

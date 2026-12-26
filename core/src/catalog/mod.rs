@@ -7,6 +7,7 @@ mod paths;
 mod scanner;
 mod storage;
 
+pub(crate) use self::classification::archive_name;
 pub(crate) use self::paths::hash_name;
 pub use self::{
     index::Catalog,

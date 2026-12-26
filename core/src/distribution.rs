@@ -6,7 +6,7 @@ use std::task::{Context, Poll};
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::{BufMut, Bytes};
 use http_body::Frame;
@@ -19,6 +19,7 @@ use tower_http::services::ServeFile;
 pub(crate) enum DistributionError {
     AssetNotFound,
     DirectoryNotFound,
+    FileNotFound,
     Internal,
 }
 
@@ -54,6 +55,109 @@ fn canonical_game_root(root: &FsPath) -> io::Result<PathBuf> {
         return Err(io::Error::other("game root is not a directory"));
     }
     Ok(canonical)
+}
+
+fn canonical_game_file(path: &FsPath) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let metadata = fs::symlink_metadata(&path)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(io::Error::other("game source is not a regular file"));
+    }
+
+    let canonical = path.canonicalize()?;
+    let mut resolved = canonical.clone();
+    for (child, parent) in path.ancestors().zip(path.ancestors().skip(1)) {
+        let metadata = fs::symlink_metadata(parent)?;
+        let canonical_parent = parent.canonicalize()?;
+        let name = child
+            .file_name()
+            .ok_or_else(|| io::Error::other("invalid game file path"))?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || canonical_parent.join(name) != resolved
+        {
+            return Err(io::Error::other("game file path is redirected"));
+        }
+        resolved = canonical_parent;
+    }
+    Ok(canonical)
+}
+
+pub async fn download_file(
+    id: String,
+    file_path: PathBuf,
+    download_name: String,
+    mut request: Request,
+) -> Result<Response, DistributionError> {
+    let canonical = tokio::task::spawn_blocking(move || canonical_game_file(&file_path))
+        .await
+        .map_err(|_| DistributionError::Internal)?
+        .map_err(|_| DistributionError::FileNotFound)?;
+    let file = ServeFile::new(canonical);
+    if let Some(validator) = request.headers().get(header::IF_RANGE) {
+        if request.headers().contains_key(header::RANGE) {
+            // ServeFile has no If-Range support. Compare against its Last-Modified validator.
+            let probe = Request::builder()
+                .method(Method::HEAD)
+                .body(Body::empty())
+                .expect("fixed HEAD request parts");
+            let probe = file
+                .clone()
+                .oneshot(probe)
+                .await
+                .unwrap_or_else(|never| match never {});
+            if probe.headers().get(header::LAST_MODIFIED) != Some(validator) {
+                request.headers_mut().remove(header::RANGE);
+            }
+        }
+    }
+    let response = file
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|never| match never {});
+    if response.status() == StatusCode::NOT_FOUND {
+        return Err(DistributionError::FileNotFound);
+    }
+
+    let mut response = response.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(archive_content_type(&download_name)),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        content_disposition(&id, &download_name, "")?,
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    headers.insert(header::VARY, HeaderValue::from_static("Cookie"));
+    Ok(response)
+}
+
+fn archive_content_type(name: &str) -> &'static str {
+    let name = name.to_ascii_lowercase();
+    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    match extension.as_bytes() {
+        b"zip" => "application/zip",
+        b"7z" => "application/x-7z-compressed",
+        b"rar" => "application/vnd.rar",
+        [b'r', first, second] if first.is_ascii_digit() && second.is_ascii_digit() => {
+            "application/vnd.rar"
+        }
+        b"tar" => "application/x-tar",
+        b"tgz" => "application/gzip",
+        b"txz" => "application/x-xz",
+        b"tzst" => "application/zstd",
+        b"tbz2" => "application/x-bzip2",
+        b"gz" if name.ends_with(".tar.gz") => "application/gzip",
+        b"xz" if name.ends_with(".tar.xz") => "application/x-xz",
+        b"zst" if name.ends_with(".tar.zst") => "application/zstd",
+        b"bz2" if name.ends_with(".tar.bz2") => "application/x-bzip2",
+        _ => "application/octet-stream",
+    }
 }
 
 #[derive(Serialize)]
@@ -129,7 +233,7 @@ pub(crate) async fn download(
     .await
     .map_err(|_| DistributionError::Internal)?
     .map_err(|_| DistributionError::DirectoryNotFound)?;
-    let disposition = content_disposition(&id, &folder_name)?;
+    let disposition = content_disposition(&id, &folder_name, ".zip")?;
     let (sender, receiver) = mpsc::channel::<Result<Bytes, io::Error>>(8);
     tokio::task::spawn_blocking(move || {
         let output = ChannelWriter(&sender);
@@ -160,10 +264,14 @@ pub(crate) async fn download(
         .into_response())
 }
 
-fn content_disposition(id: &str, folder_name: &str) -> Result<HeaderValue, DistributionError> {
+fn content_disposition(
+    id: &str,
+    name: &str,
+    suffix: &str,
+) -> Result<HeaderValue, DistributionError> {
     use std::fmt::Write as _;
 
-    let ascii: String = folder_name
+    let ascii: String = name
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
@@ -178,15 +286,15 @@ fn content_disposition(id: &str, folder_name: &str) -> Result<HeaderValue, Distr
     } else {
         &ascii
     };
-    let mut value = format!("attachment; filename=\"{fallback}.zip\"; filename*=UTF-8''");
-    for byte in folder_name.bytes() {
+    let mut value = format!("attachment; filename=\"{fallback}{suffix}\"; filename*=UTF-8''");
+    for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {
             value.push(char::from(byte));
         } else {
             write!(value, "%{byte:02X}").expect("writing to a String cannot fail");
         }
     }
-    value.push_str(".zip");
+    value.push_str(suffix);
     HeaderValue::from_str(&value).map_err(|_| DistributionError::Internal)
 }
 

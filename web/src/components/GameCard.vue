@@ -38,6 +38,9 @@ const detailTo = computed(() => ({
 }))
 
 const compactTags = computed(() => props.game.tags.slice(0, 3))
+const archiveFormat = computed(() => props.game.source_kind === 'archive'
+  ? props.game.archive_format?.toUpperCase()
+  : undefined)
 
 function syncLoaded() {
   if (imgRef.value?.complete && imgRef.value.naturalWidth > 0) {
@@ -84,6 +87,7 @@ watch(imageSrc, (next, prev) => {
           <span v-if="libraryName" class="chip library-badge">{{ libraryName }}</span>
           <span v-if="game.version">{{ game.version }}</span>
           <span>{{ formatSize(game.size_bytes) }}</span>
+          <span v-if="archiveFormat" class="chip archive-badge">{{ archiveFormat }}</span>
           <span v-if="game.category_path.length" class="list-folder" :title="game.category_path.join(' / ')">
             {{ game.category_path.join(' / ') }}
           </span>
@@ -126,7 +130,7 @@ watch(imageSrc, (next, prev) => {
       <div class="card-info">
         <strong class="card-title">{{ game.title }}</strong>
         <span class="muted">
-          {{ game.version ? `${game.version} · ` : '' }}{{ formatSize(game.size_bytes) }}
+          {{ game.version ? `${game.version} · ` : '' }}{{ formatSize(game.size_bytes) }}{{ archiveFormat ? ` · ${archiveFormat}` : '' }}
         </span>
         <span v-if="libraryName" class="chip library-badge">{{ libraryName }}</span>
       </div>
@@ -254,6 +258,16 @@ watch(imageSrc, (next, prev) => {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.archive-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .list-folder {

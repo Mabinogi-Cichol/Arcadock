@@ -25,6 +25,8 @@ export interface Game {
   id: string
   library_id: string
   folder_name: string
+  source_kind?: 'directory' | 'archive' | string
+  archive_format?: string
   title: string
   version: string | null
   size_bytes: number
@@ -44,7 +46,8 @@ export interface GameComponent {
 
 export interface Detail extends Omit<Game, 'tags'> {
   screenshots: ScreenshotAsset[]
-  source_kind: string
+  source_kind: 'directory' | 'archive' | string
+  source_file_name?: string
   sort_title: string
   summary: string | null
   download_url: string
