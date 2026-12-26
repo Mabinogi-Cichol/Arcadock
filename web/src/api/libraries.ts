@@ -33,6 +33,7 @@ export type ScanMode = 'auto' | 'flat' | 'fixed_depth'
 
 export interface ScanConfig {
   mode: ScanMode
+  include_archives?: boolean
   depth?: number
   max_depth?: number
   exclude_patterns?: string[]
@@ -44,6 +45,7 @@ export interface ScanConfig {
 
 export interface ScanPreviewItem {
   relative_path: string
+  source_kind?: 'directory' | 'archive' | string
   folder_name: string
   category_path: string[]
   matched_by: string

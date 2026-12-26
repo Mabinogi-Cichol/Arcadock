@@ -180,7 +180,7 @@ function onKey(event: KeyboardEvent) {
 onMounted(() => {
   document.addEventListener('keydown', onKey)
   document.body.classList.add('drawer-open')
-  loadCandidates()
+  if (props.game.source_kind !== 'archive') loadCandidates()
 })
 
 onUnmounted(() => {
@@ -237,20 +237,25 @@ onUnmounted(() => {
 
           <section class="drawer-section">
             <h3>启动项与 Steam 预配置</h3>
-            <label>
-              自动发现可执行文件
-              <select v-model="selected" @change="choose">
-                <option value="">选择候选文件</option>
-                <option v-for="c in candidates" :key="c.path" :value="c.path">
-                  {{ c.path }}
-                </option>
-              </select>
-            </label>
-            <p v-if="candidateError" class="error small">
-              候选文件加载失败：{{ candidateError }}
-              <button class="text-button" @click="loadCandidates">重试</button>
+            <p v-if="game.source_kind === 'archive'" class="muted small">
+              归档源不支持自动扫描压缩包内文件，可手动填写解压后的启动程序相对路径。
             </p>
-            <button @click="loadCandidates">刷新候选</button>
+            <template v-else>
+              <label>
+                自动发现可执行文件
+                <select v-model="selected" @change="choose">
+                  <option value="">选择候选文件</option>
+                  <option v-for="c in candidates" :key="c.path" :value="c.path">
+                    {{ c.path }}
+                  </option>
+                </select>
+              </label>
+              <p v-if="candidateError" class="error small">
+                候选文件加载失败：{{ candidateError }}
+                <button class="text-button" @click="loadCandidates">重试</button>
+              </p>
+              <button @click="loadCandidates">刷新候选</button>
+            </template>
 
             <label>
               launch.exe
