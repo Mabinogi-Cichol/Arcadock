@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Semaphore};
@@ -321,6 +321,8 @@ impl ScrapeJobManager {
         mode: Option<ScrapeMode>,
         cancelled: watch::Receiver<bool>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let started = Instant::now();
+        let log_id = id.clone();
         self.persist(&id, |db, job| {
             let status = ScrapeJobStatus::Running;
             db.update_job(
@@ -408,6 +410,8 @@ impl ScrapeJobManager {
             Ok(())
         })
         .await??;
+        tracing::debug!(job_id = %log_id, elapsed_ms = started.elapsed().as_millis(),
+            "scrape job summary");
         Ok(())
     }
 
@@ -419,13 +423,20 @@ impl ScrapeJobManager {
         let manager = self.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
             let mut jobs = manager.jobs.lock().expect("scrape jobs poisoned");
+            let lock_wait = started.elapsed();
+            let commit_started = Instant::now();
             let snapshot = &mut jobs
                 .active
                 .get_mut(&id)
                 .expect("active job exists")
                 .snapshot;
-            update(&manager.db, snapshot)
+            let result = update(&manager.db, snapshot);
+            drop(jobs);
+            tracing::debug!(job_id = %id, lock_wait_ms = lock_wait.as_millis(),
+                elapsed_ms = commit_started.elapsed().as_millis(), "scrape job progress commit");
+            result
         })
         .await??;
         Ok(())

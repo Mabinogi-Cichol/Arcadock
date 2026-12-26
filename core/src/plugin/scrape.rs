@@ -18,8 +18,7 @@ impl ScraperManager {
         external_ids: BTreeMap<String, String>,
         require_enabled: bool,
     ) -> Result<(PluginRuntime, PluginContext), String> {
-        let (runtime, ctx) =
-            plugin.invocation(&registry.settings, config, external_ids, require_enabled)?;
+        let (runtime, ctx) = plugin.invocation(registry, config, external_ids, require_enabled)?;
         #[cfg(test)]
         let runtime = {
             let mut runtime = runtime;
@@ -42,7 +41,13 @@ impl ScraperManager {
                     lock
                 })
         };
-        lock.lock_owned().await
+        let start = std::time::Instant::now();
+        let guard = lock.lock_owned().await;
+        tracing::debug!(
+            lock_wait_ms = start.elapsed().as_millis(),
+            "scrape item lock acquired"
+        );
+        guard
     }
 
     pub async fn test_plugin(
@@ -251,6 +256,7 @@ impl ScraperManager {
         plugin_id: Option<&str>,
         mode: Option<ScrapeMode>,
     ) -> Result<AutoScrapeResult, ScrapeError> {
+        let started = std::time::Instant::now();
         let _guard = self.lock_item(item_id).await;
         let mut game = self.game(item_id)?;
         let prebound_ids = game.external_ids.clone();
@@ -286,6 +292,7 @@ impl ScraperManager {
             if queries.is_empty() && explicit.is_none() && game.external_ids.is_empty() {
                 break;
             }
+            let provider_started = std::time::Instant::now();
             let applied = async {
                 let plugin = registry.plugin(id)?;
                 let bound_id = prebound_ids
@@ -348,6 +355,11 @@ impl ScraperManager {
                 Ok::<_, ScrapeError>(Some((request.id, applied)))
             }
             .await;
+            tracing::debug!(
+                source = id,
+                elapsed_ms = provider_started.elapsed().as_millis(),
+                "scrape provider summary"
+            );
             match applied {
                 Ok(Some((matched, applied))) => {
                     result.status = AutoScrapeStatus::Succeeded;
@@ -365,6 +377,8 @@ impl ScraperManager {
             result.status = AutoScrapeStatus::Failed;
         }
 
+        tracing::debug!(elapsed_ms = started.elapsed().as_millis(), status = ?result.status,
+            "scrape item summary");
         Ok(result)
     }
 }

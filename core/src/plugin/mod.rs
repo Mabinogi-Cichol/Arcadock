@@ -30,6 +30,7 @@ pub mod http;
 pub mod jobs;
 pub mod manifest;
 mod matcher;
+mod outbound;
 mod registry;
 pub mod runtime;
 mod scrape;
@@ -96,17 +97,20 @@ pub struct AggregatedSearchResult {
 impl LoadedPlugin {
     fn invocation(
         &self,
-        settings: &PluginSettings,
+        registry: &PluginRegistry,
         config: &ScraperConfig,
         external_ids: BTreeMap<String, String>,
         require_enabled: bool,
     ) -> Result<(PluginRuntime, PluginContext), String> {
-        let entry = settings.effective_plugin(&self.manifest);
+        let entry = registry.settings.effective_plugin(&self.manifest);
         if require_enabled && !entry.enabled {
             return Err(format!("plugin {:?} is disabled", self.manifest.id));
         }
-        let runtime =
-            PluginRuntime::with_script(&self.manifest, self.script.clone(), settings.network())?;
+        let runtime = PluginRuntime::with_script(
+            &self.manifest,
+            self.script.clone(),
+            registry.transport.clone(),
+        )?;
         let languages = config.languages();
         let ctx = PluginContext {
             language: languages[0].clone(),
@@ -187,10 +191,11 @@ impl From<String> for ScrapeError {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct PluginRegistry {
     plugins: BTreeMap<String, Arc<LoadedPlugin>>,
     settings: PluginSettings,
+    transport: Arc<http::HttpTransport>,
     errors: Vec<PluginLoadError>,
 }
 
@@ -236,9 +241,10 @@ impl ScraperManager {
         let Some(plugin) = registry.plugins.get(id) else {
             return Ok(None);
         };
-        let client = http::PluginHttpClient::new(
+        let client = http::PluginHttpClient::with_transport(
+            registry.transport.clone(),
             plugin.manifest.allowed_hosts.clone(),
-            registry.settings.network(),
+            &plugin.manifest.id,
         )?;
         #[cfg(test)]
         let client = {
@@ -262,8 +268,10 @@ impl ScraperManager {
             db,
             library_write_locks,
             registry: Arc::new(RwLock::new(Arc::new(PluginRegistry {
+                transport: Arc::new(http::HttpTransport::new(settings.network().clone())),
                 settings,
-                ..PluginRegistry::default()
+                plugins: BTreeMap::new(),
+                errors: Vec::new(),
             }))),
             mutation: Arc::default(),
             initialized: OnceCell::new(),
@@ -322,7 +330,7 @@ mod tests {
     use http::{HttpOptions, HttpResponse};
     use serde_json::json;
 
-    fn manager_catalog() -> Arc<RwLock<Catalog>> {
+    pub(super) fn manager_catalog() -> Arc<RwLock<Catalog>> {
         Arc::new(RwLock::new(crate::catalog::empty_from_config(
             &[],
             Path::new("."),

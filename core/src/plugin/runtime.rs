@@ -9,8 +9,9 @@ use mlua::{
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-use super::http::{HttpOptions, PluginHttpClient};
+use super::http::{HttpOptions, HttpTransport, PluginHttpClient};
 use super::manifest::{PluginManifest, PluginSettingType};
+#[cfg(test)]
 use super::settings::NetworkSettings;
 use crate::catalog::GameMetadataFields;
 
@@ -129,6 +130,13 @@ pub(super) struct PluginScript {
 }
 
 impl PluginScript {
+    pub(super) fn new(source: String) -> Self {
+        Self {
+            source,
+            bytecode: OnceLock::new(),
+        }
+    }
+
     fn load(&self, lua: &Lua) -> mlua::Result<Function> {
         if let Some(bytecode) = self.bytecode.get() {
             // Only chunks compiled by this host are loaded in binary mode.
@@ -158,6 +166,7 @@ pub struct PluginRuntime {
 }
 
 impl PluginRuntime {
+    #[cfg(test)]
     pub fn new(
         manifest: &PluginManifest,
         script: String,
@@ -165,33 +174,35 @@ impl PluginRuntime {
     ) -> Result<Self, &'static str> {
         Self::with_script(
             manifest,
-            Arc::new(PluginScript {
-                source: script,
-                bytecode: OnceLock::new(),
-            }),
-            network,
+            Arc::new(PluginScript::new(script)),
+            Arc::new(HttpTransport::new(network.clone())),
         )
     }
 
     pub(super) fn with_script(
         manifest: &PluginManifest,
         script: Arc<PluginScript>,
-        network: &NetworkSettings,
+        transport: Arc<HttpTransport>,
     ) -> Result<Self, &'static str> {
+        let proxy_secret = url::Url::parse(&transport.network().proxy_url)
+            .ok()
+            .and_then(|url| url.password().map(str::to_owned))
+            .filter(|password| !password.is_empty());
         Ok(Self {
             plugin_id: manifest.id.clone(),
             script,
-            http: PluginHttpClient::new(manifest.allowed_hosts.clone(), network)?,
+            http: PluginHttpClient::with_transport(
+                transport,
+                manifest.allowed_hosts.clone(),
+                &manifest.id,
+            )?,
             secret_keys: manifest
                 .settings
                 .iter()
                 .filter(|setting| setting.kind == PluginSettingType::Secret)
                 .map(|setting| setting.key.clone())
                 .collect(),
-            proxy_secret: url::Url::parse(&network.proxy_url)
-                .ok()
-                .and_then(|url| url.password().map(str::to_owned))
-                .filter(|password| !password.is_empty()),
+            proxy_secret,
             timeout: HOOK_TIMEOUT,
         })
     }
@@ -205,8 +216,9 @@ impl PluginRuntime {
     }
 
     pub(super) async fn validate_script(&self) -> mlua::Result<()> {
-        let lua = self.sandbox(Default::default())?;
         let deadline = Instant::now() + self.timeout;
+        let http = self.http.for_hook("validate", deadline);
+        let lua = self.sandbox(Default::default(), &http)?;
         let module: Table = tokio::time::timeout(
             self.timeout,
             run_function(&lua, self.script.load(&lua)?, (), deadline),
@@ -228,19 +240,20 @@ impl PluginRuntime {
     }
 
     pub async fn call_test(&self, ctx: &PluginContext) -> mlua::Result<PluginTestResult> {
-        self.call("test", ctx, None::<&()>).await
+        let http = self.http.for_hook("test", Instant::now() + self.timeout);
+        self.call("test", ctx, None::<&()>, &http).await
     }
 
     async fn call_diagnosed<A: Serialize, R: DeserializeOwned + Serialize>(
         &self,
-        hook: &str,
+        hook: &'static str,
         ctx: &PluginContext,
         arg: &A,
     ) -> Result<R, String> {
         let start = Instant::now();
-        self.http.take_error_status();
-        let result = self.call(hook, ctx, Some(arg)).await;
-        let status = self.http.take_error_status();
+        let http = self.http.for_hook(hook, start + self.timeout);
+        let result = self.call(hook, ctx, Some(arg), &http).await;
+        let status = http.error_status();
         result.map_err(|error| {
             let mut error = error.to_string();
             if let Some(password) = &self.proxy_secret {
@@ -271,11 +284,13 @@ impl PluginRuntime {
 
     async fn call<A: Serialize, R: DeserializeOwned + Serialize>(
         &self,
-        hook: &str,
+        hook: &'static str,
         ctx: &PluginContext,
         arg: Option<&A>,
+        http: &PluginHttpClient,
     ) -> mlua::Result<R> {
-        let deadline = Instant::now() + self.timeout;
+        let started = Instant::now();
+        let deadline = http.hook_deadline();
         let mut secrets: Vec<_> = self
             .secret_keys
             .iter()
@@ -285,9 +300,12 @@ impl PluginRuntime {
             .collect();
         secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
         let secrets = std::rc::Rc::new(secrets);
-        let result = tokio::time::timeout(self.timeout, async {
-            let lua = self.sandbox(secrets.clone())?;
-            let module: Table = run_function(&lua, self.script.load(&lua)?, (), deadline).await?;
+        let result = tokio::time::timeout_at(deadline.into(), async {
+            let lua = self.sandbox(secrets.clone(), http)?;
+            let script = self.script.load(&lua)?;
+            tracing::debug!(source = %self.plugin_id, phase = hook,
+                lua_setup_ms = started.elapsed().as_millis(), "plugin Lua setup");
+            let module: Table = run_function(&lua, script, (), deadline).await?;
             let Some(function) = module.raw_get::<Option<Function>>(hook)? else {
                 return Err(mlua::Error::runtime(format!(
                     "plugin does not implement {hook}"
@@ -302,6 +320,8 @@ impl PluginRuntime {
             lua.from_value(result)
         })
         .await;
+        tracing::debug!(source = %self.plugin_id, phase = hook,
+            elapsed_ms = started.elapsed().as_millis(), "plugin hook summary");
         if Instant::now() >= deadline {
             return Err(mlua::Error::runtime(TIMEOUT_MESSAGE));
         }
@@ -319,7 +339,11 @@ impl PluginRuntime {
         }
     }
 
-    fn sandbox(&self, secrets: std::rc::Rc<Vec<String>>) -> mlua::Result<Lua> {
+    fn sandbox(
+        &self,
+        secrets: std::rc::Rc<Vec<String>>,
+        client: &PluginHttpClient,
+    ) -> mlua::Result<Lua> {
         let lua = Lua::new_with(
             StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8 | StdLib::COROUTINE,
             LuaOptions::default(),
@@ -352,7 +376,7 @@ impl PluginRuntime {
         let arcadock = lua.create_table()?;
         let http = lua.create_table()?;
         for (name, method) in [("get", "GET"), ("post", "POST")] {
-            let client = self.http.clone();
+            let client = client.clone();
             http.raw_set(
                 name,
                 lua.create_async_function(move |lua, (url, opts): (String, Option<Table>)| {
@@ -367,7 +391,7 @@ impl PluginRuntime {
                 })?,
             )?;
         }
-        let client = self.http.clone();
+        let client = client.clone();
         http.raw_set(
             "request",
             lua.create_async_function(move |lua, request: Table| {
@@ -540,17 +564,18 @@ async fn lua_request(
     url: &str,
     opts: LuaHttpOptions,
 ) -> mlua::Result<Table> {
-    let budget = opts
-        .options
-        .timeout_secs
-        .filter(|seconds| opts.allow_error && (1..=60).contains(seconds));
-    let request = client.send_request(method, url, opts.options);
+    let budget = opts.options.timeout_secs.filter(|_| opts.allow_error);
     let result = if let Some(seconds) = budget {
-        tokio::time::timeout(Duration::from_secs(seconds), request)
+        client
+            .send_request_bounded(
+                method,
+                url,
+                opts.options,
+                Some(Duration::from_secs(seconds)),
+            )
             .await
-            .unwrap_or(Err("plugin HTTP request timed out"))
     } else {
-        request.await
+        client.send_request(method, url, opts.options).await
     };
     let response = match result {
         Ok(response) => response,
@@ -758,7 +783,8 @@ mod tests {
 
     #[test]
     fn sandbox_encoding_handles_euc_jp_and_raw_bytes() {
-        let lua = runtime("return {}").sandbox(Default::default()).unwrap();
+        let runtime = runtime("return {}");
+        let lua = runtime.sandbox(Default::default(), &runtime.http).unwrap();
         lua.load(
             r#"
 local encoding = arcadock.encoding
@@ -860,7 +886,7 @@ return {
         let second = PluginRuntime::with_script(
             &manifest,
             first.script.clone(),
-            &NetworkSettings::default(),
+            Arc::new(HttpTransport::new(NetworkSettings::default())),
         )
         .unwrap();
 

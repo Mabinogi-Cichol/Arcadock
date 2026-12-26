@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -241,6 +241,7 @@ pub(super) async fn merge_and_write_meta(
             "invalid item or external ID",
         ));
     }
+    let started = Instant::now();
     let data_dir = &scraper.data_dir;
     let target = game_meta_dir(data_dir, item_id);
     let library_id = {
@@ -322,10 +323,14 @@ pub(super) async fn merge_and_write_meta(
     let data_dir = data_dir.clone();
     let item_id = item_id.to_owned();
     let external_id_key = external_id_key.to_owned();
+    let source = http.source();
     tokio::task::spawn_blocking(move || {
+        let wait_started = Instant::now();
         let _guard = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let commit_started = Instant::now();
+        let library_lock_wait = wait_started.elapsed();
         let (mut game, mut errors) = {
             let index = catalog.read().expect("catalog lock poisoned");
             let game = index
@@ -419,6 +424,7 @@ pub(super) async fn merge_and_write_meta(
         let updated_screenshots =
             commit_screenshots(&data_dir, &item_id, pending_screenshots, mode)?;
         catalog::read_game_meta(&mut game, &data_dir, &mut errors);
+        let db_started = Instant::now();
         db.update_game_metadata(
             &library_id,
             &item_id,
@@ -427,11 +433,21 @@ pub(super) async fn merge_and_write_meta(
             &catalog::format_utc(SystemTime::now()),
         )
         .map_err(io::Error::other)?;
-        let game = catalog
-            .write()
-            .expect("catalog lock poisoned")
-            .reload_game_meta(game, errors)
-            .clone();
+        let db_commit = db_started.elapsed();
+        let catalog_wait_started = Instant::now();
+        let mut index = catalog.write().expect("catalog lock poisoned");
+        let catalog_lock_wait = catalog_wait_started.elapsed();
+        let game = index.reload_game_meta(game, errors).clone();
+        drop(index);
+        tracing::debug!(
+            %source,
+            library_lock_wait_ms = library_lock_wait.as_millis(),
+            catalog_lock_wait_ms = catalog_lock_wait.as_millis(),
+            db_commit_ms = db_commit.as_millis(),
+            commit_ms = commit_started.elapsed().as_millis(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "scrape metadata commit summary"
+        );
         Ok(ApplyResult {
             game,
             updated_fields,
