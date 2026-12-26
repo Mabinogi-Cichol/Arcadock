@@ -21,6 +21,6 @@
 | DLsite 刮削源插件（含内嵌 ID 直达与独立截图画廊） | 已完成 | [design.md](scraper-dlsite/design.md) | [progress.md](scraper-dlsite/progress.md) |
 | Getchu.com 刮削源插件（含多编码与防盗链宿主能力） | 已完成 | [design.md](scraper-getchu/design.md) | [progress.md](scraper-getchu/progress.md) |
 | 刮削全链路吞吐量优化（连接池、限流调度、图片流水线与请求合并） | 已完成 | [design.md](scraper-throughput/design.md) | [progress.md](scraper-throughput/progress.md) |
-| 压缩包归档源支持（.zip / .7z / .rar / .tar.* 与 Range 断点续传） | 进行中 | [design.md](archive-source-support/design.md) | [progress.md](archive-source-support/progress.md) |
+| 压缩包归档源支持（.zip / .7z / .rar / .tar.* 与 Range 断点续传） | 已完成 | [design.md](archive-source-support/design.md) | [progress.md](archive-source-support/progress.md) |
 
 功能目录位于 `docs/features/<feature-name>/`（kebab-case），至少包含 `design.md` 和 `progress.md`，额外的调研、修复计划及验收材料也放在所属功能目录内。新增功能时同步更新本索引，具体完成范围与验证证据以各功能的施工记录为准。
