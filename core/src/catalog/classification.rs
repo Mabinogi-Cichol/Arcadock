@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use crate::config::{ScanConfig, ScanMode};
 
@@ -78,7 +79,7 @@ pub(super) fn classify_directory(
     depth: usize,
     contents: &DirectoryContents,
 ) -> DirectoryMatch {
-    use DirectoryMatch::{Category, Game, Ignore};
+    use DirectoryMatch::{Archive, Category, Game, Ignore};
 
     if contents.ignored {
         return Ignore;
@@ -97,15 +98,26 @@ pub(super) fn classify_directory(
         }
         ScanMode::Auto => {}
     }
-    if anchored(&scan.force_game_paths, relative) {
-        return Game("force_game_path".into());
-    }
-    if contents.forced_game {
-        return Game("marker_file".into());
-    }
     let at_max_depth = depth == usize::from(scan.max_depth);
-    if anchored(&scan.force_category_paths, relative) {
-        return if at_max_depth {
+    let force_category = anchored(&scan.force_category_paths, relative);
+    let has_archives = !contents.archives.is_empty();
+    let payloads = || contents.files.iter().filter(|file| is_payload(file));
+    if !force_category || !has_archives {
+        if contents.archives.len() == 1
+            && contents.directories.is_empty()
+            && payloads().next().is_none()
+        {
+            return Archive;
+        }
+        if anchored(&scan.force_game_paths, relative) {
+            return Game("force_game_path".into());
+        }
+        if contents.forced_game {
+            return Game("marker_file".into());
+        }
+    }
+    if force_category {
+        return if at_max_depth && !has_archives {
             Ignore
         } else {
             Category {
@@ -120,7 +132,6 @@ pub(super) fn classify_directory(
         .map(|path| directory_name(path).to_lowercase())
         .collect();
     let has_dir = |name: &str| names.iter().any(|dir| dir == name);
-    let payloads = || contents.files.iter().filter(|file| is_payload(file));
     let engine = if let Some(name) = names
         .iter()
         .find(|name| name.len() > 5 && name.ends_with("_data"))
@@ -198,6 +209,15 @@ pub(super) fn classify_directory(
     }) {
         return Game(format!("file_ext:{ext}"));
     }
+    if has_archives {
+        return if payloads().next().is_some() {
+            Game("archive_with_payload".into())
+        } else {
+            Category {
+                allow_wrapper: false,
+            }
+        };
+    }
     if names.is_empty() {
         return if payloads().next().is_some() {
             Game("leaf_dir".into())
@@ -245,6 +265,138 @@ pub(super) fn component_kind(scan: &ScanConfig, name: &str) -> Option<Option<&'s
 
 pub(super) fn extension(name: &str) -> &str {
     name.rsplit_once('.').map_or("", |(_, ext)| ext)
+}
+
+pub(crate) struct ArchiveName<'a> {
+    stem: &'a str,
+    format: &'static str,
+    numbered: bool,
+    volume: Option<String>,
+}
+
+pub(crate) fn archive_name(name: &str) -> Option<ArchiveName<'_>> {
+    const FORMATS: &[&str] = &[
+        "tar.gz", "tar.xz", "tar.zst", "tar.bz2", "zip", "7z", "rar", "tar", "tgz", "txz", "tzst",
+        "tbz2",
+    ];
+    let lower = name.to_ascii_lowercase();
+    let (base, suffix) = lower.rsplit_once('.')?;
+    let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    let part_rar = base.rsplit_once('.').and_then(|(stem, part)| {
+        let number = part.strip_prefix("part")?;
+        (suffix == "rar" && digits(number)).then_some((stem, number))
+    });
+    let (stem, format, numbered, volume) = if let Some((stem, number)) = part_rar {
+        (stem, "rar", true, Some(number))
+    } else if digits(suffix) {
+        let (stem, format) = base.rsplit_once('.')?;
+        let format = match format {
+            "7z" => "7z",
+            "zip" => "zip",
+            _ => return None,
+        };
+        (stem, format, true, Some(suffix))
+    } else if let Some(number) = suffix
+        .strip_prefix(['r', 'z'])
+        .filter(|number| number.len() == 2 && digits(number))
+    {
+        let format = if suffix.starts_with('r') {
+            "rar"
+        } else {
+            "zip"
+        };
+        (base, format, false, Some(number))
+    } else {
+        let (stem, format) = FORMATS.iter().find_map(|&format| {
+            let stem = lower.strip_suffix(format)?.strip_suffix('.')?;
+            Some((stem, format))
+        })?;
+        (stem, format, false, None)
+    };
+    if stem.is_empty() {
+        return None;
+    }
+    Some(ArchiveName {
+        stem: &name[..stem.len()],
+        format,
+        numbered,
+        volume: volume.map(|number| number.trim_start_matches('0').to_owned()),
+    })
+}
+
+impl ArchiveName<'_> {
+    pub(crate) fn format(&self) -> &'static str {
+        self.format
+    }
+}
+
+pub(super) struct ArchiveGroup {
+    pub(super) name: String,
+    pub(super) files: Vec<PathBuf>,
+    pub(super) is_volume: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ArchiveGroups {
+    groups: BTreeMap<(String, &'static str, bool), Vec<ArchivePart>>,
+}
+
+struct ArchivePart {
+    volume: Option<String>,
+    stem: String,
+    path: PathBuf,
+}
+
+impl ArchiveGroups {
+    pub(super) fn insert(&mut self, archive: ArchiveName<'_>, path: PathBuf) {
+        self.groups
+            // Legacy extensions share a family with the corresponding plain archive.
+            .entry((
+                archive.stem.to_lowercase(),
+                archive.format(),
+                archive.numbered,
+            ))
+            .or_default()
+            .push(ArchivePart {
+                volume: archive.volume,
+                stem: archive.stem.to_owned(),
+                path,
+            });
+    }
+
+    pub(super) fn into_groups(self) -> Vec<ArchiveGroup> {
+        let mut groups = Vec::new();
+        for mut files in self.groups.into_values() {
+            // Compare significant digit counts first to sort even numbers larger than u64.
+            files.sort_unstable_by(|a, b| {
+                a.volume
+                    .as_ref()
+                    .map(String::len)
+                    .cmp(&b.volume.as_ref().map(String::len))
+                    .then_with(|| a.volume.cmp(&b.volume))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            if files
+                .last()
+                .expect("archive group has files")
+                .volume
+                .is_some()
+            {
+                groups.push(ArchiveGroup {
+                    name: files[0].stem.clone(),
+                    files: files.into_iter().map(|file| file.path).collect(),
+                    is_volume: true,
+                });
+            } else {
+                groups.extend(files.into_iter().map(|file| ArchiveGroup {
+                    name: file.stem,
+                    files: vec![file.path],
+                    is_volume: false,
+                }));
+            }
+        }
+        groups
+    }
 }
 
 pub(super) fn is_payload(name: &str) -> bool {
