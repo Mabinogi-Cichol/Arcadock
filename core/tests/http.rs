@@ -411,6 +411,7 @@ async fn r3_filters_games_and_only_exposes_public_fields() {
                     ("/id", json!(fixture.id)),
                     ("/library_id", json!("pc")),
                     ("/folder_name", json!("Moon Folder")),
+                    ("/source_kind", json!("directory")),
                     ("/title", json!("Night Lake")),
                     ("/version", json!("1.0")),
                     ("/size_bytes", json!(0)),
@@ -421,7 +422,7 @@ async fn r3_filters_games_and_only_exposes_public_fields() {
                     ("/assets", json!({"cover_p":fixture.url("/assets/cover_p")})),
                 ],
             );
-            assert_eq!(games[0].as_object().unwrap().len(), 11);
+            assert_eq!(games[0].as_object().unwrap().len(), 12);
         }
     }
     assert_not_found(
@@ -1616,6 +1617,314 @@ async fn categorized_games_and_component_downloads_use_the_scan_index() {
     );
     for name in ["missing", "../other", "base/game.exe", "PATCH"] {
         assert_not_found(admin.get(&format!("{download}?component={name}")).await).await;
+    }
+}
+
+#[tokio::test]
+async fn archive_sources_extend_list_detail_and_scan_preview() {
+    let fixture = archive_source_fixture();
+    let admin = fixture.admin();
+    let list = admin.read(GAMES).await;
+    let games = list["games"].as_array().unwrap();
+    assert_eq!(games.len(), 4);
+    let preview = ok(admin
+        .post(
+            &format!("{ADMIN_LIBRARIES}/scan-preview"),
+            r#"{"paths":["repo"],"scan":{"use_standard_package_layout":true}}"#,
+        )
+        .await)
+    .await;
+    assert_eq!(preview["total_games"], 4);
+    for (path, folder, kind, format, file) in [
+        ("original", "original", "directory", None, None),
+        (
+            "白色相簿2.7z",
+            "白色相簿2",
+            "archive",
+            Some("7z"),
+            Some("白色相簿2.7z"),
+        ),
+        (
+            "Wrapped",
+            "Wrapped",
+            "archive",
+            Some("tar.gz"),
+            Some("Payload.TAR.GZ"),
+        ),
+        ("Game.part1.rar", "Game", "archive", Some("rar"), None),
+    ] {
+        let id = compute_item_id("local", &fixture.temp.path().join("repo").join(path));
+        let item = games.iter().find(|item| item["id"] == id).unwrap();
+        let detail = admin.read(&format!("{GAMES}/{id}")).await;
+        for record in [item, &detail] {
+            assert_eq!(record["source_kind"], kind);
+            assert_eq!(record["folder_name"], folder);
+            assert_eq!(
+                record.get("archive_format"),
+                format.map(Value::from).as_ref()
+            );
+        }
+        assert_eq!(
+            detail.get("source_file_name"),
+            file.map(Value::from).as_ref()
+        );
+        assert!(item.get("source_file_name").is_none());
+        let preview_item = preview["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["relative_path"] == path)
+            .unwrap();
+        assert_eq!(preview_item["source_kind"], kind);
+
+        match path {
+            "original" => {
+                assert_eq!(
+                    detail["components"],
+                    json!([
+                        {"name":"archive","kind":"archive","size_bytes":8,"file_count":1},
+                    ])
+                );
+                let download = admin
+                    .get(&format!("{GAMES}/{id}/download?component=archive"))
+                    .await;
+                assert_archive(&archive_bytes(download).await, &[("data.bin", b"dir data")]);
+            }
+            "Game.part1.rar" => assert_eq!(
+                detail["components"],
+                json!([
+                    {"name":"Game.part1.rar","kind":"volume","size_bytes":16,"file_count":1},
+                    {"name":"Game.part2.rar","kind":"volume","size_bytes":16,"file_count":1},
+                ])
+            ),
+            _ => assert_eq!(detail["components"], json!([])),
+        }
+        if kind == "archive" {
+            let url = format!("/api/v1/admin/games/{id}/executables");
+            assert_eq!(admin.read(&url).await, json!({"executables": []}));
+        }
+    }
+}
+
+const ARCHIVE_SOURCE_BYTES: &[u8] = b"0123456789abcdef";
+
+fn archive_source_fixture() -> AdminFixture {
+    let fixture = AdminFixture::new();
+    fs::write(&fixture.config_path,
+        "[[libraries]]\nid = 'local'\nname = 'Games'\npaths = ['repo']\n[libraries.scan]\nuse_standard_package_layout = true\n",
+    ).unwrap();
+    fs::write(
+        mkdir(&fixture.root, "archive").join("data.bin"),
+        b"dir data",
+    )
+    .unwrap();
+    let repo = fixture.temp.path().join("repo");
+    mkdir(&repo, "Wrapped");
+    for path in ["白色相簿2.7z", "Wrapped/Payload.TAR.GZ", "Game.part1.rar"] {
+        fs::write(repo.join(path), ARCHIVE_SOURCE_BYTES).unwrap();
+    }
+    fs::write(repo.join("Game.part2.rar"), b"second part data").unwrap();
+    fixture
+}
+
+#[tokio::test]
+async fn single_archive_downloads_support_head_range_and_if_range() {
+    let fixture = archive_source_fixture();
+    let router = fixture.router(true, false);
+    for (path, content_type, disposition) in [
+        (
+            "白色相簿2.7z", "application/x-7z-compressed",
+            "attachment; filename=\"____2.7z\"; filename*=UTF-8''%E7%99%BD%E8%89%B2%E7%9B%B8%E7%B0%BF2.7z",
+        ),
+        (
+            "Wrapped", "application/gzip",
+            "attachment; filename=\"Payload.TAR.GZ\"; filename*=UTF-8''Payload.TAR.GZ",
+        ),
+    ] {
+        let id = compute_item_id("local", &fixture.temp.path().join("repo").join(path));
+        let url = format!("{GAMES}/{id}/download");
+        let send = |method: &str, range: Option<&str>, if_range: Option<&str>| {
+            let mut request = Request::builder().method(method).uri(&url).header(header::AUTHORIZATION, TOKEN);
+            if let Some(range) = range {
+                request = request.header(header::RANGE, range);
+            }
+            if let Some(validator) = if_range {
+                request = request.header(header::IF_RANGE, validator);
+            }
+            router.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+        let mut last_modified = String::new();
+        for method in ["HEAD", "GET"] {
+            let response = send(method, None, None).await.unwrap();
+            assert_eq!(response.status(), Status::OK);
+            let headers = response.headers();
+            assert_eq!(headers[header::CONTENT_LENGTH], "16");
+            assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+            assert_eq!(headers[header::CONTENT_TYPE], content_type);
+            assert_eq!(headers[header::CONTENT_DISPOSITION], disposition);
+            assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
+            assert_eq!(headers[header::VARY], "Cookie");
+            let modified = headers[header::LAST_MODIFIED].to_str().unwrap();
+            if method == "HEAD" {
+                last_modified = modified.to_owned();
+                assert!(to_bytes(response.into_body(), 1024).await.unwrap().is_empty());
+            } else {
+                assert_eq!(last_modified, modified);
+                assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap(), ARCHIVE_SOURCE_BYTES);
+            }
+        }
+
+        for validator in [None, Some(last_modified.as_str())] {
+            let response = send("GET", Some("bytes=4-9"), validator).await.unwrap();
+            assert_eq!(response.status(), Status::PARTIAL_CONTENT);
+            assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 4-9/16");
+            assert_eq!(response.headers()[header::CONTENT_LENGTH], "6");
+            assert_eq!(response.headers()[header::ACCEPT_RANGES], "bytes");
+            assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap(), &ARCHIVE_SOURCE_BYTES[4..10]);
+        }
+        let response = send("GET", Some("bytes=99999-"), None).await.unwrap();
+        assert_eq!(response.status(), Status::RANGE_NOT_SATISFIABLE);
+        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes */16");
+        for validator in ["Thu, 01 Jan 1970 00:00:00 GMT", "Fri, 01 Jan 2100 00:00:00 GMT", "\"unknown-etag\""] {
+            let response = send("GET", Some("bytes=4-9"), Some(validator)).await.unwrap();
+            assert_eq!(response.status(), Status::OK, "If-Range: {validator}");
+            assert_eq!(to_bytes(response.into_body(), 1024).await.unwrap(), ARCHIVE_SOURCE_BYTES);
+        }
+
+        let client = Client::new(&router).admin();
+        for component in ["Payload.TAR.GZ", "unknown"] {
+            assert_not_found(client.get(&format!("{url}?component={component}")).await).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn multi_volume_archive_downloads_require_an_exact_component() {
+    let fixture = archive_source_fixture();
+    let router = fixture.router(true, false);
+    let admin = Client::new(&router).admin();
+    let id = compute_item_id("local", &fixture.temp.path().join("repo/Game.part1.rar"));
+    let url = format!("{GAMES}/{id}/download");
+    for query in ["", "?component=", "?component=%20"] {
+        let error = json_body(
+            admin.get(&format!("{url}{query}")).await,
+            Status::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(
+            error["error"]["message"],
+            "multi-volume archive download requires a component parameter"
+        );
+    }
+    for name in ["game.part1.rar", "missing.rar"] {
+        assert_not_found(admin.get(&format!("{url}?component={name}")).await).await;
+    }
+    let volume = format!("{url}?component=Game.part1.rar");
+    let response = admin.get(&volume).await;
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "application/vnd.rar"
+    );
+    assert_eq!(
+        response.headers()[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"Game.part1.rar\"; filename*=UTF-8''Game.part1.rar"
+    );
+    assert_eq!(response.status(), Status::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), 1024).await.unwrap(),
+        ARCHIVE_SOURCE_BYTES
+    );
+    let response = router
+        .oneshot(
+            Request::get(volume)
+                .header(header::AUTHORIZATION, TOKEN)
+                .header(header::RANGE, "bytes=4-9")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), Status::PARTIAL_CONTENT);
+    assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 4-9/16");
+    assert_eq!(response.headers()[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(
+        to_bytes(response.into_body(), 1024).await.unwrap(),
+        &ARCHIVE_SOURCE_BYTES[4..10]
+    );
+}
+
+#[tokio::test]
+async fn archive_downloads_reject_file_and_wrapper_links_after_scan() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    let fixture = archive_source_fixture();
+    let admin = fixture.admin();
+    let outside = mkdir(fixture.temp.path(), "outside");
+    let secret = outside.join("Payload.TAR.GZ");
+    fs::write(&secret, b"outside content").unwrap();
+    let repo = fixture.temp.path().join("repo");
+    for (path, is_file) in [
+        (repo.join("白色相簿2.7z"), true),
+        (repo.join("Wrapped"), false),
+    ] {
+        let id = compute_item_id("local", &path);
+        let url = format!("{GAMES}/{id}/download");
+        let response = admin.get(&url).await;
+        assert_eq!(response.status(), Status::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap(),
+            ARCHIVE_SOURCE_BYTES
+        );
+        fs::rename(&path, path.with_extension("moved")).unwrap();
+        assert_not_found(admin.get(&url).await).await;
+        #[cfg(windows)]
+        if !is_file {
+            let junction = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$ErrorActionPreference = 'Stop'; New-Item -ItemType Junction -Path $env:ARCADOC_TEST_JUNCTION -Target $env:ARCADOC_TEST_TARGET | Out-Null",
+                ])
+                .env("ARCADOC_TEST_JUNCTION", &path)
+                .env("ARCADOC_TEST_TARGET", &outside)
+                .output()
+                .unwrap();
+            assert!(
+                junction.status.success(),
+                "{}",
+                String::from_utf8_lossy(&junction.stderr)
+            );
+            assert_eq!(
+                fs::read(path.join("Payload.TAR.GZ")).unwrap(),
+                b"outside content"
+            );
+            assert_not_found(admin.get(&url).await).await;
+            fs::remove_dir(&path).unwrap();
+        }
+        let link = if is_file {
+            symlink_file(&secret, &path)
+        } else {
+            symlink_dir(&outside, &path)
+        };
+        if let Err(error) = link {
+            if cfg!(windows) && error.raw_os_error() == Some(1314) {
+                eprintln!("skipping symlink assertion requiring Windows privileges: {error}");
+                continue;
+            }
+            panic!("could not create symlink: {error}");
+        }
+        let response = admin.get(&url).await;
+        assert_eq!(response.status(), Status::NOT_FOUND);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains("outside content"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["error"]["message"],
+            "game file not found"
+        );
     }
 }
 

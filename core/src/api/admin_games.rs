@@ -22,7 +22,9 @@ use axum::response::Response;
 use axum::Json;
 use serde_json::{json, Value};
 
-use crate::catalog::{self as game_catalog, AssetSlot, GameRecord, RawMetaFile, MAX_SCREENSHOTS};
+use crate::catalog::{
+    self as game_catalog, AssetSlot, GameRecord, RawMetaFile, SourceKind, MAX_SCREENSHOTS,
+};
 use crate::distribution::{self};
 
 use crate::util::format_utc;
@@ -32,13 +34,15 @@ pub(super) async fn get_executables(
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| GAME_NOT_FOUND)?;
+    let root = {
+        let catalog = state.read_catalog();
+        let game = catalog.get_game(&id).ok_or(GAME_NOT_FOUND)?;
+        if game.source_kind == SourceKind::Archive {
+            return Ok(json_response(json!({"executables": []})));
+        }
+        game.root_path.clone()
+    };
     tokio::task::spawn_blocking(move || {
-        let root = state
-            .read_catalog()
-            .get_game(&id)
-            .ok_or(GAME_NOT_FOUND)?
-            .root_path
-            .clone();
         let executables = distribution::scan_executables(&root).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 DIRECTORY_NOT_FOUND

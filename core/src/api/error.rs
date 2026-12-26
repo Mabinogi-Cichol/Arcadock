@@ -50,6 +50,7 @@ impl From<DistributionError> for ApiError {
         match error {
             DistributionError::AssetNotFound => ASSET_NOT_FOUND,
             DistributionError::DirectoryNotFound => DIRECTORY_NOT_FOUND,
+            DistributionError::FileNotFound => Self::NotFound("game file not found"),
             DistributionError::Internal => Self::Internal,
         }
     }

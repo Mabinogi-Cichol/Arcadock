@@ -3,7 +3,9 @@ use super::{
     middleware::Principal, ApiError, AppState, ASSET_NOT_FOUND,
 };
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::path::Path as FsPath;
 
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Extension, Path, Query, Request, State};
@@ -13,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::catalog::{AssetSlot, GameRecord, LibrarySnapshot};
+use crate::catalog::{archive_name, AssetSlot, GameRecord, LibrarySnapshot, SourceKind};
 use crate::distribution::{self, ZipLimits};
 
 use crate::util::hex_encode;
@@ -156,10 +158,11 @@ pub(super) async fn list_games(
                     })
                 })
                 .map(|game| {
-                    json!({
+                    let mut item = json!({
                         "id": game.id,
                         "library_id": game.library_id,
                         "folder_name": game.folder_name,
+                        "source_kind": game.source_kind,
                         "category_path": game.category_path,
                         "title": game.title,
                         "version": game.version,
@@ -168,7 +171,11 @@ pub(super) async fn list_games(
                         "has_metadata": game.has_metadata,
                         "tags": game.tags,
                         "assets": asset_urls(game),
-                    })
+                    });
+                    if let Some(format) = archive_format(game) {
+                        item["archive_format"] = json!(format);
+                    }
+                    item
                 })
                 .collect();
             Some(json!({"games": games}))
@@ -250,13 +257,21 @@ pub(super) async fn get_game(
 }
 
 pub(super) fn game_details(game: &GameRecord) -> Value {
-    json!({
+    let components: Vec<_> = game
+        .components
+        .iter()
+        .filter(|component| {
+            game.source_kind == SourceKind::Directory
+                || component.kind.as_deref() != Some("archive")
+        })
+        .collect();
+    let mut detail = json!({
         "id": game.id,
         "library_id": game.library_id,
         "folder_name": game.folder_name,
         "source_kind": game.source_kind,
         "category_path": game.category_path,
-        "components": game.components,
+        "components": components,
         "has_metadata": game.has_metadata,
         "title": game.title,
         "sort_title": game.sort_title,
@@ -270,7 +285,40 @@ pub(super) fn game_details(game: &GameRecord) -> Value {
         "external_ids": game.external_ids,
         "assets": asset_urls(game),
         "screenshots": screenshot_urls(game),
-    })
+    });
+    if game.source_kind == SourceKind::Archive {
+        if let Some(format) = archive_format(game) {
+            detail["archive_format"] = json!(format);
+        }
+        if let Some((_, name)) = single_archive_file(game) {
+            detail["source_file_name"] = json!(name);
+        }
+    }
+    detail
+}
+
+fn archive_format(game: &GameRecord) -> Option<&'static str> {
+    if game.source_kind != SourceKind::Archive {
+        return None;
+    }
+    let name = match game.components.first() {
+        Some(component) => Cow::Borrowed(component.name.as_str()),
+        None => game.root_path.file_name()?.to_string_lossy(),
+    };
+    archive_name(&name).map(|archive| archive.format())
+}
+
+fn single_archive_file(game: &GameRecord) -> Option<(&FsPath, Cow<'_, str>)> {
+    match game.components.as_slice() {
+        [] => Some((
+            &game.root_path,
+            game.root_path.file_name()?.to_string_lossy(),
+        )),
+        [component] if component.kind.as_deref() == Some("archive") => {
+            Some((&component.root_path, Cow::Borrowed(&component.name)))
+        }
+        _ => None,
+    }
 }
 
 pub(super) async fn get_library_cover(
@@ -375,51 +423,60 @@ pub(super) async fn download_game(
     Extension(principal): Extension<Principal>,
     path: Result<Path<String>, PathRejection>,
     query: Result<Query<DownloadQuery>, QueryRejection>,
+    request: Request,
 ) -> Result<Response, ApiError> {
     let Query(query) = query.map_err(|_| ApiError::BadRequest("invalid download query"))?;
-    download_with_limits(
-        state,
-        Some(principal),
-        path,
-        query.component,
-        distribution::ZipLimits::STANDARD,
-    )
-    .await
-}
-
-async fn download_with_limits(
-    state: AppState,
-    principal: Option<Principal>,
-    path: Result<Path<String>, PathRejection>,
-    component: Option<String>,
-    limits: ZipLimits,
-) -> Result<Response, ApiError> {
     let Path(id) = path.map_err(|_| GAME_NOT_FOUND)?;
-    let (folder_name, root) = {
+    let component = query.component.as_deref();
+    let named_component = component.filter(|name| !name.trim().is_empty());
+    let component_not_found = ApiError::NotFound("component not found");
+    let (source_kind, download_name, root) = {
         let catalog = state.read_catalog();
         let game = catalog.get_game(&id).ok_or(GAME_NOT_FOUND)?;
-        if let Some(principal) = principal.as_ref() {
-            if !principal.can_access_library(&game.library_id) {
-                return Err(GAME_NOT_FOUND);
-            }
+        if !principal.can_access_library(&game.library_id) {
+            return Err(GAME_NOT_FOUND);
         }
-        if let Some(name) = component.filter(|name| !name.trim().is_empty()) {
+        let (download_name, root) = if game.source_kind == SourceKind::Archive {
+            if let Some((path, name)) = single_archive_file(game) {
+                if component.is_some_and(|name| !name.is_empty()) {
+                    return Err(component_not_found);
+                }
+                (name.into_owned(), path.to_path_buf())
+            } else {
+                let name = named_component.ok_or(ApiError::BadRequest(
+                    "multi-volume archive download requires a component parameter",
+                ))?;
+                let volume = game
+                    .components
+                    .iter()
+                    .find(|volume| volume.kind.as_deref() == Some("volume") && volume.name == name)
+                    .ok_or(component_not_found)?;
+                (volume.name.clone(), volume.root_path.clone())
+            }
+        } else if let Some(name) = named_component {
             let component = game
                 .components
                 .iter()
                 .find(|component| component.name == name)
-                .ok_or(ApiError::NotFound("component not found"))?;
+                .ok_or(component_not_found)?;
             (
                 format!("{}-{}", game.folder_name, component.name),
                 component.root_path.clone(),
             )
         } else {
             (game.folder_name.clone(), game.root_path.clone())
+        };
+        (game.source_kind, download_name, root)
+    };
+    let response = match source_kind {
+        SourceKind::Directory => {
+            distribution::download(id, download_name, root, ZipLimits::STANDARD).await?
+        }
+        SourceKind::Archive => {
+            distribution::download_file(id, root, download_name, request).await?
         }
     };
-    distribution::download(id, folder_name, root, limits)
-        .await
-        .map_err(Into::into)
+    Ok(response)
 }
 
 pub(super) fn library_cover_url(library: &LibrarySnapshot) -> Option<String> {
