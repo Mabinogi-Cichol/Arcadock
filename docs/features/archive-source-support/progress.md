@@ -1,6 +1,6 @@
 # 压缩包归档源支持进度（archive-source-support）
 
-> 当前状态：**进行中（阶段 1 已完成）**
+> 当前状态：**进行中（阶段 1–2 已完成）**
 > 设计文档：[design.md](design.md)
 > 工作分支：`feature/archive-source-support`
 
@@ -12,11 +12,11 @@
   - [x] `core/src/catalog/model.rs`：`SourceKind` 新增 `Archive`，`ScanPreviewItem` 新增 `source_kind`
   - [x] `core/src/config.rs`：`ScanConfig` 新增 `include_archives: bool`（默认 `true`）
   - [x] `core/src/db.rs`：补充 `source_kind` 的 `"archive"` 读写映射（保持 `SCHEMA_VERSION = 2`）
-- [ ] **阶段 2：归档发现、分卷聚合与扫描器**
-  - [ ] `core/src/catalog/classification.rs`：支持单/复合扩展名识别与 5 类分卷组归类
-  - [ ] `core/src/catalog/discovery.rs`：在 `Flat` / `FixedDepth` / `Auto` 与库根目录支持归档发现、包裹式归档目录识别（保留外层 `root_path` 与 `folder_name`），兼容 `exclude_patterns` 与 `include_archives = false`
-  - [ ] `core/src/catalog/scanner.rs`：构建直铺单文件、直铺多卷与包裹式归档（单文件 `kind = "archive"` / 多卷 `kind = "volume"`）的 `GameRecord`
-  - [ ] `core/src/catalog/tests.rs`：同步既有 `ZipTools` 等夹具预期，并补齐归档识别、分卷聚合、包裹式归档、`include_archives = false` 与 `exclude_patterns` 单测
+- [x] **阶段 2：归档发现、分卷聚合与扫描器**
+  - [x] `core/src/catalog/classification.rs`：支持单/复合扩展名识别与 5 类分卷组归类
+  - [x] `core/src/catalog/discovery.rs`：在 `Flat` / `FixedDepth` / `Auto` 与库根目录支持归档发现、包裹式归档目录识别（保留外层 `root_path` 与 `folder_name`），兼容 `exclude_patterns` 与 `include_archives = false`
+  - [x] `core/src/catalog/scanner.rs`：构建直铺单文件、直铺多卷与包裹式归档（单文件 `kind = "archive"` / 多卷 `kind = "volume"`）的 `GameRecord`
+  - [x] `core/src/catalog/tests.rs`：同步既有 `ZipTools` 等夹具预期，并补齐归档识别、分卷聚合、包裹式归档、`include_archives = false` 与 `exclude_patterns` 单测
 - [ ] **阶段 3：归档 Range 断点续传分发与 API 集成**
   - [ ] `core/src/distribution.rs`：新增 `canonical_game_file` 与 `download_file`（基于 `ServeFile` 支持 `GET`/`HEAD`/`Range`）
   - [ ] `core/src/api/{catalog,admin_games,mod}.rs`：单文件归档（含包裹式单文件）与多卷单卷走直传，多卷缺省 `?component=` 返回 `400 Bad Request`；扩展 `GET /games`（含 `archive_format`）、`GET /games/{id}`（过滤包裹式单文件内部槽、返回 `source_file_name`/`archive_format`）与 `scan-preview`；归档 `executables` 返回空列表
@@ -36,3 +36,4 @@
 - **2026-12-27**：创建功能分支 `feature/archive-source-support`，完成需求调研并落盘 `design.md` 与 `progress.md`，更新 `docs/features/README.md` 索引。
 - **2026-12-27**：根据人机交互审阅意见修订 `design.md` 与 `progress.md`：`include_archives` 改为默认开启（`true`）；单目录包单归档升级为包裹式归档（保留外层 `root_path` 与标题，分发直传原文件）；移除多卷二次套娃流式 ZIP 打包（缺省 `?component=` 返回 `400`，前端主按钮改为原生逐卷下载）；补充 `GameCard` 格式标识、扫描预览中文标签及 `GameManageDrawer` 隐藏自动发现控件。等待用户确认后启动阶段 1。
 - **2026-12-27**：完成阶段 1 施工（Codex `gpt-6.1-terra`，`thread_id: 01a2b375-edd2-7011-a72b-df26b7933cf0`）：新增 `SourceKind::Archive`、`ScanPreviewItem.source_kind`、`ScanConfig.include_archives`（默认 `true`）及 SQLite `source_kind = "archive"` 读写映射（保持 `SCHEMA_VERSION = 2`）。通过 `cargo fmt --manifest-path core/Cargo.toml --all -- --check`、`cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings` 与 `config::`（17 项）、`db::`（16 项）、`catalog::`（28 项）单测。
+- **2026-12-27**：完成阶段 2 施工（Codex `gpt-6.2-sol`，`thread_id: 01a2b379-b91e-7863-afca-62eb08c5bac5`）：实现 12 种单/复合归档扩展名识别、5 类分卷自然排序聚合、三种 `ScanMode` 与库根目录归档发现、包裹式归档（保留外层 `root_path` 与 `folder_name`）、4 种归档形态 `GameRecord` 构建与 `inspect_scan()` 适配。通过 `cargo fmt --manifest-path core/Cargo.toml --all -- --check`、`cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings` 与 `cargo test --manifest-path core/Cargo.toml --lib`（161 通过、0 失败；Windows 无符号链接权限时既有 symlink 断言按错误 1314 跳过）。
