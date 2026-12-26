@@ -1,6 +1,96 @@
 use super::*;
 
+pub(super) const VNDB_PAGE_SIZE: usize = 100;
+
+pub(super) struct VndbBatch {
+    registry: Arc<PluginRegistry>,
+    bindings: BTreeMap<String, String>,
+    rows: BTreeMap<String, Value>,
+}
+
+impl VndbBatch {
+    pub(super) async fn fetch(mut self, runtime: PluginRuntime, ctx: PluginContext) -> Self {
+        let ids: Vec<_> = self
+            .bindings
+            .values()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut pending = vec![ids.as_slice()];
+        while let Some(ids) = pending.pop() {
+            match runtime.call_fetch_batch(&ctx, ids).await {
+                Ok(Some(rows)) => self.rows.extend(rows),
+                Ok(None) => break,
+                Err(error)
+                    if ids.len() > 1
+                        && (error.contains("exceeds its size limit")
+                            || error.contains("memory error")) =>
+                {
+                    let (first, second) = ids.split_at(ids.len() / 2);
+                    pending.extend([second, first]);
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "VNDB batch fetch fell back to single requests")
+                }
+            }
+        }
+        self
+    }
+
+    fn row(&self, registry: &Arc<PluginRegistry>, item_id: &str, bound_id: &str) -> Option<&Value> {
+        if Arc::ptr_eq(registry, &self.registry) && self.bindings.get(item_id)?.as_str() == bound_id
+        {
+            return self.rows.get(bound_id);
+        }
+        None
+    }
+}
+
 impl ScraperManager {
+    pub(super) fn plan_vndb_batch(
+        &self,
+        config: &ScraperConfig,
+        items: &[String],
+    ) -> Option<(VndbBatch, PluginRuntime, PluginContext)> {
+        if !config.providers.iter().any(|id| id == "vndb") {
+            return None;
+        }
+        let registry = self.registry();
+        let plugin = registry.plugins.get("vndb")?;
+        // The bundled hook performs a context-independent transport query.
+        if !matches!(plugin.source, PluginSource::Builtin) {
+            return None;
+        }
+        let bindings: BTreeMap<_, _> = {
+            let catalog = self.catalog.read().expect("catalog lock poisoned");
+            items
+                .iter()
+                .filter_map(|item| {
+                    let id = catalog.get_game(item)?.external_ids.get("vndb")?;
+                    let digits = id.strip_prefix('v').unwrap_or(id);
+                    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+                        .then(|| (item.clone(), id.clone()))
+                })
+                .collect()
+        };
+        if bindings.len() < 2 {
+            return None;
+        }
+        let (runtime, ctx) = self
+            .invocation(&registry, plugin, config, BTreeMap::new(), true)
+            .ok()?;
+        Some((
+            VndbBatch {
+                registry,
+                bindings,
+                rows: BTreeMap::new(),
+            },
+            runtime,
+            ctx,
+        ))
+    }
+
     pub(super) fn game(&self, id: &str) -> Result<GameRecord, String> {
         self.catalog
             .read()
@@ -219,7 +309,8 @@ impl ScraperManager {
         let registry = self.registry();
         let plugin = registry.plugin(id)?;
         let (runtime, ctx) = self.invocation(&registry, plugin, config, game.external_ids, true)?;
-        self.apply(item_id, plugin, &runtime, &ctx, request, mode)
+        let payload = runtime.call_fetch(&ctx, request).await?;
+        self.apply(item_id, plugin, &runtime, request, payload, mode)
             .await
             .map_err(|error| error.message)
     }
@@ -229,11 +320,10 @@ impl ScraperManager {
         item_id: &str,
         plugin: &LoadedPlugin,
         runtime: &PluginRuntime,
-        ctx: &PluginContext,
         request: &FetchRequest,
+        mut payload: runtime::ScrapePayload,
         mode: ScrapeMode,
     ) -> Result<ApplyResult, ScrapeError> {
-        let mut payload = runtime.call_fetch(ctx, request).await?;
         payload
             .assets
             .retain(|slot, _| request.want_artwork && request.slots.contains(slot));
@@ -255,6 +345,18 @@ impl ScraperManager {
         config: &ScraperConfig,
         plugin_id: Option<&str>,
         mode: Option<ScrapeMode>,
+    ) -> Result<AutoScrapeResult, ScrapeError> {
+        self.auto_scrape_with_batch(item_id, config, plugin_id, mode, None)
+            .await
+    }
+
+    pub(super) async fn auto_scrape_with_batch(
+        &self,
+        item_id: &str,
+        config: &ScraperConfig,
+        plugin_id: Option<&str>,
+        mode: Option<ScrapeMode>,
+        batch: Option<&VndbBatch>,
     ) -> Result<AutoScrapeResult, ScrapeError> {
         let started = std::time::Instant::now();
         let _guard = self.lock_item(item_id).await;
@@ -309,8 +411,17 @@ impl ScraperManager {
                 } else {
                     external_ids.remove(&plugin.manifest.external_id_key);
                 }
-                let (runtime, ctx) =
+                let (mut runtime, ctx) =
                     self.invocation(&registry, plugin, config, external_ids, true)?;
+                if bound_id.is_none()
+                    && matches!(plugin.source, PluginSource::Builtin)
+                    && matches!(id, "steam" | "dlsite" | "getchu")
+                    && explicit
+                        .as_ref()
+                        .is_some_and(|matched| matched.manifest.id == id)
+                {
+                    runtime.http.enable_search_reuse();
+                }
                 let matched = if let Some(id) = bound_id {
                     id.clone()
                 } else {
@@ -349,8 +460,15 @@ impl ScraperManager {
                 } else {
                     mode
                 };
+                let row = batch
+                    .filter(|_| id == "vndb")
+                    .and_then(|batch| batch.row(&registry, item_id, bound_id?));
+                let payload = match row {
+                    Some(row) => runtime.call_fetch_with_row(&ctx, &request, row).await?,
+                    None => runtime.call_fetch(&ctx, &request).await?,
+                };
                 let applied = self
-                    .apply(item_id, plugin, &runtime, &ctx, &request, mode)
+                    .apply(item_id, plugin, &runtime, &request, payload, mode)
                     .await?;
                 Ok::<_, ScrapeError>(Some((request.id, applied)))
             }

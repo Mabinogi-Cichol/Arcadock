@@ -11,6 +11,7 @@ use crate::db::{Db, DbError, StoredJob, StoredJobItem, JOB_HISTORY_LIMIT};
 
 use crate::util::format_utc;
 
+use super::scrape::{VndbBatch, VNDB_PAGE_SIZE};
 use super::{run_blocking, run_local, AutoScrapeStatus, ScraperManager};
 
 const CONCURRENCY: usize = 8;
@@ -351,7 +352,36 @@ impl ScrapeJobManager {
             let (stop, mut stopped) = watch::channel(false);
             let dispatch = async {
                 let mut cancelled = cancelled.clone();
-                for item_id in item_ids {
+                let mut batch = None;
+                for (index, item_id) in item_ids.iter().cloned().enumerate() {
+                    if index % VNDB_PAGE_SIZE == 0 {
+                        let end = (index + VNDB_PAGE_SIZE).min(item_ids.len());
+                        batch = if let Some((batch, runtime, ctx)) =
+                            scraper.plan_vndb_batch(&config, &item_ids[index..end])
+                        {
+                            let worker = tokio::select! {
+                                biased;
+                                _ = cancelled.wait_for(|requested| *requested) => break,
+                                _ = stopped.wait_for(|failed| *failed) => break,
+                                worker = self.permits.acquire() => worker.expect("scrape semaphore open"),
+                            };
+                            let mut batch_cancelled = cancelled.clone();
+                            let mut batch_stopped = stopped.clone();
+                            let fetched = run_local(move || async move {
+                                tokio::select! {
+                                    biased;
+                                    _ = batch_cancelled.wait_for(|requested| *requested) => None,
+                                    _ = batch_stopped.wait_for(|failed| *failed) => None,
+                                    batch = batch.fetch(runtime, ctx) => Some(Arc::new(batch)),
+                                }
+                            })
+                            .await;
+                            drop(worker);
+                            fetched.ok().flatten()
+                        } else {
+                            None
+                        };
+                    }
                     // One waiter per job in each FIFO, so a large library cannot queue its
                     // entire batch ahead of other libraries.
                     let admission = async {
@@ -379,9 +409,10 @@ impl ScrapeJobManager {
                     let config = config.clone();
                     let cancelled = cancelled.clone();
                     let send = send.clone();
+                    let batch = batch.clone();
                     tokio::spawn(async move {
                         let item = run_local(move || {
-                            scrape_item(scraper, item_id, config, mode, cancelled)
+                            scrape_item(scraper, item_id, config, mode, cancelled, batch)
                         })
                         .await;
                         drop(worker);
@@ -494,6 +525,7 @@ async fn scrape_item(
     config: Arc<ScraperConfig>,
     mode: Option<ScrapeMode>,
     cancelled: watch::Receiver<bool>,
+    batch: Option<Arc<VndbBatch>>,
 ) -> Option<ScrapeJobItem> {
     if *cancelled.borrow() {
         return None;
@@ -507,7 +539,7 @@ async fn scrape_item(
         });
     }
     let (status, warnings) = match scraper
-        .auto_scrape_game(&item_id, &config, None, mode)
+        .auto_scrape_with_batch(&item_id, &config, None, mode, batch.as_deref())
         .await
     {
         Ok(result) => {

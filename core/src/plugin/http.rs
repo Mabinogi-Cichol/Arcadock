@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -29,6 +29,7 @@ pub struct HttpOptions {
     pub timeout_secs: Option<u64>,
 }
 
+#[derive(Clone)]
 pub struct HttpResponse {
     pub status: u16,
     pub headers: HeaderMap,
@@ -88,8 +89,41 @@ pub struct PluginHttpClient {
     allowed_hosts: Arc<[String]>,
     source: Arc<str>,
     hook: Option<Arc<HookRequestContext>>,
+    reuse: Option<Arc<Mutex<SearchResponses>>>,
     #[cfg(test)]
     pub(super) mock: Option<MockTransport>,
+}
+
+type SearchResponses = Vec<(RequestKey, HttpResponse)>;
+
+#[derive(PartialEq)]
+struct RequestKey {
+    method: Method,
+    url: Url,
+    headers: HeaderMap,
+    body: Option<String>,
+}
+
+impl RequestKey {
+    fn new(method: &str, url: &str, options: HttpOptions) -> Result<Self, &'static str> {
+        let method = Method::from_bytes(method.as_bytes()).map_err(|_| "invalid HTTP method")?;
+        let mut url = Url::parse(url).map_err(|_| "invalid request URL")?;
+        let headers = request_headers(options.headers)?;
+        for (key, value) in options.query {
+            let value = match value {
+                serde_json::Value::String(value) => value,
+                serde_json::Value::Number(_) | serde_json::Value::Bool(_) => value.to_string(),
+                _ => return Err("HTTP query values must be strings, numbers or booleans"),
+            };
+            url.query_pairs_mut().append_pair(&key, &value);
+        }
+        Ok(Self {
+            method,
+            url,
+            headers,
+            body: options.body,
+        })
+    }
 }
 
 enum AttemptError {
@@ -169,9 +203,16 @@ impl PluginHttpClient {
             allowed_hosts: allowed_hosts.into(),
             source: source.into(),
             hook: None,
+            reuse: None,
             #[cfg(test)]
             mock: None,
         })
+    }
+
+    pub(super) fn enable_search_reuse(&mut self) {
+        // This client belongs to one item/provider invocation and its immutable
+        // script, settings, languages and transport snapshot.
+        self.reuse = Some(Arc::default());
     }
 
     pub(super) fn source(&self) -> Arc<str> {
@@ -213,8 +254,49 @@ impl PluginHttpClient {
         options: HttpOptions,
         total_budget: Option<Duration>,
     ) -> Result<HttpResponse, &'static str> {
-        self.send_observed(method, url, options, MAX_BODY_BYTES, "http", total_budget)
-            .await
+        let reuse = self
+            .reuse
+            .as_ref()
+            .zip(self.hook.as_ref())
+            .and_then(|(responses, hook)| {
+                if !matches!(hook.phase, "search" | "fetch")
+                    || Instant::now() >= hook.deadline
+                    || options
+                        .timeout_secs
+                        .is_some_and(|seconds| !(1..=60).contains(&seconds))
+                {
+                    return None;
+                }
+                let key = RequestKey::new(method, url, options.clone()).ok()?;
+                self.check_url(&key.url).ok()?;
+                Some((responses, hook.phase, key))
+            });
+        if let Some((responses, "fetch", key)) = &reuse {
+            let responses = responses.lock().unwrap();
+            if let Some((_, response)) = responses.iter().find(|(previous, _)| previous == key) {
+                self.record_status(response.status);
+                return Ok(response.clone());
+            }
+        }
+        let result = self
+            .send_observed(method, url, options, MAX_BODY_BYTES, "http", total_budget)
+            .await;
+        if let (Some((responses, "search", key)), Ok(response)) = (reuse, &result) {
+            if response.status == 200 && !response.body.is_empty() {
+                let mut responses = responses.lock().unwrap();
+                let used: usize = responses
+                    .iter()
+                    .map(|(_, response)| response.body.len())
+                    .sum();
+                if responses.len() < 8
+                    && response.body.len() <= MAX_BODY_BYTES.saturating_sub(used)
+                    && !responses.iter().any(|(previous, _)| *previous == key)
+                {
+                    responses.push((key, response.clone()));
+                }
+            }
+        }
+        result
     }
 
     async fn send_observed(
@@ -356,19 +438,12 @@ impl PluginHttpClient {
         retry_backoff: Option<Duration>,
         stats: &mut NetworkStats,
     ) -> Result<HttpResponse, AttemptError> {
-        let mut method =
-            Method::from_bytes(method.as_bytes()).map_err(|_| "invalid HTTP method")?;
-        let mut url = Url::parse(url).map_err(|_| "invalid request URL")?;
-        let mut headers = request_headers(options.headers)?;
-        for (key, value) in options.query {
-            let value = match value {
-                serde_json::Value::String(value) => value,
-                serde_json::Value::Number(_) | serde_json::Value::Bool(_) => value.to_string(),
-                _ => return Err("HTTP query values must be strings, numbers or booleans".into()),
-            };
-            url.query_pairs_mut().append_pair(&key, &value);
-        }
-        let mut body = options.body;
+        let RequestKey {
+            mut method,
+            mut url,
+            mut headers,
+            mut body,
+        } = RequestKey::new(method, url, options)?;
         for hop in 0..=MAX_REDIRECTS {
             self.check_url(&url)?;
             let origin = self.transport.limits.for_url(&url);
@@ -679,7 +754,6 @@ mod tests {
     use super::*;
 
     use std::net::SocketAddr;
-    use std::sync::Mutex;
 
     use axum::extract::{ConnectInfo, State};
     use axum::response::IntoResponse;
@@ -813,6 +887,80 @@ mod tests {
             phase,
             std::time::Instant::now() + Duration::from_millis(500),
         )
+    }
+
+    #[tokio::test]
+    async fn search_reuse_is_keyed_by_effective_request_and_scoped_to_invocation() {
+        let mut client = client(&Default::default());
+        client.mock = Some(|_, url, _| {
+            Ok(HttpResponse {
+                status: if url.ends_with("/failed") { 404 } else { 200 },
+                body: b"fixture".to_vec(),
+                headers: HeaderMap::new(),
+            })
+        });
+        client.enable_search_reuse();
+        let search = short_hook(&client, "search");
+        let url = "http://example.com/detail";
+        let opts = HttpOptions {
+            headers: BTreeMap::from([("Accept-Language".into(), "en".into())]),
+            query: BTreeMap::from([("id".into(), 42.into())]),
+            body: Some("first".into()),
+            ..Default::default()
+        };
+        search
+            .send_request("POST", url, opts.clone())
+            .await
+            .unwrap();
+        assert_eq!(get(&search, "/failed").await, Ok(404));
+
+        let mut fetch = short_hook(&client, "fetch");
+        fetch.mock = Some(|_, _, _| Err("cache miss"));
+        let mut equivalent = opts.clone();
+        equivalent.headers = BTreeMap::from([("accept-language".into(), "en".into())]);
+        equivalent.query.clear();
+        assert!(fetch
+            .send_request("POST", &format!("{url}?id=42"), equivalent)
+            .await
+            .is_ok());
+        assert_eq!(
+            fetch.send_request("GET", url, opts.clone()).await.err(),
+            Some("cache miss")
+        );
+        assert_eq!(
+            fetch
+                .send_request("POST", "http://example.com/other", opts.clone())
+                .await
+                .err(),
+            Some("cache miss")
+        );
+        let mut changed = opts.clone();
+        changed
+            .headers
+            .insert("Accept-Language".into(), "ja".into());
+        assert_eq!(
+            fetch.send_request("POST", url, changed).await.err(),
+            Some("cache miss")
+        );
+        let mut changed = opts.clone();
+        changed.body = Some("second".into());
+        assert_eq!(
+            fetch.send_request("POST", url, changed).await.err(),
+            Some("cache miss")
+        );
+        assert_eq!(get(&fetch, "/failed").await, Err("cache miss"));
+
+        // A fresh invocation (including after changes to settings or language)
+        // gets independent storage even when the request itself is identical.
+        client.enable_search_reuse();
+        client.mock = fetch.mock;
+        assert_eq!(
+            short_hook(&client, "fetch")
+                .send_request("POST", url, opts)
+                .await
+                .err(),
+            Some("cache miss")
+        );
     }
 
     #[tokio::test]

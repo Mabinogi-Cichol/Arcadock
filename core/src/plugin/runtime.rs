@@ -304,6 +304,37 @@ impl PluginRuntime {
         self.call_diagnosed("fetch", ctx, request).await
     }
 
+    pub(super) async fn call_fetch_batch(
+        &self,
+        ctx: &PluginContext,
+        ids: &[String],
+    ) -> Result<Option<BTreeMap<String, serde_json::Value>>, String> {
+        self.call_diagnosed("fetch_batch", ctx, &ids).await
+    }
+
+    pub(super) async fn call_fetch_with_row(
+        &self,
+        ctx: &PluginContext,
+        request: &FetchRequest,
+        row: &serde_json::Value,
+    ) -> Result<ScrapePayload, String> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            #[serde(flatten)]
+            fetch: &'a FetchRequest,
+            batch_row: &'a serde_json::Value,
+        }
+        self.call_diagnosed(
+            "fetch",
+            ctx,
+            &Request {
+                fetch: request,
+                batch_row: row,
+            },
+        )
+        .await
+    }
+
     pub async fn call_test(&self, ctx: &PluginContext) -> mlua::Result<PluginTestResult> {
         let http = self.http.for_hook("test", Instant::now() + self.timeout);
         self.call("test", ctx, None::<&()>, &http).await
@@ -372,6 +403,9 @@ impl PluginRuntime {
                 lua_setup_ms = started.elapsed().as_millis(), "plugin Lua setup");
             let module: Table = run_function(&lua, script, (), deadline).await?;
             let Some(function) = module.raw_get::<Option<Function>>(hook)? else {
+                if hook == "fetch_batch" {
+                    return lua.from_value(Value::Nil);
+                }
                 return Err(mlua::Error::runtime(format!(
                     "plugin does not implement {hook}"
                 )));
