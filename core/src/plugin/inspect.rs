@@ -76,10 +76,13 @@ pub async fn inspect_scrape(
                         if queries.is_empty() {
                             continue;
                         }
+                        let ctx = ctx
+                            .clone()
+                            .with_source(item.platform.clone(), item.source_kind);
                         match search_best(
                             id,
                             runtime,
-                            ctx,
+                            &ctx,
                             &queries,
                             &item.category_path,
                             &mut candidates,

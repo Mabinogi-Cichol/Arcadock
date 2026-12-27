@@ -1,4 +1,5 @@
 api_version = 1
+supported_platforms = ["pc"]
 id = "getchu"
 name = "Getchu.com"
 version = "1.0.0"

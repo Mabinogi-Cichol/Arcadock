@@ -119,6 +119,8 @@ impl LoadedPlugin {
             languages,
             settings: entry.values,
             external_ids,
+            platform: None,
+            source_kind: None,
         };
         Ok((runtime, ctx))
     }
@@ -596,6 +598,7 @@ mod tests {
                 "DISCIPLINE",
                 "DISCIPLINE",
                 &["Empress".into()],
+                None,
                 &entry.candidate,
             );
             assert!((score - expected).abs() < 1e-9);
@@ -677,6 +680,131 @@ mod tests {
                 assert_eq!(game.summary.as_deref(), Some("Supplemental summary"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn rom_scraping_passes_source_context_and_prefers_matching_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        fs::write(repo.join("0045 - Game (Japan).nsp"), b"rom").unwrap();
+        let data = dir.path().join("data");
+        let external = data.join("plugins/fixture");
+        fs::create_dir_all(&external).unwrap();
+        fs::write(
+            external.join("plugin.toml"),
+            manifest::tests::MANIFEST
+                .replace("id = \"steam\"", "id = \"fixture\"")
+                .replace(
+                    "external_id_key = \"steam\"",
+                    "external_id_key = \"fixture\"",
+                )
+                .replace(
+                    "allowed_hosts",
+                    "supported_platforms = [\"Switch\"]\nallowed_hosts",
+                ),
+        )
+        .unwrap();
+        fs::write(
+            external.join("main.lua"),
+            r#"local function assert_rom(ctx)
+                assert(ctx.platform == "switch" and ctx.source_kind == "rom")
+            end
+            return {
+                test = function(ctx)
+                    assert(ctx.platform == nil and ctx.source_kind == nil)
+                    return {ok = true, message = "ok"}
+                end,
+                search = function(ctx, query)
+                    assert_rom(ctx)
+                    assert(query == "Game")
+                    return {
+                        {id = "1", title = "Game", platforms = {"ps2"}},
+                        {id = "2", title = "Game", platforms = {"SWITCH"}},
+                    }
+                end,
+                fetch = function(ctx, req)
+                    assert_rom(ctx)
+                    assert(req.id == "2")
+                    return {external_id = req.id, metadata = {title = "Game"}}
+                end,
+            }"#,
+        )
+        .unwrap();
+        let library = LibraryConfig {
+            id: "rom".into(),
+            name: "ROM".into(),
+            slug: None,
+            content_type: crate::config::LibraryContentType::Rom,
+            platform: Some("switch".into()),
+            paths: vec![repo],
+            scan: Default::default(),
+            scraper: ScraperConfig {
+                providers: vec!["fixture".into()],
+                ..Default::default()
+            },
+        };
+        let catalog = crate::catalog::scan(std::slice::from_ref(&library), &data);
+        assert_eq!(catalog.games.len(), 1);
+        let id = catalog.games[0].id.clone();
+        let manager = ScraperManager::load(data.clone(), Arc::new(RwLock::new(catalog)))
+            .await
+            .unwrap();
+        manager.seed_test_library(&library);
+        let capabilities = manager.plugin_capabilities();
+        for (plugin, platforms) in [
+            ("fixture", json!(["switch"])),
+            ("steam", json!([])),
+            ("vndb", json!(["pc"])),
+            ("dlsite", json!(["pc"])),
+            ("getchu", json!(["pc"])),
+        ] {
+            let capability = capabilities
+                .iter()
+                .find(|entry| entry["id"] == plugin)
+                .unwrap();
+            assert_eq!(capability["supported_platforms"], platforms, "{plugin}");
+        }
+        let config = &library.scraper;
+        assert!(manager.test_plugin("fixture", config).await.unwrap().ok);
+        let single = manager
+            .search_game(&id, "fixture", config, Some("Game"))
+            .await
+            .unwrap();
+        assert_eq!(single.candidates.len(), 2);
+        let all = manager
+            .search_game_all(&id, config, Some("Game"))
+            .await
+            .unwrap();
+        assert!(all.errors.is_empty());
+        assert_eq!(all.candidates[0].candidate.id, "2");
+
+        let report = inspect_scrape(&data, &library, 1, true).await.unwrap();
+        let item = &report["items"][0];
+        assert_eq!(item["status"], "matched", "{item}");
+        assert_eq!(item["match"]["external_id"], "2");
+        let result = manager
+            .auto_scrape_game(&id, config, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.status,
+            AutoScrapeStatus::Succeeded,
+            "{:?}",
+            result.warnings
+        );
+        assert_eq!(result.applied[0].1, "2");
+
+        manager
+            .apply_game(
+                &id,
+                "fixture",
+                config,
+                &FetchRequest::scrape("2".into(), false),
+                ScrapeMode::ReplaceAll,
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

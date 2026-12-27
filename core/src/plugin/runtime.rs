@@ -84,7 +84,7 @@ where
         .await
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct PluginContext {
     pub language: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -94,12 +94,30 @@ pub struct PluginContext {
     pub settings: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub external_ids: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<crate::catalog::SourceKind>,
+}
+
+impl PluginContext {
+    pub(super) fn with_source(
+        mut self,
+        platform: Option<String>,
+        source_kind: crate::catalog::SourceKind,
+    ) -> Self {
+        self.platform = platform;
+        self.source_kind = Some(source_kind);
+        self
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct SearchCandidate {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
