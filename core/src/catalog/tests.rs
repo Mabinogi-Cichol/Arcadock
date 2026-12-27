@@ -2056,3 +2056,55 @@ fn rom_scan_modes_and_archive_switch() {
         assert_eq!(paths, expected);
     }
 }
+
+#[test]
+fn rom_single_game_platform_directories_stay_categories_and_keep_nested_wrappers() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let data = tempfile::tempdir().unwrap();
+    write_fixture(
+        root,
+        "PS1/Final Fantasy VII (USA) (Disc 1).cue",
+        b"FILE \"FF7_D1.bin\" BINARY\r\n  TRACK 01 MODE2/2352 INDEX 01 00:00:00\r\n",
+    );
+    write_fixture(root, "PS1/FF7_D1.bin", b"d1");
+    write_fixture(
+        root,
+        "PS1/Final Fantasy VII (USA) (Disc 2).cue",
+        b"FILE \"FF7_D2.bin\" BINARY\r\n  TRACK 01 MODE2/2352 INDEX 01 00:00:00\r\n",
+    );
+    write_fixture(root, "PS1/FF7_D2.bin", b"d2");
+    write_fixture(root, "GBA/Minish Cap (USA).gba", b"gba");
+    write_fixture(root, "PS2/Genesis/disc.iso", b"iso");
+
+    let config = rom_library(root);
+    let catalog = scan(&[config], data.path());
+    assert_eq!(catalog.games.len(), 3);
+
+    let ps1 = catalog
+        .games
+        .iter()
+        .find(|game| game.platform.as_deref() == Some("psx"))
+        .unwrap();
+    assert_eq!(ps1.category_path, ["PS1"]);
+    assert_eq!(ps1.folder_name, "Final Fantasy VII (USA)");
+    assert_eq!(ps1.source_kind, SourceKind::Rom);
+
+    let gba = catalog
+        .games
+        .iter()
+        .find(|game| game.platform.as_deref() == Some("gba"))
+        .unwrap();
+    assert_eq!(gba.category_path, ["GBA"]);
+    assert_eq!(gba.folder_name, "Minish Cap (USA)");
+    assert_eq!(gba.source_kind, SourceKind::Rom);
+
+    let ps2 = catalog
+        .games
+        .iter()
+        .find(|game| game.platform.as_deref() == Some("ps2"))
+        .unwrap();
+    assert_eq!(ps2.category_path, ["PS2"]);
+    assert_eq!(ps2.folder_name, "Genesis");
+    assert_eq!(ps2.source_kind, SourceKind::Rom);
+}

@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{LibraryContentType, ScanConfig, ScanMode};
 
-use super::{archive_name, classification::*, model::*, paths::*, rom, scanner::*};
+use super::{
+    archive_name, classification::*, model::*, paths::*, platform::infer_platform_from_dir, rom,
+    scanner::*,
+};
 
 pub(super) struct DiscoveredGame {
     pub(super) id: String,
@@ -328,8 +331,15 @@ impl Discovery<'_> {
         let platform = self
             .library_platform
             .or_else(|| rom::directory_platform(category, source));
-        let force_category = self.scan.mode == ScanMode::Auto
-            && anchored(&self.scan.force_category_paths, &relative);
+        let explicit_game =
+            contents.forced_game || anchored(&self.scan.force_game_paths, &relative);
+        let platform_category = self.scan.mode == ScanMode::Auto
+            && !explicit_game
+            && infer_platform_from_dir(&folder_name)
+                .is_some_and(|dir_platform| platform.is_none() || platform == Some(dir_platform));
+        let force_category = (self.scan.mode == ScanMode::Auto
+            && anchored(&self.scan.force_category_paths, &relative))
+            || platform_category;
         let has_subdir = |name: &str| {
             contents
                 .directories
@@ -374,7 +384,10 @@ impl Discovery<'_> {
                 self.emit_game(
                     ScanPreviewItem {
                         source_kind: SourceKind::Directory,
-                        platform: platform.or(ps3.then_some("ps3")).map(str::to_owned),
+                        platform: platform
+                            .or(ps3.then_some("ps3"))
+                            .or(unpacked_wiiu.then_some("wiiu"))
+                            .map(str::to_owned),
                         root_path: path.to_path_buf(),
                         relative_path,
                         folder_name,
