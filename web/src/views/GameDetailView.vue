@@ -25,6 +25,8 @@ const scraping = ref(false)
 const tagsExpanded = ref(false)
 const screenshotIndex = ref<number | null>(null)
 const downloadingVolumes = ref(false)
+const triggeredVolumes = ref(new Set<string>())
+const showDownloadHelp = ref(false)
 const archiveFormat = computed(() => game.value?.archive_format?.toUpperCase())
 const volumeComponents = computed(() => game.value?.source_kind === 'archive'
   ? game.value.components.filter(component => component.kind === 'volume')
@@ -70,7 +72,9 @@ async function copySteamField(value: string) {
 async function downloadVolumes(downloadUrl: string) {
   if (downloadingVolumes.value) return
   const volumes = volumeComponents.value
+  const triggered = triggeredVolumes.value
   downloadingVolumes.value = true
+  showDownloadHelp.value = true
   const link = document.createElement('a')
   link.hidden = true
   link.download = ''
@@ -80,11 +84,28 @@ async function downloadVolumes(downloadUrl: string) {
       if (index > 0) await new Promise(resolve => setTimeout(resolve, 275))
       link.href = api.downloadUrl(downloadUrl, volume.name)
       link.click()
+      triggered.add(volume.name)
     }
   } finally {
     link.remove()
     downloadingVolumes.value = false
   }
+}
+
+async function copyVolumeLinks(downloadUrl: string) {
+  const links = volumeComponents.value.map(volume =>
+    new URL(api.downloadUrl(downloadUrl, volume.name), document.baseURI).href)
+  try {
+    await copyText(links.join('\n'))
+    toast('已复制全部分卷直链')
+  } catch (e) {
+    toast(errorMessage(e))
+  }
+}
+
+function componentDownloadLabel(component: Detail['components'][number]) {
+  if (component.kind !== 'volume') return '仅下载此项'
+  return triggeredVolumes.value.has(component.name) ? '重新下载' : '下载此卷'
 }
 
 function moveScreenshot(step: number) {
@@ -110,6 +131,8 @@ watch(gameId, () => {
   scraping.value = false
   tagsExpanded.value = false
   screenshotIndex.value = null
+  triggeredVolumes.value = new Set()
+  showDownloadHelp.value = false
 })
 const hint = ref(false)
 const logoFailed = ref(false)
@@ -281,7 +304,7 @@ function goBack(event: MouseEvent) {
               :alt="game.title"
               @error="logoFailed = true"
             >
-            <h1 v-else>{{ game.title }}</h1>
+            <h1 v-else :title="game.title">{{ game.title }}</h1>
 
             <nav v-if="game.category_path.length" class="category-breadcrumb small" aria-label="目录分类路径">
               <RouterLink :to="pathForLibrary(game.library_id)">{{ libraryName }}</RouterLink>
@@ -337,6 +360,9 @@ function goBack(event: MouseEvent) {
                 <template v-if="game.source_kind === 'archive'">下载归档{{ archiveFormat ? ` (${archiveFormat})` : '' }}</template>
                 <template v-else>下载游戏 (ZIP)</template>
               </a>
+              <button v-if="volumeComponents.length" type="button" @click="copyVolumeLinks(game.download_url)">
+                <FluentIcon name="copy" /> 复制全部分卷直链
+              </button>
               <button type="button" class="button steam-coming-soon" :aria-expanded="hint" @click="hint = !hint">
                 <FluentIcon name="gamepad" /> 一键安装至 Steam <span class="chip small" aria-hidden="true">即将推出</span>
               </button>
@@ -347,6 +373,10 @@ function goBack(event: MouseEvent) {
                 <FluentIcon name="more" /> 预配置与素材管理
               </button>
             </div>
+
+            <p v-if="showDownloadHelp" class="hint" role="status">
+              若浏览器拦截了后续分卷，请点击地址栏旁的下载拦截图标，允许此站点下载多个文件，再点相应分卷的「重新下载」。
+            </p>
 
             <Transition name="fade-slide">
               <div v-if="hint" class="hint">
@@ -397,14 +427,17 @@ function goBack(event: MouseEvent) {
               <span class="muted small">
                 <template v-if="component.kind !== 'volume'">{{ formatNumber(component.file_count) }} 个文件 · </template>{{ formatSize(component.size_bytes) }}
               </span>
+              <span v-if="component.kind === 'volume' && triggeredVolumes.has(component.name)" class="chip success">已触发</span>
             </div>
             <a
               :href="api.downloadUrl(game.download_url, component.name)"
-              :aria-label="`${component.kind === 'volume' ? '下载此卷' : '仅下载此项'}：${component.name}`"
+              :aria-label="`${componentDownloadLabel(component)}：${component.name}`"
               download
               class="button"
+              @click="component.kind === 'volume' && triggeredVolumes.add(component.name)"
             >
-              <FluentIcon name="download" /> {{ component.kind === 'volume' ? '下载此卷' : '仅下载此项' }}
+              <FluentIcon name="download" />
+              {{ componentDownloadLabel(component) }}
             </a>
           </li>
         </ul>
@@ -492,6 +525,10 @@ function goBack(event: MouseEvent) {
   padding-bottom: 8px;
 }
 .detail-copy h1 {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
   min-width: 0;
   overflow-wrap: anywhere;
   font-size: 42px;

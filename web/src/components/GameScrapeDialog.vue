@@ -26,6 +26,31 @@ const result = ref<ScrapeApplyResult | ScrapeAutoResult | null>(null)
 const busy = ref<'load' | 'search' | 'apply' | 'auto' | null>('load')
 const error = ref('')
 const autoLabels = { succeeded: '匹配成功', unmatched: '未匹配', failed: '刮削失败' }
+const resultLabels: Record<string, string> = {
+  title: '标题',
+  sort_title: '排序标题',
+  original_title: '原始标题',
+  summary: '简介',
+  version: '版本',
+  release_date: '发行日期',
+  developers: '开发商',
+  publishers: '发行商',
+  'steam.tags': '标签',
+  external_ids: '外部 ID',
+  cover_p: '竖版海报',
+  cover_wide: '横版封面',
+  hero: '顶部英雄图',
+  logo: '透明徽标',
+  icon: '图标',
+  screenshots: '预览图',
+}
+
+function resultLabel(text: string) {
+  return text.replace(/\b(?:external_ids(?:\.[\w-]+)?|steam\.tags|\w+)\b/g, key => {
+    if (key.startsWith('external_ids.')) return `外部 ID（${pluginName(key.slice('external_ids.'.length))}）`
+    return Object.hasOwn(resultLabels, key) ? resultLabels[key] : key
+  })
+}
 
 const sources = computed(() => {
   const counts = new Map<string, { name: string; count: number }>()
@@ -74,7 +99,7 @@ onMounted(async () => {
   } finally {
     busy.value = null
   }
-  if (!error.value && mounted) await search()
+  if (!error.value && mounted) await search(true)
 })
 
 function close() {
@@ -82,7 +107,7 @@ function close() {
   emit('close')
 }
 
-async function search() {
+async function search(initial = false) {
   if (busy.value) return
   searchResult.value = null
   sourceFilter.value = ''
@@ -95,6 +120,7 @@ async function search() {
     searchResult.value = await api.scrapeSearch(props.game.id, {
       query: query.value.trim() || undefined,
     })
+    if (initial && !query.value.trim()) query.value = searchResult.value.query
   } catch {
     error.value = '搜索失败，请检查插件配置与网络连接。'
   } finally {
@@ -115,6 +141,10 @@ async function apply(candidate?: ScrapeCandidate) {
     if (next.game) {
       emit('applied', next.game)
       void refreshCatalog().catch(() => toast('刮削结果已保存，游戏库摘要刷新失败。'))
+      if (!next.warnings.length && (!('status' in next) || next.status === 'succeeded')) {
+        toast('刮削结果已保存')
+        emit('close')
+      }
     }
   } catch {
     error.value = '刮削失败，请检查插件配置与网络连接。'
@@ -132,14 +162,14 @@ async function apply(candidate?: ScrapeCandidate) {
         <h2>在线刮削</h2>
         <p class="muted small">{{ game.title }}</p>
       </div>
-      <button class="icon-button" type="button" aria-label="关闭" autofocus :disabled="busy === 'apply' || busy === 'auto'" @click="close">
+      <button class="icon-button" type="button" aria-label="关闭" :disabled="busy === 'apply' || busy === 'auto'" @click="close">
         <FluentIcon name="close" />
       </button>
     </header>
 
-    <div v-if="plugins.length" class="scrape-controls">
-      <form class="scrape-form" role="search" @submit.prevent="search">
-        <input v-model="query" type="search" aria-label="搜索词" :disabled="!!busy" placeholder="游戏名或插件支持的外部 ID">
+    <div v-if="busy === 'load' || plugins.length" class="scrape-controls">
+      <form class="scrape-form" role="search" @submit.prevent="search()">
+        <input v-model="query" type="search" aria-label="搜索词" autofocus :readonly="!!busy" placeholder="游戏名或插件支持的外部 ID">
         <button type="submit" :disabled="!!busy">
           <FluentIcon name="search" /> {{ busy === 'search' ? '正在搜索…' : '搜索' }}
         </button>
@@ -172,11 +202,11 @@ async function apply(candidate?: ScrapeCandidate) {
         <template v-else>
           <strong>已更新 {{ result.updated_fields.length }} 个字段和 {{ result.updated_assets.length }} 张艺术图</strong>
           <div v-if="result.updated_screenshots">已更新 {{ result.updated_screenshots }} 张预览图</div>
-          <div v-if="result.updated_fields.length">字段 {{ result.updated_fields.join('、') }}</div>
-          <div v-if="result.updated_assets.length">艺术图 {{ result.updated_assets.join('、') }}</div>
+          <div v-if="result.updated_fields.length">字段 {{ result.updated_fields.map(resultLabel).join('、') }}</div>
+          <div v-if="result.updated_assets.length">艺术图 {{ result.updated_assets.map(resultLabel).join('、') }}</div>
         </template>
         <ul v-if="result.warnings.length">
-          <li v-for="(warning, index) in result.warnings" :key="index">{{ warning }}</li>
+          <li v-for="(warning, index) in result.warnings" :key="index">{{ resultLabel(warning) }}</li>
         </ul>
       </div>
       <template v-if="searchResult">

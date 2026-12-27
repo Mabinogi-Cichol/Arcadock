@@ -193,12 +193,14 @@ function togglePaths(id: string) {
                 </span>
               </button>
 
-              <template v-if="canWriteConfig && libraries.length > 1">
+              <template v-if="canWriteConfig">
                 <div class="dropdown-divider"></div>
                 <button
                   type="button"
                   class="dropdown-item dropdown-item-danger"
                   role="menuitem"
+                  :disabled="libraries.length === 1"
+                  :title="libraries.length === 1 ? '至少需保留一个游戏库，无法删除最后一个游戏库' : undefined"
                   @click="act('delete', lib)"
                 >
                   <span class="dropdown-item-label">

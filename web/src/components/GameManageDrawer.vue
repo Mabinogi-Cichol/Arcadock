@@ -21,8 +21,7 @@ const slots: { key: Slot; size: string }[] = [
   { key: 'icon', size: '图标' },
 ]
 
-function initial(): Meta {
-  const g = props.game
+function initial(g = props.game): Meta {
   return {
     title: g.has_metadata ? g.title : '',
     sort_title: g.sort_title,
@@ -47,6 +46,10 @@ const candidateError = ref('')
 const deleteSlot = ref<Slot | null>(null)
 const visible = ref(true)
 const scraping = ref(false)
+const savedForm = computed(() => JSON.stringify(initial()))
+const isDirty = computed(() => JSON.stringify(form.value) !== savedForm.value
+  || tags.value !== props.game.steam.tags.join(', ')
+  || JSON.stringify(env.value.map(({ key, value }) => [key, value])) !== JSON.stringify(Object.entries(props.game.steam.proton.env)))
 
 const proton = computed(() => ({
   ...form.value.steam.proton,
@@ -61,10 +64,10 @@ const metaPath = computed(() =>
     : `<data_dir>/meta/${props.game.id}/`
 )
 
-function reset() {
-  form.value = initial()
-  tags.value = props.game.steam.tags.join(', ')
-  env.value = Object.entries(props.game.steam.proton.env).map(([key, value]) => ({ key, value }))
+function reset(game = props.game) {
+  form.value = initial(game)
+  tags.value = game.steam.tags.join(', ')
+  env.value = Object.entries(game.steam.proton.env).map(([key, value]) => ({ key, value }))
   selected.value = ''
 }
 
@@ -78,7 +81,7 @@ async function loadCandidates() {
   }
 }
 
-watch(() => props.game, reset)
+watch(savedForm, () => reset())
 
 function choose() {
   const choice = candidates.value.find(c => c.path === selected.value)
@@ -113,6 +116,7 @@ async function save() {
       },
     }
     const updatedGame = await api.saveMeta(props.game.id, meta)
+    reset(updatedGame)
     emit('updated', updatedGame)
     await refreshCatalog()
     toast('配置已保存')
@@ -173,8 +177,12 @@ function close() {
   visible.value = false
 }
 
+function dismiss() {
+  if (visible.value && (!isDirty.value || window.confirm('放弃未保存的修改？'))) close()
+}
+
 function onKey(event: KeyboardEvent) {
-  if (event.key === 'Escape' && !scraping.value) close()
+  if (event.key === 'Escape' && !event.repeat && !scraping.value) dismiss()
 }
 
 onMounted(() => {
@@ -191,7 +199,7 @@ onUnmounted(() => {
 
 <template>
   <Transition name="drawer" :duration="{ enter: 320, leave: 240 }" appear @after-leave="emit('close')">
-    <div v-if="visible" class="drawer-overlay" @click.self="close">
+    <div v-if="visible" class="drawer-overlay" @click.self="dismiss">
       <aside class="drawer" role="dialog" aria-modal="true" aria-label="预配置与素材管理">
         <header class="drawer-header">
           <div>
@@ -301,11 +309,6 @@ onUnmounted(() => {
               </button>
             </div>
             <pre>{{ preview || '暂无启动参数' }}</pre>
-
-            <div class="actions end">
-              <button @click="reset">重置修改</button>
-              <button class="primary" :disabled="busy" @click="save">保存配置</button>
-            </div>
           </section>
 
           <section class="drawer-section">
@@ -388,6 +391,11 @@ onUnmounted(() => {
             </div>
           </details>
         </div>
+        <footer class="drawer-footer actions end">
+          <button type="button" @click="close">取消</button>
+          <button type="button" @click="reset()">重置修改</button>
+          <button type="button" class="primary" :disabled="busy" @click="save">保存配置</button>
+        </footer>
       </aside>
     </div>
   </Transition>
@@ -415,12 +423,12 @@ onUnmounted(() => {
 .drawer {
   width: min(580px,100%);
   height: 100%;
-  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 .drawer-header {
-  position: sticky;
-  top: 0;
-  z-index: 1;
+  flex: none;
   display: flex;
   justify-content: space-between;
   align-items: start;
@@ -430,8 +438,28 @@ onUnmounted(() => {
 .drawer-header h2 {
   margin: 0 0 5px;
 }
+.drawer-header > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.drawer-header .muted {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
 .drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 24px;
+}
+.drawer-footer {
+  flex: none;
+  padding: 16px 24px;
+  border-top: 1px solid var(--line);
+  background: var(--acrylic-fallback);
 }
 .drawer-body>label, .drawer-section>label {
   margin-bottom: 15px;
