@@ -1,6 +1,6 @@
 # 多平台游戏 ROM 托管（multi-platform-rom-hosting）设计方案
 
-> 状态：**待实现**
+> 状态：**已完成**
 > 分支：`feature/multi-platform-rom-hosting`
 > 关联进度：[progress.md](progress.md)
 > 前置复用底座：[archive-source-support](../archive-source-support/design.md)、[scraper-plugins](../scraper-plugins/design.md)、[scraper-unified-matching](../scraper-unified-matching/design.md)
