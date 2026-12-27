@@ -379,6 +379,13 @@ function togglePaths(id: string) {
   height: 14px;
 }
 
+@media (any-pointer: coarse) {
+  .paths-toggle-btn {
+    min-width: 36px;
+    min-height: 36px;
+  }
+}
+
 .library-card-meta {
   margin: 0;
   display: flex;

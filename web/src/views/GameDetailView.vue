@@ -208,6 +208,17 @@ watch(
   { immediate: true }
 )
 
+function closeDrawer() {
+  drawer.value = false
+  const { manage, ...query } = route.query
+  if (manage !== '1') return
+  const target = { path: route.path, query, hash: route.hash }
+  void router.replace({
+    ...target,
+    state: { ...window.history.state, current: router.resolve(target).fullPath, replaced: true },
+  })
+}
+
 function updated(next: Detail) {
   game.value = next
   stamp.value = Date.now()
@@ -470,7 +481,7 @@ function goBack(event: MouseEvent) {
         v-if="isAdmin && drawer"
         :game="game"
         :stamp="stamp"
-        @close="drawer = false"
+        @close="closeDrawer"
         @updated="updated"
       />
     </template>

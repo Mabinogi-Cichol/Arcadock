@@ -733,6 +733,12 @@ async function save(event: SubmitEvent) {
 .scraper-providers { padding: 0; margin: 0; list-style: none; }
 .scraper-providers li { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .scraper-providers .actions { margin-top: 0; flex-wrap: nowrap; }
+@media (any-pointer: coarse) {
+  .scraper-providers .icon-button {
+    width: 36px;
+    height: 36px;
+  }
+}
 .scraper-check { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
 .scraper-check input { width: auto; margin: 0; }
 

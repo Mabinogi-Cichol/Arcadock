@@ -532,7 +532,7 @@ onUnmounted(() => {
   opacity: 1;
 }
 
-@media (hover: none) {
+@media (any-pointer: coarse) {
   .home-card-menu {
     opacity: 1;
   }
@@ -642,6 +642,10 @@ onUnmounted(() => {
   opacity: 1;
 }
 
+@media (any-pointer: coarse) {
+  .shelf-arrow { opacity: 1; }
+}
+
 .home-shelf-skeleton {
   display: grid;
   grid-template-columns: repeat(6, minmax(140px, 1fr));
@@ -666,10 +670,13 @@ onUnmounted(() => {
   }
 }
 
-@media (max-width: 820px) {
+@media (max-width: 820px) and (not (any-pointer: coarse)) {
   .shelf-arrow {
     display: none;
   }
+}
+
+@media (max-width: 820px) {
   .home-shelf-skeleton {
     grid-template-columns: repeat(3, minmax(120px, 1fr));
   }

@@ -44,6 +44,7 @@ const selected = ref('')
 const busy = ref(false)
 const candidateError = ref('')
 const deleteSlot = ref<Slot | null>(null)
+const deleteScreenshotId = ref<string | null>(null)
 const visible = ref(true)
 const scraping = ref(false)
 const savedForm = computed(() => JSON.stringify(initial()))
@@ -367,7 +368,18 @@ onUnmounted(() => {
             <div class="screenshot-list">
               <div v-for="(item, index) in game.screenshots" :key="item.id" class="screenshot-item">
                 <img :src="`${item.url}?v=${stamp}`" :alt="`预览图 ${index + 1}`">
-                <button :disabled="busy" :aria-label="`删除预览图 ${index + 1}`" @click="screenshot(undefined, item.id)">删除</button>
+                <button
+                  v-if="deleteScreenshotId !== item.id"
+                  :disabled="busy"
+                  :aria-label="`删除预览图 ${index + 1}`"
+                  @click="deleteScreenshotId = item.id"
+                >删除</button>
+                <template v-else>
+                  <button :disabled="busy" @click="screenshot(undefined, item.id); deleteScreenshotId = null">
+                    确认删除
+                  </button>
+                  <button @click="deleteScreenshotId = null">取消</button>
+                </template>
               </div>
             </div>
             <label :class="['upload', 'button', { disabled: busy || game.screenshots.length >= 16 }]">

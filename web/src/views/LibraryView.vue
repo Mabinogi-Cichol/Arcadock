@@ -642,8 +642,19 @@ const onCoverUpdated = (url: string | null) => libraryActions.coverUpdated(image
       <div class="empty-icon">
         <FluentIcon name="all" />
       </div>
-      <h2>这里还没有游戏</h2>
-      <p>游戏库为空，或尚未完成扫描。</p>
+      <h2>{{ route.name === 'all-games' && !catalog.libraries.length ? '暂无可访问的游戏库' : '这里还没有游戏' }}</h2>
+      <template v-if="route.name === 'all-games'">
+        <p v-if="!catalog.libraries.length">
+          {{ isAdmin ? '尚未配置任何游戏库，请前往控制台创建。' : '当前账号尚未分配游戏库权限，请联系管理员处理。' }}
+        </p>
+        <p v-else>
+          {{ isAdmin ? '游戏库为空，或尚未完成扫描。可前往控制台扫描游戏库。' : '可访问的游戏库中暂无游戏。' }}
+        </p>
+        <RouterLink v-if="isAdmin" :to="{ path: '/console', query: { tab: 'libraries' } }" class="button primary">
+          前往游戏库管理
+        </RouterLink>
+      </template>
+      <p v-else>游戏库为空，或尚未完成扫描。</p>
       <button
         v-if="isAdmin && currentLibrary"
         type="button"

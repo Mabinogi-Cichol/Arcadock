@@ -423,6 +423,13 @@ input:not([type=checkbox]):focus, textarea:focus, select:focus, .search:focus-wi
   background: var(--media-control-hover);
 }
 
+@media (any-pointer: coarse) {
+  .card-menu-trigger {
+    width: 40px;
+    height: 40px;
+  }
+}
+
 .card-dropdown {
   position: absolute;
   top: calc(100% + 6px);

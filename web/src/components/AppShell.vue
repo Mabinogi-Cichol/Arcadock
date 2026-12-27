@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useContextMenu } from '../composables/useContextMenu'
 import { useRoute, useRouter } from 'vue-router'
 import FluentIcon from './FluentIcon.vue'
@@ -17,6 +17,7 @@ const route = useRoute()
 const router = useRouter()
 
 const menuRef = ref<HTMLElement | null>(null)
+const sidebar = ref<HTMLElement | null>(null)
 const { openMenu, toggle, close: closeMenus } =
   useContextMenu<'account' | 'theme'>(target => Boolean(menuRef.value?.contains(target)))
 const menuOpen = computed(() => openMenu.value === 'account')
@@ -72,6 +73,16 @@ async function saveTheme(theme: ThemePreference) {
 
 watch(() => route.fullPath, () => closeMenus())
 
+watch([() => route.fullPath, () => catalog.libraries.length], async () => {
+  if (!window.matchMedia('(max-width: 1023px)').matches) return
+  await nextTick()
+  const selected = sidebar.value?.querySelector('.library-nav a.selected')
+  const nav = selected?.parentElement
+  if (selected && nav && nav.scrollWidth > nav.clientWidth) {
+    selected.scrollIntoView({ inline: 'center', block: 'nearest' })
+  }
+}, { immediate: true })
+
 async function openConsole() {
   closeMenus()
   await router.push('/console')
@@ -123,7 +134,7 @@ onUnmounted(() => {
 
 <template>
   <div class="shell">
-    <aside class="sidebar">
+    <aside ref="sidebar" class="sidebar">
       <div class="brand">
         <strong><FluentIcon name="brand" /> Arcadock</strong>
         <small>自托管游戏库</small>
