@@ -1,6 +1,6 @@
 # Web 人机交互简便性与反直觉摩擦专项优化进度（web-ux-ergonomics）
 
-> 当前状态：**进行中**
+> 当前状态：**已完成**
 > 设计文档：[design.md](design.md)
 > 工作分支：`feature/web-ux-ergonomics`
 
@@ -17,7 +17,7 @@
   - [x] 完成阶段 1 `core/` 门禁、`web/` 构建与 `web-ui-verify` 多模态验收
 - [x] **阶段 2：表单、弹窗与多卷分发顺手度（P1-2～P1-6、P2-3）**
 - [x] **阶段 3：触控适配、移动导航定位、巡检闭环与确认一致性（P1-7～P1-9、P2-1～P2-2）**
-- [ ] **阶段 4：前台全局搜索与 `GameCard` 右键 / `⋯` 快捷菜单（P1-1）**
+- [x] **阶段 4：前台全局搜索与 `GameCard` 右键 / `⋯` 快捷菜单（P1-1）**
 
 ---
 
@@ -27,3 +27,4 @@
 - **2026-12-27（阶段 1 完成）**：通过 `codex-worker`（`gpt-6.2-sol`，`thread_id: 01a2b618-ecf1-7be3-b617-0533c0239a3d`）完成阶段 1.1～1.5 全部 18 个白名单文件改动并提交（`4177b2e`）。验证结果：`cargo fmt --check`、`cargo clippy -D warnings`、`cargo test plugin`（81 项）及 `pnpm --dir web typecheck && pnpm --dir web build` 全部通过；`web-ui-verify` 运行 `archive-source.scenario.mjs`（6 张）及阶段 1 专项剧本（`default` 20 张 + `guest` 1 张）全部硬指标为 `0`，经 `read_file` 看图核验通过（注：既有 `ux-polish.scenario.mjs` 因 `mocks.mjs` 的 `languages` 夹具缺少 `de` 的历史差异失败，未改动无关文件）。
 - **2026-12-27（阶段 2 完成）**：通过 `codex-worker`（`gpt-6.2-sol`，`thread_id: 01a2b627-934e-7431-8dd7-639804e67970`）完成阶段 2（P1-2～P1-6、P2-3）全部 9 个白名单文件改动并提交（`2fdcfe5`）。验证结果：`pnpm --dir web typecheck && pnpm --dir web build` 通过；`web-ui-verify` 运行 `archive-source.scenario.mjs`（6 张）、阶段 2 专项剧本（5 张）与 `overflow` 详情页标题截断（1 张）全部硬指标为 `0`，经 `read_file` 逐张核验通过。
 - **2026-12-27（阶段 3 完成）**：通过 `codex-worker`（`gpt-6.2-sol`，`thread_id: 01a2b631-2ea6-7631-bee6-57d46967ed81`）完成阶段 3（P1-7～P1-9、P2-1～P2-2）全部 14 个白名单文件改动并提交（`6a04882`）。验证结果：`pnpm --dir web typecheck && pnpm --dir web build` 通过；`web-ui-verify` 运行 `archive-source.scenario.mjs`（6 张）、阶段 3 专项剧本（3 张）与 `empty` 空态（1 张）全部硬指标为 `0`，经 `read_file` 看图核验通过。
+- **2026-12-27（阶段 4 完成并收官）**：通过 `codex-worker`（`gpt-6.2-sol`，`thread_id: 01a2b638-8f6c-74f0-b358-003484ac2815`）完成阶段 4（P1-1）全部 4 个白名单文件改动并提交（`8c41e8d`）。验证结果：`pnpm --dir web typecheck && pnpm --dir web build` 与 `cargo test --manifest-path core/Cargo.toml plugin`（81 项）均通过；`web-ui-verify` 运行阶段 4 专项（`default` 5 张 + `guest` 1 张）、`archive-source.scenario.mjs`（6 张）及全量核心路由矩阵（20 张，`dark/light` × `desktop/mobile`）共 32 张截图全部硬指标为 `0`，经 `read_file` 逐张核验通过。全阶段 1～4 均已完成实施与验收。

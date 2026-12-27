@@ -1,6 +1,6 @@
 # Web 人机交互简便性与反直觉摩擦专项优化（web-ux-ergonomics）
 
-> 状态：**进行中**
+> 状态：**已完成**
 > 分支：`feature/web-ux-ergonomics`
 > 基准文档：[docs/positioning.md](../../positioning.md)
 > 关联进度：[progress.md](progress.md)
