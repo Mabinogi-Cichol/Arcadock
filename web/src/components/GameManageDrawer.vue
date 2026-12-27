@@ -261,17 +261,11 @@ onUnmounted(() => {
               launch.exe
               <input v-model="form.launch.exe">
             </label>
-            <button @click="copy(form.launch.exe || '')">
-              <FluentIcon name="copy" /> 复制 launch.exe
-            </button>
 
             <label>
               working_dir
               <input v-model="form.launch.working_dir">
             </label>
-            <button @click="copy(form.launch.working_dir)">
-              <FluentIcon name="copy" /> 复制 working_dir
-            </button>
 
             <label>
               launch.args
@@ -282,9 +276,6 @@ onUnmounted(() => {
               Proton 工具
               <input v-model="form.steam.proton.tool">
             </label>
-            <button @click="copy(form.steam.proton.tool || '')">
-              <FluentIcon name="copy" /> 复制 Proton 工具
-            </button>
 
             <div class="field-label">Proton 环境变量</div>
             <div v-for="(entry, i) in env" :key="i" class="env-row">

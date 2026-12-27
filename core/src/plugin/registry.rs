@@ -216,10 +216,20 @@ impl ScraperManager {
 
     pub async fn update_network_settings(
         &self,
-        network: NetworkSettings,
+        update: impl Into<UpdateNetworkSettingsRequest>,
     ) -> Result<NetworkSettings, SettingsError> {
+        let update = update.into();
         let guard = self.mutation.clone().lock_owned().await;
         let mut registry = (*self.registry()).clone();
+        let current = registry.settings.network();
+        let network = NetworkSettings {
+            proxy_url: update
+                .proxy_url
+                .unwrap_or_else(|| current.proxy_url.clone()),
+            request_timeout_secs: update
+                .request_timeout_secs
+                .unwrap_or(current.request_timeout_secs),
+        };
         registry
             .settings
             .update_network(network)

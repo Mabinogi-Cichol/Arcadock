@@ -19,6 +19,7 @@ const userEditor = ref(false)
 const editingUser = ref<AdminUser | null>(null)
 const resettingUser = ref<AdminUser | null>(null)
 const deletingUser = ref<AdminUser | null>(null)
+const disablingUser = ref<AdminUser | null>(null)
 
 const enabledAdminCount = computed(
   () => users.value.filter(u => u.role === 'admin' && !u.disabled).length
@@ -89,6 +90,15 @@ async function passwordResetDone() {
   await loadUsers()
 }
 
+function requestStatusChange(user: AdminUser) {
+  if (user.disabled) {
+    void toggleUserDisabled(user)
+    return
+  }
+  error.value = ''
+  disablingUser.value = user
+}
+
 async function toggleUserDisabled(user: AdminUser) {
   if (busy.value || (!user.disabled && (isSelf(user) || isLastEnabledAdmin(user)))) return
   busy.value = true
@@ -100,6 +110,7 @@ async function toggleUserDisabled(user: AdminUser) {
       disabled: !user.disabled,
       library_access: user.library_access,
     })
+    disablingUser.value = null
     toast(user.disabled ? `已启用 ${user.display_name || user.username}` : `已禁用 ${user.display_name || user.username}`)
     await loadUsers()
   } catch (e) {
@@ -173,7 +184,7 @@ async function removeUser() {
         <button
           :disabled="busy || (!user.disabled && (isSelf(user) || isLastEnabledAdmin(user)))"
           :title="!user.disabled ? disableReason(user) : ''"
-          @click="toggleUserDisabled(user)"
+          @click="requestStatusChange(user)"
         >
           {{ user.disabled ? '启用' : '禁用' }}
         </button>
@@ -189,7 +200,7 @@ async function removeUser() {
     </div>
   </section>
 
-  <p v-if="error && !deletingUser" class="error console-error" role="alert">{{ error }}</p>
+  <p v-if="error && !deletingUser && !disablingUser" class="error console-error" role="alert">{{ error }}</p>
 
   <UserEditorDialog
     v-if="userEditor"
@@ -207,6 +218,19 @@ async function removeUser() {
     @close="resettingUser = null"
     @saved="passwordResetDone"
   />
+
+  <ConfirmDialog
+    v-if="disablingUser"
+    label="禁用用户"
+    :title="`禁用用户 ${disablingUser.display_name || disablingUser.username}？`"
+    confirm-text="确认禁用"
+    :busy="busy"
+    :error="error"
+    @close="disablingUser = null; error = ''"
+    @confirm="toggleUserDisabled(disablingUser)"
+  >
+    禁用后该账号（@{{ disablingUser.username }}）将无法登录；当前活跃会话将被立即吊销，可能中断正在进行的下载。
+  </ConfirmDialog>
 
   <ConfirmDialog
     v-if="deletingUser"
@@ -270,10 +294,9 @@ async function removeUser() {
 
 @media (max-width: 560px) {
   .user-card-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     width: 100%;
-  }
-  .user-card-actions button {
-    flex: 1 1 auto;
   }
 }
 </style>

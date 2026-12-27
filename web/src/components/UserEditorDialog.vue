@@ -28,9 +28,10 @@ const isEdit = computed(() => props.user !== null)
 const username = ref(props.user?.username ?? '')
 const displayName = ref(props.user?.display_name ?? '')
 const password = ref('')
+const showPassword = ref(false)
 const role = ref<UserRole>(props.user?.role ?? 'user')
 const disabled = ref(props.user?.disabled ?? false)
-const accessMode = ref<LibraryAccessMode>(props.user?.library_access.mode ?? 'selected')
+const accessMode = ref<LibraryAccessMode>(props.user?.library_access.mode ?? 'all')
 const selectedLibraryIds = ref<string[]>([...(props.user?.library_access.library_ids ?? [])])
 const busy = ref(false)
 const error = ref('')
@@ -61,6 +62,11 @@ async function submit() {
   }
   if (!isEdit.value && (!validPassword(password.value))) {
     error.value = '初始密码长度须在 8–128 位之间。'
+    return
+  }
+
+  if (role.value === 'user' && accessMode.value === 'selected' && !selectedLibraryIds.value.length) {
+    error.value = '请至少勾选一个游戏库，或切换为「全部游戏库」。'
     return
   }
 
@@ -136,16 +142,22 @@ async function submit() {
         >
       </label>
 
-      <label v-if="!isEdit">
-        初始密码 <span class="muted">（至少 8 位）</span>
-        <input
-          v-model="password"
-          type="password"
-          autocomplete="new-password"
-          required
-          placeholder="请输入初始密码"
-        >
-      </label>
+      <div v-if="!isEdit">
+        <label for="user-initial-password">初始密码 <span class="muted">（至少 8 位）</span></label>
+        <div class="password-row">
+          <input
+            id="user-initial-password"
+            v-model="password"
+            :type="showPassword ? 'text' : 'password'"
+            autocomplete="new-password"
+            required
+            placeholder="请输入初始密码"
+          >
+          <button type="button" @click="showPassword = !showPassword">
+            {{ showPassword ? '隐藏密码' : '显示密码' }}
+          </button>
+        </div>
+      </div>
 
       <fieldset class="choice-group">
         <legend class="field-label">角色</legend>
@@ -238,6 +250,10 @@ async function submit() {
 .user-dialog {
   width: min(560px, 100%);
 }
+
+.password-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.password-row input { min-width: 0; margin: 0; }
+.password-row button { flex: none; }
 
 .field-hint {
   margin: -4px 0 2px;

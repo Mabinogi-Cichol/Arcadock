@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { useContextMenu } from '../composables/useContextMenu'
 import { useLibraryActions } from '../composables/useLibraryActions'
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { api, type AdminLibrary, type Game, type Library } from '../api'
 import { isAdmin } from '../state/auth'
 import { activeScrapeJobs, jobPercent, scanPercent } from '../state/tasks'
@@ -19,8 +19,11 @@ import LibraryJobDialog from '../components/LibraryJobDialog.vue'
 import LibraryScrapeDialog from '../components/LibraryScrapeDialog.vue'
 import ProgressRing from '../components/ProgressRing.vue'
 
+defineOptions({ name: 'HomeView' })
+
 const SHELF_LIMIT = 12
 
+const route = useRoute()
 const router = useRouter()
 const libraryActions = useLibraryActions()
 
@@ -190,6 +193,22 @@ async function rescanAll() {
 }
 
 const coverUpdated = (url: string | null) => libraryActions.coverUpdated(imageEditing, url)
+
+let savedScroll: { path: string; top: number } | undefined
+
+onBeforeRouteLeave((_, from) => {
+  savedScroll = { path: from.fullPath, top: window.scrollY }
+})
+
+onActivated(async () => {
+  await nextTick()
+  requestAnimationFrame(() => {
+    if (savedScroll?.path === route.fullPath) {
+      window.scrollTo({ top: savedScroll.top, behavior: 'instant' })
+    }
+    updateAllScrollStates()
+  })
+})
 
 onMounted(() => {
   window.addEventListener('resize', updateAllScrollStates)

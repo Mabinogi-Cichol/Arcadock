@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useLibraryActions } from '../composables/useLibraryActions'
-import { computed, onUnmounted, ref, watch } from 'vue'
-import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
+import { computed, nextTick, onActivated, onDeactivated, onUnmounted, ref, watch } from 'vue'
+import { onBeforeRouteLeave, useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 import { api, type AdminLibrary, type Game } from '../api'
 import { isAdmin } from '../state/auth'
 import { activeScrapeJobs, cancelScrapeJob, jobPercent, scanPercent, scanStatusText, tasks } from '../state/tasks'
@@ -23,6 +23,8 @@ type ViewMode = 'poster' | 'wide' | 'list'
 type SortBy = 'title' | 'size' | 'folder' | 'metadata'
 type SortDir = 'asc' | 'desc'
 type MetaFilter = 'all' | 'complete' | 'pending'
+
+defineOptions({ name: 'LibraryView' })
 
 const VIEW_MODE_KEY = 'arcadock:view-mode'
 const SORT_BY_KEY = 'arcadock:sort-by'
@@ -51,6 +53,8 @@ function writeStorage(key: string, value: string) {
 const route = useRoute()
 const router = useRouter()
 const libraryActions = useLibraryActions()
+const active = ref(false)
+const isListRoute = computed(() => route.name === 'library' || route.name === 'all-games')
 
 const games = ref<Game[]>([]),
   hasLoaded = ref(false),
@@ -119,11 +123,11 @@ const currentLibrary = computed(() =>
 )
 const libraryId = computed(() => currentLibrary.value?.id ?? libraryKey.value)
 
-watch([currentLibrary, librarySlug], ([library, slug]) => {
-  if (library?.slug && slug === library.id && slug !== library.slug) {
+watch([active, isListRoute, currentLibrary, librarySlug], ([visible, list, library, slug]) => {
+  if (visible && list && library?.slug && slug === library.id && slug !== library.slug) {
     router.replace({ path: libraryPath(library), query: route.query, hash: route.hash })
   }
-}, { immediate: true })
+})
 
 const missingLibrary = computed(
   () => !!libraryId.value && catalog.revision > 0 && !currentLibrary.value
@@ -202,18 +206,44 @@ async function load() {
 
 onUnmounted(clearFetchTimer)
 
+let loadedLibrary: string | undefined
+let loadedRevision: number | undefined
+let savedScroll: { path: string; top: number } | undefined
+
 watch(
-  [libraryId, () => catalog.revision],
-  ([nextLib], [prevLib]) => {
-    if (nextLib !== prevLib) {
+  [active, isListRoute, libraryId, () => catalog.revision],
+  ([visible, list, nextLibrary, revision]) => {
+    if (!visible || !list || (nextLibrary === loadedLibrary && revision === loadedRevision)) return
+    if (nextLibrary !== loadedLibrary) {
       showJob.value = false
       tagsExpanded.value = false
       tagSearch.value = ''
     }
-    load()
-  },
-  { immediate: true }
+    loadedLibrary = nextLibrary
+    loadedRevision = revision
+    void load()
+  }
 )
+
+onBeforeRouteLeave((_, from) => {
+  savedScroll = { path: from.fullPath, top: window.scrollY }
+})
+
+onActivated(async () => {
+  active.value = true
+  await nextTick()
+  const scroll = savedScroll
+  if (scroll?.path !== route.fullPath) return
+  requestAnimationFrame(() => {
+    if (active.value && scroll.path === route.fullPath) {
+      window.scrollTo({ top: scroll.top, behavior: 'instant' })
+    }
+  })
+})
+
+onDeactivated(() => {
+  active.value = false
+})
 
 const tags = computed(() => {
   const counts = new Map<string, number>()

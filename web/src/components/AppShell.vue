@@ -33,7 +33,6 @@ const currentThemeOption = computed(() =>
 )
 
 const isConsole = computed(() => route.path === '/console' || route.path.startsWith('/console/'))
-const isDetailPage = computed(() => route.path.startsWith('/games/'))
 const consoleTab = computed(() => {
   if (route.path.startsWith('/console/plugins') || route.query.tab === 'plugins') return 'plugins'
   const tab = route.query.tab
@@ -205,51 +204,8 @@ onUnmounted(() => {
           </RouterLink>
         </nav>
       </template>
-    </aside>
 
-    <main class="main">
-      <div
-        v-if="auth.user"
-        ref="menuRef"
-        class="topbar-actions"
-        :class="{ 'over-hero': isDetailPage }"
-      >
-        <div class="theme-menu-anchor">
-          <button
-            type="button"
-            class="topbar-icon-btn"
-            :aria-label="`外观主题：${currentThemeOption.label}`"
-            :title="`外观主题：${currentThemeOption.label}`"
-            aria-haspopup="menu"
-            :aria-expanded="themeMenuOpen"
-            :disabled="themeSaving"
-            @click="toggle('theme')"
-          >
-            <FluentIcon :name="currentThemeOption.icon" />
-          </button>
-
-          <Transition name="fade-scale">
-            <div v-if="themeMenuOpen" class="theme-dropdown modal-surface" role="menu" aria-label="外观主题">
-              <button
-                v-for="{ value, label, icon } in themes"
-                :key="value"
-                type="button"
-                class="dropdown-item theme-dropdown-item"
-                role="menuitemradio"
-                :aria-checked="themePreference === value"
-                :disabled="themeSaving"
-                @click="saveTheme(value)"
-              >
-                <span class="dropdown-item-label">
-                  <FluentIcon :name="icon" />
-                  <span>{{ label }}</span>
-                </span>
-                <FluentIcon v-if="themePreference === value" name="check" />
-              </button>
-            </div>
-          </Transition>
-        </div>
-
+      <div v-if="auth.user" ref="menuRef" class="nav-bottom">
         <div class="avatar-menu-anchor">
           <button
             type="button"
@@ -260,6 +216,7 @@ onUnmounted(() => {
             @click="toggle('account')"
           >
             <span class="avatar-circle" aria-hidden="true">{{ avatarInitial }}</span>
+            <span class="avatar-trigger-name">{{ displayName }}</span>
             <FluentIcon name="chevron-down" class="avatar-caret" />
           </button>
 
@@ -319,8 +276,46 @@ onUnmounted(() => {
             </div>
           </Transition>
         </div>
-      </div>
 
+        <div class="theme-menu-anchor">
+          <button
+            type="button"
+            class="topbar-icon-btn"
+            :aria-label="`外观主题：${currentThemeOption.label}`"
+            :title="`外观主题：${currentThemeOption.label}`"
+            aria-haspopup="menu"
+            :aria-expanded="themeMenuOpen"
+            :disabled="themeSaving"
+            @click="toggle('theme')"
+          >
+            <FluentIcon :name="currentThemeOption.icon" />
+          </button>
+
+          <Transition name="fade-scale">
+            <div v-if="themeMenuOpen" class="theme-dropdown modal-surface" role="menu" aria-label="外观主题">
+              <button
+                v-for="{ value, label, icon } in themes"
+                :key="value"
+                type="button"
+                class="dropdown-item theme-dropdown-item"
+                role="menuitemradio"
+                :aria-checked="themePreference === value"
+                :disabled="themeSaving"
+                @click="saveTheme(value)"
+              >
+                <span class="dropdown-item-label">
+                  <FluentIcon :name="icon" />
+                  <span>{{ label }}</span>
+                </span>
+                <FluentIcon v-if="themePreference === value" name="check" />
+              </button>
+            </div>
+          </Transition>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
       <div v-if="auth.bootError" class="boot-error" role="alert">
         <span>服务连接失败：{{ auth.bootError }}</span>
         <button @click="retry">重试</button>
@@ -398,7 +393,15 @@ onUnmounted(() => {
   border-radius: 50%;
 }
 .nav-bottom {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
   margin-top: auto;
+}
+@media (min-width: 1024px) {
+  .library-nav { min-height: 0; overflow-y: auto; }
 }
 .nav-item {
   width: 100%;
@@ -417,7 +420,8 @@ onUnmounted(() => {
     width: 100%;
     padding: 14px 18px;
     display: grid;
-    grid-template-columns: 1fr auto;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
   }
   .brand {
     padding: 0;
@@ -426,7 +430,6 @@ onUnmounted(() => {
     display: none;
   }
   .nav-bottom {
-    display: flex;
     grid-column: 2;
     grid-row: 1;
     margin: 0;
@@ -469,42 +472,12 @@ onUnmounted(() => {
 .nav-item { background: transparent; box-shadow: none; }
 @media (max-width:1023px) { .sidebar > .nav-item { grid-column: 1 / -1; } }
 
-.topbar-actions {
-  position: fixed;
-  top: 18px;
-  right: clamp(18px, 3vw, 32px);
-  z-index: 15;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 6px;
-  border-radius: 999px;
-}
-
-.topbar-actions::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: var(--acrylic-bg);
-  backdrop-filter: blur(20px) saturate(160%);
-  border: 1px solid var(--stroke-subtle);
-  box-shadow: var(--shadow);
-  z-index: -1;
-  pointer-events: none;
-}
-
-.topbar-actions.over-hero .topbar-icon-btn {
-  background: transparent;
-  border-color: transparent;
-  box-shadow: none;
-}
-
-.avatar-menu-anchor {
-  position: relative;
-}
+.avatar-menu-anchor { flex: 1; min-width: 0; }
 
 .avatar-trigger {
+  display: flex;
+  align-items: center;
+  width: 100%;
   height: 36px;
   padding: 2px 10px 2px 3px;
   border-radius: 999px;
@@ -514,13 +487,17 @@ onUnmounted(() => {
   color: var(--text-primary);
 }
 
-.topbar-actions.over-hero .avatar-trigger {
-  background: transparent;
-  border-color: transparent;
-  box-shadow: none;
+.avatar-trigger-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
 }
 
 .avatar-circle {
+  flex: none;
   width: 28px;
   height: 28px;
   border-radius: 999px;
@@ -534,6 +511,7 @@ onUnmounted(() => {
 }
 
 .avatar-caret {
+  flex: none;
   width: 14px;
   height: 14px;
   color: var(--text-secondary);
@@ -541,9 +519,9 @@ onUnmounted(() => {
 
 .avatar-dropdown {
   position: absolute;
-  top: calc(100% + 8px);
-  right: 0;
-  width: 240px;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: 100%;
   padding: 8px;
   border-radius: 12px;
   z-index: 25;
@@ -569,13 +547,9 @@ onUnmounted(() => {
   flex-wrap: wrap;
 }
 
-.theme-menu-anchor {
-  position: relative;
-}
-
 .theme-dropdown {
   position: absolute;
-  top: calc(100% + 8px);
+  bottom: calc(100% + 8px);
   right: 0;
   min-width: 148px;
   padding: 6px;
@@ -594,24 +568,12 @@ onUnmounted(() => {
   }
 }
 
-@supports not (backdrop-filter: blur(1px)) {
-  .topbar-actions::before {
-    background: var(--acrylic-fallback);
-  }
-}
-
-@media (prefers-reduced-transparency: reduce) {
-  .topbar-actions::before {
-    background: var(--acrylic-fallback);
-    backdrop-filter: none;
-  }
-}
-
 @media (max-width: 1023px) {
-  .topbar-actions {
-    top: 12px;
-    right: 16px;
+  .avatar-trigger-name { max-width: clamp(56px, 20vw, 140px); }
+  .avatar-dropdown, .theme-dropdown {
+    inset: calc(100% + 8px) 0 auto auto;
   }
+  .avatar-dropdown { width: min(240px, calc(100vw - 36px)); }
   .sidebar-back {
     margin-top: 10px;
   }
