@@ -7,7 +7,12 @@ export interface ScanProgress {
   current_item?: string
 }
 
-export interface Library {
+interface LibraryContent {
+  content_type?: 'pc' | 'rom'
+  platform?: string | null
+}
+
+export interface Library extends LibraryContent {
   id: string
   slug?: string
   name: string
@@ -43,9 +48,14 @@ export interface ScanConfig {
   force_category_paths?: string[]
 }
 
-export interface ScanPreviewItem {
+export interface ScanPreviewRequest extends LibraryContent {
+  paths: string[]
+  scan: ScanConfig
+}
+
+export interface ScanPreviewItem extends LibraryContent {
   relative_path: string
-  source_kind?: 'directory' | 'archive' | string
+  source_kind?: 'directory' | 'archive' | 'rom' | string
   folder_name: string
   category_path: string[]
   matched_by: string
@@ -80,7 +90,7 @@ export interface AdminLibraryPath {
   readable: boolean
 }
 
-export interface AdminLibrary {
+export interface AdminLibrary extends LibraryContent {
   id: string
   slug?: string
   name: string
@@ -138,7 +148,7 @@ export interface DirListing {
   entries: DirEntry[]
 }
 
-export interface LibraryPayload {
+export interface LibraryPayload extends LibraryContent {
   name: string
   slug?: string
   paths: string[]
@@ -159,8 +169,8 @@ export const librariesApi = {
   libraries: () => request<{ libraries: Library[] }>('/libraries'),
   adminOverview: () => request<AdminOverview>('/admin/overview'),
   adminLibraries: () => request<AdminLibraries>('/admin/libraries'),
-  scanPreview: (paths: string[], scan: ScanConfig) =>
-    sendJson<ScanPreviewResult>('/admin/libraries/scan-preview', 'POST', { paths, scan }),
+  scanPreview: (paths: string[], scan: ScanConfig, content?: LibraryContent) =>
+    sendJson<ScanPreviewResult>('/admin/libraries/scan-preview', 'POST', { paths, scan, ...content } satisfies ScanPreviewRequest),
   createLibrary: (payload: LibraryPayload & { id?: string }) =>
     sendJson<LibraryMutationResponse>('/admin/libraries', 'POST', payload),
   updateLibrary: (id: string, payload: LibraryPayload) =>

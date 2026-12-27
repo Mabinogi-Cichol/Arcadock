@@ -50,6 +50,7 @@ export interface PluginManifest {
   description: string | null
   author: string | null
   capabilities: PluginCapability[]
+  supported_platforms?: string[]
   external_id_key: string
   id_patterns?: IdPattern[]
   allowed_hosts: string[]

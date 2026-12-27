@@ -3,6 +3,8 @@ import { useLibraryActions } from '../composables/useLibraryActions'
 import { computed, nextTick, onActivated, onDeactivated, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 import { api, type AdminLibrary, type Detail, type Game } from '../api'
+import { platforms } from '../state/meta'
+import { gamePlatform, platformName } from '../utils/platform'
 import { isAdmin } from '../state/auth'
 import { activeScrapeJobs, cancelScrapeJob, jobPercent, scanPercent, scanStatusText, tasks } from '../state/tasks'
 import { catalog, refreshCatalog } from '../state/catalog'
@@ -170,8 +172,21 @@ const categoryKey = computed(() => category.value.toLowerCase())
 const selectedCategory = computed(() =>
   categories.value.find(path => path.toLowerCase() === categoryKey.value) ?? category.value
 )
+const platformFilter = computed(() => queryValue('platform'))
+const platformCounts = computed(() => {
+  const counts = new Map<string, number>()
+  for (const game of games.value) {
+    const id = gamePlatform(game)
+    counts.set(id, (counts.get(id) ?? 0) + 1)
+  }
+  return counts
+})
+const showGamePlatform = computed(() => !libraryId.value
+  || (currentLibrary.value?.content_type === 'rom' && !currentLibrary.value.platform))
+const showPlatformFilter = computed(() => showGamePlatform.value
+  && (platformCounts.value.size >= 2 || platformCounts.value.has('unassigned')))
 const hasActiveFilter = computed(
-  () => Boolean(search.value.trim() || tag.value || category.value || metaFilter.value !== 'all')
+  () => Boolean(search.value.trim() || tag.value || category.value || platformFilter.value || metaFilter.value !== 'all')
 )
 
 watch(viewMode, val => writeStorage(VIEW_MODE_KEY, val))
@@ -279,6 +294,7 @@ const filtered = computed(() => {
   const q = search.value.trim().toLocaleLowerCase()
   const categoryPrefix = categoryKey.value
   const list = games.value.filter(g => {
+    if (platformFilter.value && gamePlatform(g) !== platformFilter.value) return false
     if (categoryPrefix) {
       const path = g.category_path.join('/').toLowerCase()
       if (path !== categoryPrefix && !path.startsWith(`${categoryPrefix}/`)) return false
@@ -324,7 +340,7 @@ function setCategory(value: string) {
 
 function clearFilters() {
   searchText.value = ''
-  return replaceFilters({ q: undefined, tag: undefined, meta: undefined, category: undefined })
+  return replaceFilters({ q: undefined, tag: undefined, meta: undefined, category: undefined, platform: undefined })
 }
 
 function libraryNameOf(id: string) {
@@ -613,6 +629,20 @@ const onCoverUpdated = (url: string | null) => libraryActions.coverUpdated(image
         </button>
       </div>
 
+      <div v-if="showPlatformFilter" class="filter-group" role="group" aria-label="平台">
+        <span class="muted small">平台</span>
+        <button type="button" class="chip" :class="{ active: !platformFilter }"
+          :aria-pressed="!platformFilter" @click="replaceFilters({ platform: undefined })">
+          全部 <span class="tag-count">{{ games.length }}</span>
+        </button>
+        <button v-for="[id, count] in platformCounts" :key="id" type="button" class="chip"
+          :class="{ active: platformFilter === id }" :aria-pressed="platformFilter === id"
+          @click="replaceFilters({ platform: platformFilter === id ? undefined : id })">
+          {{ id === 'unassigned' ? '未指定平台' : platformName(platforms, id, true) }}
+          <span class="tag-count">{{ count }}</span>
+        </button>
+      </div>
+
       <div v-if="tags.length || tag" class="filter-group">
         <span class="muted small">标签</span>
         <button
@@ -726,6 +756,7 @@ const onCoverUpdated = (url: string | null) => libraryActions.coverUpdated(image
         :key="game.id"
         :game="game"
         :variant="viewMode"
+        :show-platform="showGamePlatform"
         :library-name="!libraryId ? libraryNameOf(game.library_id) : undefined"
         :from-library="libraryId || undefined"
         :from="!libraryId ? 'all' : undefined"

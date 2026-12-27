@@ -25,7 +25,10 @@ export interface Game {
   id: string
   library_id: string
   folder_name: string
-  source_kind?: 'directory' | 'archive' | string
+  source_kind?: 'directory' | 'archive' | 'rom' | string
+  platform?: string | null
+  platform_override?: string | null
+  rom_format?: string
   archive_format?: string
   title: string
   version: string | null
@@ -46,7 +49,7 @@ export interface GameComponent {
 
 export interface Detail extends Omit<Game, 'tags'> {
   screenshots: ScreenshotAsset[]
-  source_kind: 'directory' | 'archive' | string
+  source_kind: NonNullable<Game['source_kind']>
   source_file_name?: string
   sort_title: string
   summary: string | null
@@ -57,7 +60,7 @@ export interface Detail extends Omit<Game, 'tags'> {
   external_ids: Record<string, string>
 }
 
-export interface Meta {
+export interface Meta extends Pick<Game, 'platform' | 'platform_override' | 'rom_format' | 'source_kind'> {
   title: string | null
   sort_title: string | null
   version: string | null

@@ -2,6 +2,8 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, type Detail, type Slot } from '../api'
+import { platforms } from '../state/meta'
+import { platformName } from '../utils/platform'
 import { isAdmin } from '../state/auth'
 import { catalog } from '../state/catalog'
 import { errorMessage } from '../utils/validation'
@@ -24,16 +26,29 @@ const drawer = ref(false)
 const scraping = ref(false)
 const tagsExpanded = ref(false)
 const screenshotIndex = ref<number | null>(null)
-const downloadingVolumes = ref(false)
-const triggeredVolumes = ref(new Set<string>())
+const downloadingBatch = ref(false)
+const triggeredComponents = ref(new Set<string>())
 const showDownloadHelp = ref(false)
+const isRomGame = computed(() => game.value?.source_kind === 'rom'
+  || (Boolean(game.value?.platform) && game.value?.platform !== 'pc'))
+const romFormat = computed(() => game.value?.rom_format?.toUpperCase())
+const romComponents = computed(() => game.value?.source_kind === 'rom' ? game.value.components : [])
+const hasDiscs = computed(() => romComponents.value.some(component => component.kind === 'disc'))
 const archiveFormat = computed(() => game.value?.archive_format?.toUpperCase())
 const volumeComponents = computed(() => game.value?.source_kind === 'archive'
   ? game.value.components.filter(component => component.kind === 'volume')
   : [])
 
+const batchComponents = computed(() => romComponents.value.length ? romComponents.value : volumeComponents.value)
+const batchLabel = computed(() => {
+  const count = batchComponents.value.length
+  if (hasDiscs.value) return `下载全部碟片（共 ${count} 项）`
+  if (romComponents.value.length) return `下载全部文件（共 ${count} 个）`
+  return `下载全部分卷（共 ${count} 卷）`
+})
+
 const steamFields = computed(() => {
-  if (!game.value) return []
+  if (!game.value || isRomGame.value) return []
   const { launch, steam, source_kind } = game.value
   return [
     {
@@ -69,43 +84,43 @@ async function copySteamField(value: string) {
   }
 }
 
-async function downloadVolumes(downloadUrl: string) {
-  if (downloadingVolumes.value) return
-  const volumes = volumeComponents.value
-  const triggered = triggeredVolumes.value
-  downloadingVolumes.value = true
+async function downloadBatch(downloadUrl: string) {
+  if (downloadingBatch.value) return
+  const components = batchComponents.value
+  const triggered = triggeredComponents.value
+  downloadingBatch.value = true
   showDownloadHelp.value = true
   const link = document.createElement('a')
   link.hidden = true
   link.download = ''
   document.body.append(link)
   try {
-    for (const [index, volume] of volumes.entries()) {
+    for (const [index, component] of components.entries()) {
       if (index > 0) await new Promise(resolve => setTimeout(resolve, 275))
-      link.href = api.downloadUrl(downloadUrl, volume.name)
+      link.href = api.downloadUrl(downloadUrl, component.name)
       link.click()
-      triggered.add(volume.name)
+      triggered.add(component.name)
     }
   } finally {
     link.remove()
-    downloadingVolumes.value = false
+    downloadingBatch.value = false
   }
 }
 
-async function copyVolumeLinks(downloadUrl: string) {
-  const links = volumeComponents.value.map(volume =>
-    new URL(api.downloadUrl(downloadUrl, volume.name), document.baseURI).href)
+async function copyBatchLinks(downloadUrl: string) {
+  const links = batchComponents.value.map(component =>
+    new URL(api.downloadUrl(downloadUrl, component.name), document.baseURI).href)
   try {
     await copyText(links.join('\n'))
-    toast('已复制全部分卷直链')
+    toast(romComponents.value.length ? '已复制全部直链' : '已复制全部分卷直链')
   } catch (e) {
     toast(errorMessage(e))
   }
 }
 
 function componentDownloadLabel(component: Detail['components'][number]) {
-  if (component.kind !== 'volume') return '仅下载此项'
-  return triggeredVolumes.value.has(component.name) ? '重新下载' : '下载此卷'
+  if (triggeredComponents.value.has(component.name)) return '重新下载'
+  return component.kind === 'volume' ? '下载此卷' : '仅下载此项'
 }
 
 function moveScreenshot(step: number) {
@@ -131,7 +146,7 @@ watch(gameId, () => {
   scraping.value = false
   tagsExpanded.value = false
   screenshotIndex.value = null
-  triggeredVolumes.value = new Set()
+  triggeredComponents.value = new Set()
   showDownloadHelp.value = false
 })
 const hint = ref(false)
@@ -149,6 +164,11 @@ const componentLabels: Record<string, string> = {
   hack: 'Mod',
   archive: '原始归档',
   volume: '分卷',
+  playlist: '多碟清单',
+  cue: '光盘索引',
+  disc: '碟片',
+  track: '数据/音轨',
+  rom_part: 'ROM 组件',
   extras: '附加内容',
   manual: '手册',
   soundtrack: '原声音乐',
@@ -338,10 +358,15 @@ function goBack(event: MouseEvent) {
               <template v-if="!game.category_path.length">{{ libraryName }} · </template>
               <template v-if="game.version">{{ game.version }} · </template>
               {{ formatSize(game.size_bytes) }}
-              · {{ formatNumber(game.file_count) }} 个文件
+              <span v-if="isRomGame && game.platform" class="chip">{{ platformName(platforms, game.platform) }}</span>
+              <template v-if="romComponents.length">
+                · {{ hasDiscs ? '多碟镜像' : '多文件镜像' }}：共 {{ romComponents.length }} {{ hasDiscs ? '项' : '个文件' }}
+              </template>
+              <template v-else-if="game.source_kind === 'rom'">· ROM 文件：{{ game.source_file_name }}</template>
+              <template v-else>· {{ formatNumber(game.file_count) }} 个文件</template>
               <template v-if="volumeComponents.length">· 分卷归档：共 {{ volumeComponents.length }} 卷</template>
               <template v-else-if="game.source_kind === 'archive'">· 归档文件：{{ game.source_file_name || game.folder_name }}</template>
-              <template v-else>· 源目录名：{{ game.folder_name }}</template>
+              <template v-else-if="game.source_kind !== 'rom'">· 源目录名：{{ game.folder_name }}</template>
             </div>
 
             <div class="detail-tags">
@@ -358,23 +383,24 @@ function goBack(event: MouseEvent) {
 
             <div class="actions">
               <button
-                v-if="volumeComponents.length"
+                v-if="batchComponents.length"
                 type="button"
                 class="button primary"
-                :disabled="downloadingVolumes"
-                @click="downloadVolumes(game.download_url)"
+                :disabled="downloadingBatch"
+                @click="downloadBatch(game.download_url)"
               >
-                <FluentIcon name="download" /> 下载全部分卷（共 {{ volumeComponents.length }} 卷）
+                <FluentIcon name="download" /> {{ batchLabel }}
               </button>
               <a v-else :href="game.download_url" download class="button primary">
                 <FluentIcon name="download" />
                 <template v-if="game.source_kind === 'archive'">下载归档{{ archiveFormat ? ` (${archiveFormat})` : '' }}</template>
+                <template v-else-if="game.source_kind === 'rom'">下载 ROM{{ romFormat ? ` (${romFormat})` : '' }}</template>
                 <template v-else>下载游戏 (ZIP)</template>
               </a>
-              <button v-if="volumeComponents.length" type="button" @click="copyVolumeLinks(game.download_url)">
-                <FluentIcon name="copy" /> 复制全部分卷直链
+              <button v-if="batchComponents.length" type="button" @click="copyBatchLinks(game.download_url)">
+                <FluentIcon name="copy" /> {{ romComponents.length ? '复制全部直链' : '复制全部分卷直链' }}
               </button>
-              <button type="button" class="button steam-coming-soon" :aria-expanded="hint" @click="hint = !hint">
+              <button v-if="!isRomGame" type="button" class="button steam-coming-soon" :aria-expanded="hint" @click="hint = !hint">
                 <FluentIcon name="gamepad" /> 一键安装至 Steam <span class="chip small" aria-hidden="true">即将推出</span>
               </button>
               <button v-if="isAdmin" class="button" @click="scraping = true">
@@ -386,11 +412,12 @@ function goBack(event: MouseEvent) {
             </div>
 
             <p v-if="showDownloadHelp" class="hint" role="status">
-              若浏览器拦截了后续分卷，请点击地址栏旁的下载拦截图标，允许此站点下载多个文件，再点相应分卷的「重新下载」。
+              <template v-if="romComponents.length">若浏览器拦截了后续下载，请允许此站点下载多个文件，再点相应组件的「重新下载」。</template>
+              <template v-else>若浏览器拦截了后续分卷，请点击地址栏旁的下载拦截图标，允许此站点下载多个文件，再点相应分卷的「重新下载」。</template>
             </p>
 
             <Transition name="fade-slide">
-              <div v-if="hint" class="hint">
+              <div v-if="hint && !isRomGame" class="hint">
                 一键自动下载、添加 Steam 启动项与设置艺术图即将由轻量本地助手支持；当前可直接使用下方配置与封面手动入库。
               </div>
             </Transition>
@@ -399,7 +426,7 @@ function goBack(event: MouseEvent) {
       </div>
 
       <section v-if="steamFields.length || steamAssets.length" class="about" aria-labelledby="steam-library-heading">
-        <h2 id="steam-library-heading">Steam 入库配置与封面</h2>
+        <h2 id="steam-library-heading">{{ isRomGame ? '封面与艺术图素材' : 'Steam 入库配置与封面' }}</h2>
         <dl v-if="steamFields.length" class="steam-fields">
           <div v-for="field in steamFields" :key="field.label" class="steam-field">
             <dt class="muted small">{{ field.label }}</dt>
@@ -434,18 +461,18 @@ function goBack(event: MouseEvent) {
           <li v-for="component in game.components" :key="component.name" class="component-row">
             <div class="component-info">
               <strong class="chip">{{ (component.kind && componentLabels[component.kind]) || component.name }}</strong>
-              <span v-if="component.kind === 'volume'">{{ component.name }}</span>
+              <span v-if="component.kind === 'volume' || romComponents.length">{{ component.name }}</span>
               <span class="muted small">
                 <template v-if="component.kind !== 'volume'">{{ formatNumber(component.file_count) }} 个文件 · </template>{{ formatSize(component.size_bytes) }}
               </span>
-              <span v-if="component.kind === 'volume' && triggeredVolumes.has(component.name)" class="chip success">已触发</span>
+              <span v-if="triggeredComponents.has(component.name)" class="chip success">已触发</span>
             </div>
             <a
               :href="api.downloadUrl(game.download_url, component.name)"
               :aria-label="`${componentDownloadLabel(component)}：${component.name}`"
               download
               class="button"
-              @click="component.kind === 'volume' && triggeredVolumes.add(component.name)"
+              @click="(component.kind === 'volume' || romComponents.length) && triggeredComponents.add(component.name)"
             >
               <FluentIcon name="download" />
               {{ componentDownloadLabel(component) }}
