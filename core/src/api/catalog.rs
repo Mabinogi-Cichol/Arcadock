@@ -48,6 +48,7 @@ fn library_summary(state: &AppState, principal: &Principal, lib: &LibrarySnapsho
         "id": lib.id,
         "slug": lib.slug,
         "name": lib.name,
+        "content_type": lib.content_type,
         "game_count": lib.game_count,
         "path_count": lib.path_count,
         "error_count": if principal.is_admin() { lib.error_count } else { 0 },
@@ -56,6 +57,9 @@ fn library_summary(state: &AppState, principal: &Principal, lib: &LibrarySnapsho
         "preview_covers": library_preview_urls(lib),
         "scanning": state.is_library_scanning(&lib.id),
     });
+    if let Some(platform) = &lib.platform {
+        obj["platform"] = json!(platform);
+    }
     if let Some(progress) = state.library_scan_progress(&lib.id) {
         obj["scan_progress"] = json!(progress);
     }
@@ -83,6 +87,7 @@ pub(super) struct GamesQuery {
     library: Option<String>,
     q: Option<String>,
     category: Option<String>,
+    platform: Option<String>,
 }
 
 pub(super) async fn list_games(
@@ -112,6 +117,16 @@ pub(super) async fn list_games(
         .filter(|segment| !segment.is_empty())
         .map(str::to_lowercase)
         .collect();
+    let platform = query
+        .platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|platform| !platform.is_empty())
+        .map(str::to_ascii_lowercase);
+    let platform = match platform.as_deref() {
+        Some("none") => Some("unassigned"),
+        platform => platform,
+    };
 
     let (etag, body) = {
         let catalog = state.read_catalog();
@@ -133,6 +148,11 @@ pub(super) async fn list_games(
         } else {
             scoped_etag(&computed_etag, &json!(category).to_string())
         };
+        let computed_etag = if let Some(platform) = platform {
+            scoped_etag(&computed_etag, &format!("platform={platform}"))
+        } else {
+            computed_etag
+        };
         let etag = HeaderValue::from_str(&computed_etag).map_err(|_| ApiError::Internal)?;
         let body = if etag_matches(&headers, &computed_etag) {
             None
@@ -142,6 +162,11 @@ pub(super) async fn list_games(
                 .iter()
                 .filter(|game| principal.can_access_library(&game.library_id))
                 .filter(|game| library.is_none_or(|library| game.library_id == library))
+                .filter(|game| match platform {
+                    None => true,
+                    Some("unassigned") => game.platform.is_none(),
+                    Some(platform) => game.platform.as_deref() == Some(platform),
+                })
                 .filter(|game| {
                     game.category_path.len() >= category.len()
                         && game
@@ -174,6 +199,12 @@ pub(super) async fn list_games(
                     });
                     if let Some(format) = archive_format(game) {
                         item["archive_format"] = json!(format);
+                    }
+                    if let Some(platform) = &game.platform {
+                        item["platform"] = json!(platform);
+                    }
+                    if let Some(format) = rom_format(game) {
+                        item["rom_format"] = json!(format);
                     }
                     item
                 })
@@ -257,12 +288,16 @@ pub(super) async fn get_game(
 }
 
 pub(super) fn game_details(game: &GameRecord) -> Value {
+    let rom_file = (game.source_kind == SourceKind::Rom)
+        .then(|| single_rom_file(game))
+        .flatten();
     let components: Vec<_> = game
         .components
         .iter()
         .filter(|component| {
-            game.source_kind == SourceKind::Directory
-                || component.kind.as_deref() != Some("archive")
+            rom_file.is_none()
+                && (game.source_kind != SourceKind::Archive
+                    || component.kind.as_deref() != Some("archive"))
         })
         .collect();
     let mut detail = json!({
@@ -286,6 +321,18 @@ pub(super) fn game_details(game: &GameRecord) -> Value {
         "assets": asset_urls(game),
         "screenshots": screenshot_urls(game),
     });
+    if let Some(platform) = &game.platform {
+        detail["platform"] = json!(platform);
+    }
+    if let Some(platform) = &game.platform_override {
+        detail["platform_override"] = json!(platform);
+    }
+    if let Some(format) = rom_format(game) {
+        detail["rom_format"] = json!(format);
+    }
+    if let Some(name) = rom_file.and_then(FsPath::file_name) {
+        detail["source_file_name"] = json!(name.to_string_lossy());
+    }
     if game.source_kind == SourceKind::Archive {
         if let Some(format) = archive_format(game) {
             detail["archive_format"] = json!(format);
@@ -319,6 +366,23 @@ fn single_archive_file(game: &GameRecord) -> Option<(&FsPath, Cow<'_, str>)> {
         }
         _ => None,
     }
+}
+
+fn single_rom_file(game: &GameRecord) -> Option<&FsPath> {
+    match game.components.as_slice() {
+        [] => Some(&game.root_path),
+        [component] if component.kind.as_deref() == Some("rom") => Some(&component.root_path),
+        _ => None,
+    }
+}
+
+fn rom_format(game: &GameRecord) -> Option<String> {
+    if game.source_kind != SourceKind::Rom {
+        return None;
+    }
+    let file = single_rom_file(game).unwrap_or_else(|| FsPath::new(&game.components[0].name));
+    let extension = file.extension()?.to_str()?;
+    (!extension.is_empty()).then(|| extension.to_ascii_lowercase())
 }
 
 pub(super) async fn get_library_cover(
@@ -436,22 +500,36 @@ pub(super) async fn download_game(
         if !principal.can_access_library(&game.library_id) {
             return Err(GAME_NOT_FOUND);
         }
-        let (download_name, root) = if game.source_kind == SourceKind::Archive {
-            if let Some((path, name)) = single_archive_file(game) {
+        let (download_name, root) = if game.source_kind != SourceKind::Directory {
+            let (single, requires_component) = if game.source_kind == SourceKind::Archive {
+                (
+                    single_archive_file(game),
+                    "multi-volume archive download requires a component parameter",
+                )
+            } else {
+                (
+                    single_rom_file(game)
+                        .and_then(|path| Some((path, path.file_name()?.to_string_lossy()))),
+                    "multi-file ROM download requires a component parameter",
+                )
+            };
+            if let Some((path, name)) = single {
                 if component.is_some_and(|name| !name.is_empty()) {
                     return Err(component_not_found);
                 }
                 (name.into_owned(), path.to_path_buf())
             } else {
-                let name = named_component.ok_or(ApiError::BadRequest(
-                    "multi-volume archive download requires a component parameter",
-                ))?;
-                let volume = game
+                let name = named_component.ok_or(ApiError::BadRequest(requires_component))?;
+                let component = game
                     .components
                     .iter()
-                    .find(|volume| volume.kind.as_deref() == Some("volume") && volume.name == name)
+                    .find(|component| {
+                        component.name == name
+                            && (game.source_kind == SourceKind::Rom
+                                || component.kind.as_deref() == Some("volume"))
+                    })
                     .ok_or(component_not_found)?;
-                (volume.name.clone(), volume.root_path.clone())
+                (component.name.clone(), component.root_path.clone())
             }
         } else if let Some(name) = named_component {
             let component = game
@@ -472,10 +550,9 @@ pub(super) async fn download_game(
         SourceKind::Directory => {
             distribution::download(id, download_name, root, ZipLimits::STANDARD).await?
         }
-        SourceKind::Archive => {
-            distribution::download_file(id, root, download_name, request).await?
+        SourceKind::Archive | SourceKind::Rom => {
+            distribution::download_file(id, root, download_name, source_kind, request).await?
         }
-        SourceKind::Rom => return Err(ApiError::BadRequest("ROM download is unavailable")),
     };
     Ok(response)
 }

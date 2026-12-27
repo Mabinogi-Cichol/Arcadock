@@ -34,8 +34,20 @@ pub(super) async fn admin_overview(State(state): State<AppState>) -> Response {
 }
 
 pub(super) async fn api_meta(State(state): State<AppState>) -> Response {
+    let platforms: Vec<_> = crate::catalog::platforms()
+        .iter()
+        .map(|platform| {
+            json!({
+                "id": platform.id,
+                "name": platform.name,
+                "short_name": platform.short_name,
+                "family": platform.family,
+            })
+        })
+        .collect();
     json_response(json!({
         "languages": config::metadata_languages().collect::<Vec<_>>(),
+        "platforms": platforms,
         "default_plugins": config::DEFAULT_SCRAPER_PROVIDERS,
         "plugins": state.scraper.plugin_capabilities(),
     }))

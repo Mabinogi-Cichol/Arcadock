@@ -16,12 +16,13 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use rand_core::{OsRng, RngCore};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 
 use crate::catalog::{self as game_catalog, LibrarySnapshot};
 use crate::config::{
-    validate_scan_config, ConfigError, LibraryConfig, LibraryContentType, ScanConfig, ScraperConfig,
+    normalize_library_platform, validate_scan_config, ConfigError, LibraryConfig,
+    LibraryContentType, ScanConfig, ScraperConfig,
 };
 
 use crate::util::{format_utc, hex_encode};
@@ -78,8 +79,8 @@ pub(super) async fn scan_preview(
     let Json(ScanPreviewRequest {
         paths,
         mut scan,
-        content_type,
-        platform,
+        mut content_type,
+        mut platform,
     }) = payload.map_err(|_| ApiError::BadRequest("invalid scan preview request"))?;
     if paths.is_empty()
         || paths
@@ -91,6 +92,8 @@ pub(super) async fn scan_preview(
         ));
     }
     validate_scan_config("preview", &mut scan).map_err(library_save_error)?;
+    normalize_library_platform("preview", &mut content_type, &mut platform)
+        .map_err(library_save_error)?;
     let resolved_paths: Vec<_> = paths
         .iter()
         .map(|path| state.config.resolve_library_path(path))
@@ -140,6 +143,7 @@ fn library_rows(
                 "id": library.id,
                 "slug": library.slug(),
                 "name": library.name,
+                "content_type": library.content_type,
                 "game_count": snapshot.map_or(0, |lib| lib.game_count),
                 "error_count": snapshot.map_or(0, |lib| lib.error_count),
                 "total_size_bytes": snapshot.map_or(0, |lib| lib.total_size_bytes),
@@ -150,6 +154,9 @@ fn library_rows(
                 "scan": library.scan,
                 "scraper": library.scraper,
             });
+            if let Some(platform) = &library.platform {
+                obj["platform"] = json!(platform);
+            }
             if let Some(progress) = state.library_scan_progress(&library.id) {
                 obj["scan_progress"] = json!(progress);
             }
@@ -166,6 +173,9 @@ pub(super) struct CreateLibraryRequest {
     slug: Option<String>,
     name: String,
     paths: Vec<PathBuf>,
+    #[serde(default)]
+    content_type: LibraryContentType,
+    platform: Option<String>,
     #[serde(default)]
     scan: ScanConfig,
     scraper: Option<ScraperConfig>,
@@ -206,8 +216,8 @@ pub(super) async fn create_library(
             return Err(ApiError::LibraryExists);
         }
         libraries.push(LibraryConfig {
-            content_type: Default::default(),
-            platform: None,
+            content_type: request.content_type,
+            platform: request.platform,
             slug: request.slug,
             id: id.clone(),
             name: request.name,
@@ -225,8 +235,17 @@ pub(super) struct LibraryUpdate {
     slug: Option<String>,
     name: String,
     paths: Vec<PathBuf>,
+    content_type: Option<LibraryContentType>,
+    #[serde(default, deserialize_with = "deserialize_platform_update")]
+    platform: Option<Option<String>>,
     scan: Option<ScanConfig>,
     scraper: Option<ScraperConfig>,
+}
+
+fn deserialize_platform_update<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 pub(super) const LIBRARY_NOT_FOUND: ApiError = ApiError::NotFound("library not found");
@@ -244,6 +263,13 @@ pub(super) async fn update_library(
         let Json(update) = payload.map_err(|_| ApiError::InvalidLibrary)?;
         if let Some(scraper) = update.scraper {
             library.scraper = scraper;
+        }
+        if let Some(content_type) = update.content_type {
+            library.content_type = content_type;
+            library.platform = None;
+        }
+        if let Some(platform) = update.platform {
+            library.platform = platform;
         }
         library.slug = update.slug;
         library.name = update.name;
@@ -311,7 +337,9 @@ async fn change_libraries(
                 let now = format_utc(SystemTime::now());
                 let needs_scan = if let Some(previous) = state.db.get_library(id)? {
                     let needs_scan = previous.config.paths != target.paths
-                        || previous.config.scan != target.scan;
+                        || previous.config.scan != target.scan
+                        || previous.config.content_type != target.content_type
+                        || previous.config.platform != target.platform;
                     state.db.update_library_config(target, needs_scan, &now)?;
                     needs_scan
                 } else {

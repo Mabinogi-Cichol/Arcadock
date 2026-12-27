@@ -677,29 +677,41 @@ fn validate_libraries(libraries: &mut [LibraryConfig]) -> Result<(), ConfigError
         if library.paths.iter().any(|path| path_is_blank(path)) {
             return Err(ConfigError::BlankLibraryPath(library.id.clone()));
         }
-        library.platform = library
-            .platform
-            .take()
-            .map(|platform| platform.trim().to_ascii_lowercase())
-            .filter(|platform| !platform.is_empty());
-        match library.platform.as_deref() {
-            Some("pc") => {
-                library.content_type = LibraryContentType::Pc;
-                library.platform = None;
-            }
-            Some(platform) if crate::catalog::valid_platform_id(platform) => {
-                library.content_type = LibraryContentType::Rom;
-            }
-            Some(platform) => {
-                return Err(ConfigError::InvalidLibraryPlatform(
-                    library.id.clone(),
-                    platform.into(),
-                ));
-            }
-            None => {}
-        }
+        normalize_library_platform(
+            &library.id,
+            &mut library.content_type,
+            &mut library.platform,
+        )?;
         validate_scan_config(&library.id, &mut library.scan)?;
         validate_scraper_config(&library.id, &mut library.scraper)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_library_platform(
+    library_id: &str,
+    content_type: &mut LibraryContentType,
+    platform: &mut Option<String>,
+) -> Result<(), ConfigError> {
+    *platform = platform
+        .take()
+        .map(|platform| platform.trim().to_ascii_lowercase())
+        .filter(|platform| !platform.is_empty());
+    match platform.as_deref() {
+        Some("pc") => {
+            *content_type = LibraryContentType::Pc;
+            *platform = None;
+        }
+        Some(platform) if crate::catalog::valid_platform_id(platform) => {
+            *content_type = LibraryContentType::Rom;
+        }
+        Some(platform) => {
+            return Err(ConfigError::InvalidLibraryPlatform(
+                library_id.into(),
+                platform.into(),
+            ));
+        }
+        None => {}
     }
     Ok(())
 }

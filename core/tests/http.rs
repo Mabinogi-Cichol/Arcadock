@@ -300,10 +300,11 @@ fn fields(response: &Value, expected: impl IntoIterator<Item = (&'static str, Va
 
 fn assert_library_row(row: &Value, id: &str, counts: [u32; 3], covers: &[String]) {
     let [games, paths, errors] = counts;
-    assert_eq!(row.as_object().unwrap().len(), 10);
+    assert_eq!(row.as_object().unwrap().len(), 11);
     assert_eq!(row["id"], id);
     assert_eq!(row["slug"], format!("库-{id}"));
     assert_eq!(row["name"], format!("库 {id}"));
+    assert_eq!(row["content_type"], "pc");
     assert_eq!(row["game_count"], games);
     assert_eq!(row["path_count"], paths);
     assert_eq!(row["error_count"], errors);
@@ -414,6 +415,7 @@ async fn r3_filters_games_and_only_exposes_public_fields() {
                     ("/library_id", json!("pc")),
                     ("/folder_name", json!("Moon Folder")),
                     ("/source_kind", json!("directory")),
+                    ("/platform", json!("pc")),
                     ("/title", json!("Night Lake")),
                     ("/version", json!("1.0")),
                     ("/size_bytes", json!(0)),
@@ -424,7 +426,7 @@ async fn r3_filters_games_and_only_exposes_public_fields() {
                     ("/assets", json!({"cover_p":fixture.url("/assets/cover_p")})),
                 ],
             );
-            assert_eq!(games[0].as_object().unwrap().len(), 12);
+            assert_eq!(games[0].as_object().unwrap().len(), 13);
         }
     }
     assert_not_found(
@@ -527,6 +529,7 @@ async fn r5_returns_complete_game_detail_or_json_404() {
             ("/download_url", json!(fixture.url("/download"))),
             ("/category_path", json!([])),
             ("/components", json!([])),
+            ("/platform", json!("pc")),
             (
                 "/launch",
                 json!({"exe":"bin/run.exe","args":"","working_dir":"bin"}),
@@ -540,7 +543,7 @@ async fn r5_returns_complete_game_detail_or_json_404() {
             ("/screenshots", json!([])),
         ],
     );
-    assert_eq!(game.as_object().unwrap().len(), 19);
+    assert_eq!(game.as_object().unwrap().len(), 20);
     assert_eq!(game["steam"].as_object().unwrap().len(), 2);
     assert_eq!(game["steam"]["proton"].as_object().unwrap().len(), 3);
     assert_not_found(client.get("/api/v1/games/missing").await).await;
@@ -1710,6 +1713,329 @@ async fn archive_sources_extend_list_detail_and_scan_preview() {
 
 const ARCHIVE_SOURCE_BYTES: &[u8] = b"0123456789abcdef";
 
+fn rom_source_fixture() -> AdminFixture {
+    let fixture = AdminFixture::new();
+    fs::write(
+        &fixture.config_path,
+        "[[libraries]]\nid = 'local'\nname = 'ROMs'\npaths = ['repo']\ncontent_type = 'rom'\n",
+    )
+    .unwrap();
+    let repo = fixture.temp.path().join("repo");
+    mkdir(&repo, "Wrapped");
+    mkdir(&repo, "PS1");
+    mkdir(&repo, "Unpacked/PS3_GAME");
+    for path in [
+        "游戏.GBA",
+        "Wrapped/卡带.NSP",
+        "Loose.zip",
+        "PS1/Track.bin",
+        "PS1/Multi (Disc 1).chd",
+        "PS1/Multi (Disc 2).chd",
+        "Unpacked/PS3_GAME/PARAM.SFO",
+        "Unpacked/game.exe",
+    ] {
+        fs::write(repo.join(path), ARCHIVE_SOURCE_BYTES).unwrap();
+    }
+    fs::write(repo.join("PS1/Album.cue"), b"FILE Track.bin BINARY\n").unwrap();
+    fixture
+}
+
+#[tokio::test]
+async fn rom_platform_filters_scope_etags_and_metadata_overrides_restore_inference() {
+    let fixture = rom_source_fixture();
+    let router = fixture.router(true, false);
+    let admin = Client::new(&router).admin();
+    let url = |platform: &str| format!("{GAMES}?platform={platform}");
+    let switch = admin.get(&url("SWITCH")).await;
+    let switch_etag = switch.headers()[header::ETAG].clone();
+    let games = ok(switch).await;
+    let switch_games = games["games"].as_array().unwrap();
+    assert_eq!(switch_games.len(), 1);
+    assert_eq!(switch_games[0]["platform"], "switch");
+    assert_eq!(switch_games[0]["rom_format"], "nsp");
+    let wrapped_id = switch_games[0]["id"].as_str().unwrap();
+    let unassigned = admin.get(&url("Unassigned")).await;
+    let unassigned_etag = unassigned.headers()[header::ETAG].clone();
+    let unassigned = ok(unassigned).await;
+    let unassigned = unassigned["games"].as_array().unwrap();
+    assert_eq!(unassigned.len(), 1);
+    assert_eq!(unassigned[0]["folder_name"], "Loose");
+    assert_eq!(unassigned[0]["rom_format"], "zip");
+    assert!(unassigned[0].get("platform").is_none());
+    assert_ne!(switch_etag, unassigned_etag);
+    assert_ne!(admin.get(GAMES).await.headers()[header::ETAG], switch_etag);
+    for (platform, etag, status) in [
+        ("switch", &switch_etag, Status::NOT_MODIFIED),
+        ("gba", &switch_etag, Status::OK),
+        ("NoNe", &unassigned_etag, Status::NOT_MODIFIED),
+    ] {
+        let request = Request::get(url(platform))
+            .header(header::AUTHORIZATION, TOKEN)
+            .header(header::IF_NONE_MATCH, etag)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "{platform}");
+        if platform == "gba" {
+            let games = ok(response).await;
+            assert_eq!(games["games"].as_array().unwrap().len(), 1);
+            assert_eq!(games["games"][0]["platform"], "gba");
+            assert_eq!(games["games"][0]["rom_format"], "gba");
+        }
+    }
+
+    let ps3 = admin.read(&url("ps3")).await;
+    assert_eq!(ps3["games"][0]["source_kind"], "directory");
+    assert!(ps3["games"][0].get("rom_format").is_none());
+    for id in [wrapped_id, ps3["games"][0]["id"].as_str().unwrap()] {
+        let path = format!("/api/v1/admin/games/{id}/executables");
+        assert_eq!(admin.read(&path).await, json!({"executables": []}));
+    }
+
+    let meta_url = format!("/api/v1/admin/games/{wrapped_id}/meta");
+    let detail_url = format!("{GAMES}/{wrapped_id}");
+    let meta_path = fixture.data.join("meta").join(wrapped_id).join("meta.json");
+    for clear in [Value::Null, json!("  ")] {
+        let detail = ok(admin.put(&meta_url, r#"{"platform":" GBA "}"#).await).await;
+        assert_eq!(detail["platform"], "gba");
+        assert_eq!(detail["platform_override"], "gba");
+        assert_eq!(admin.read(&detail_url).await, detail);
+        assert_eq!(admin.read(&url("switch")).await["games"], json!([]));
+        let stored = fs::read(&meta_path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stored).unwrap()["platform"],
+            "gba"
+        );
+        assert_error(
+            admin.put(&meta_url, r#"{"platform":"unknown"}"#).await,
+            Status::BAD_REQUEST,
+            "INVALID_META",
+        )
+        .await;
+        assert_eq!(fs::read(&meta_path).unwrap(), stored);
+
+        let detail = ok(admin
+            .put(&meta_url, json!({"platform": clear}).to_string())
+            .await)
+        .await;
+        assert_eq!(detail["platform"], "switch");
+        assert!(detail.get("platform_override").is_none());
+        assert_eq!(admin.read(&detail_url).await, detail);
+        let stored: Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        assert!(stored.get("platform").is_none());
+    }
+}
+
+#[tokio::test]
+async fn single_rom_downloads_preserve_file_names_and_support_head_range_and_if_range() {
+    let fixture = rom_source_fixture();
+    let router = fixture.router(true, false);
+    let admin = Client::new(&router).admin();
+    let repo = fixture.temp.path().join("repo");
+    for (path, file_name, format, content_type, encoded) in [
+        (
+            "游戏.GBA",
+            "游戏.GBA",
+            "gba",
+            "application/octet-stream",
+            "%E6%B8%B8%E6%88%8F.GBA",
+        ),
+        (
+            "Wrapped",
+            "卡带.NSP",
+            "nsp",
+            "application/octet-stream",
+            "%E5%8D%A1%E5%B8%A6.NSP",
+        ),
+        (
+            "Loose.zip",
+            "Loose.zip",
+            "zip",
+            "application/zip",
+            "Loose.zip",
+        ),
+    ] {
+        let id = compute_item_id("local", &repo.join(path));
+        let detail = admin.read(&format!("{GAMES}/{id}")).await;
+        assert_eq!(detail["source_kind"], "rom");
+        assert_eq!(detail["rom_format"], format);
+        assert_eq!(detail["source_file_name"], file_name);
+        assert_eq!(detail["components"], json!([]));
+        let url = detail["download_url"].as_str().unwrap();
+        let send = |method: &str, range: Option<&str>, validator: Option<&str>| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(url)
+                .header(header::AUTHORIZATION, TOKEN);
+            if let Some(range) = range {
+                request = request.header(header::RANGE, range);
+            }
+            if let Some(validator) = validator {
+                request = request.header(header::IF_RANGE, validator);
+            }
+            router.clone().oneshot(request.body(Body::empty()).unwrap())
+        };
+        let head = send("HEAD", None, None).await.unwrap();
+        let modified = head.headers()[header::LAST_MODIFIED].clone();
+        for (method, response) in [
+            ("HEAD", head),
+            ("GET", send("GET", None, None).await.unwrap()),
+        ] {
+            assert_eq!(response.status(), Status::OK);
+            let headers = response.headers();
+            assert_eq!(headers[header::CONTENT_LENGTH], "16");
+            assert_eq!(headers[header::ACCEPT_RANGES], "bytes");
+            assert_eq!(headers[header::CONTENT_TYPE], content_type);
+            assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
+            assert_eq!(headers[header::VARY], "Cookie");
+            assert_eq!(headers[header::LAST_MODIFIED], modified);
+            let ascii = file_name.replace(|ch: char| !ch.is_ascii(), "_");
+            assert_eq!(
+                headers[header::CONTENT_DISPOSITION],
+                format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")
+            );
+            let expected = if method == "HEAD" {
+                &[][..]
+            } else {
+                ARCHIVE_SOURCE_BYTES
+            };
+            assert_eq!(
+                to_bytes(response.into_body(), 1024).await.unwrap(),
+                expected
+            );
+        }
+        for validator in [None, Some(modified.to_str().unwrap())] {
+            let response = send("GET", Some("bytes=4-9"), validator).await.unwrap();
+            assert_eq!(response.status(), Status::PARTIAL_CONTENT);
+            assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 4-9/16");
+            assert_eq!(response.headers()[header::CONTENT_LENGTH], "6");
+            assert_eq!(
+                to_bytes(response.into_body(), 1024).await.unwrap(),
+                &ARCHIVE_SOURCE_BYTES[4..10]
+            );
+        }
+        let response = send("GET", Some("bytes=16-"), None).await.unwrap();
+        assert_eq!(response.status(), Status::RANGE_NOT_SATISFIABLE);
+        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes */16");
+        let response = send("GET", Some("bytes=4-9"), Some("\"stale\""))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), Status::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap(),
+            ARCHIVE_SOURCE_BYTES
+        );
+        assert_not_found(admin.get(&format!("{url}?component=internal")).await).await;
+    }
+}
+
+#[tokio::test]
+async fn multi_component_rom_downloads_require_exact_indexed_names() {
+    let fixture = rom_source_fixture();
+    let router = fixture.router(true, false);
+    let admin = Client::new(&router).admin();
+    for (path, format, first, second, second_kind, query) in [
+        (
+            "Album.cue",
+            "cue",
+            "Album.cue",
+            "Track.bin",
+            "track",
+            "Track.bin",
+        ),
+        (
+            "Multi (Disc 1).chd",
+            "chd",
+            "Multi (Disc 1).chd",
+            "Multi (Disc 2).chd",
+            "disc",
+            "Multi%20%28Disc%202%29.chd",
+        ),
+    ] {
+        let id = compute_item_id("local", &fixture.temp.path().join("repo/PS1").join(path));
+        let detail = admin.read(&format!("{GAMES}/{id}")).await;
+        assert_eq!(detail["rom_format"], format);
+        assert_eq!(detail["platform"], "psx");
+        assert!(detail.get("source_file_name").is_none());
+        let components = detail["components"].as_array().unwrap();
+        assert_eq!(components.len(), 2);
+        assert_eq!(components[0]["name"], first);
+        assert_eq!(components[1]["name"], second);
+        assert_eq!(components[1]["kind"], second_kind);
+        let url = detail["download_url"].as_str().unwrap();
+        for query in ["", "?component=", "?component=%20"] {
+            let error = json_body(
+                admin.get(&format!("{url}{query}")).await,
+                Status::BAD_REQUEST,
+            )
+            .await;
+            assert_eq!(
+                error["error"]["message"],
+                "multi-file ROM download requires a component parameter"
+            );
+        }
+        for wrong in [query.to_ascii_lowercase(), format!("%2e%2e%2f{query}")] {
+            assert_not_found(admin.get(&format!("{url}?component={wrong}")).await).await;
+        }
+        let request = Request::get(format!("{url}?component={query}"))
+            .header(header::AUTHORIZATION, TOKEN)
+            .header(header::RANGE, "bytes=4-9")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), Status::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 4-9/16");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/octet-stream"
+        );
+        assert!(response.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .ends_with(&format!("filename*=UTF-8''{query}")));
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap(),
+            &ARCHIVE_SOURCE_BYTES[4..10]
+        );
+    }
+}
+
+#[tokio::test]
+async fn rom_downloads_reject_files_and_wrappers_replaced_by_symlinks() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    let fixture = rom_source_fixture();
+    let admin = fixture.admin();
+    let repo = fixture.temp.path().join("repo");
+    let outside = mkdir(fixture.temp.path(), "outside");
+    let secret = outside.join("卡带.NSP");
+    fs::write(&secret, b"outside content").unwrap();
+    for (name, is_file) in [("游戏.GBA", true), ("Wrapped", false)] {
+        let path = repo.join(name);
+        let id = compute_item_id("local", &path);
+        let url = format!("{GAMES}/{id}/download");
+        expect_status(admin.get(&url).await, Status::OK);
+        fs::rename(&path, path.with_extension("moved")).unwrap();
+        let link = if is_file {
+            symlink_file(&secret, &path)
+        } else {
+            symlink_dir(&outside, &path)
+        };
+        if let Err(error) = link {
+            if cfg!(windows) && error.raw_os_error() == Some(1314) {
+                eprintln!("skipping ROM symlink assertion requiring Windows privileges: {error}");
+                continue;
+            }
+            panic!("could not create symlink: {error}");
+        }
+        let error = json_body(admin.get(&url).await, Status::NOT_FOUND).await;
+        assert_eq!(error["error"]["message"], "game file not found");
+    }
+}
+
 fn archive_source_fixture() -> AdminFixture {
     let fixture = AdminFixture::new();
     fs::write(&fixture.config_path,
@@ -1987,6 +2313,148 @@ async fn library_scan_settings_persist_and_trigger_a_scan_without_path_changes()
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
+}
+
+#[tokio::test]
+async fn rom_library_crud_rescans_when_content_type_or_platform_changes() {
+    let fixture = AdminFixture::new();
+    for path in ["mixed", "fixed"] {
+        fs::write(mkdir(fixture.temp.path(), path).join("Game.zip"), b"rom").unwrap();
+    }
+    let state = fixture.state(true, false);
+    let admin = Client::new(&build_app(state.clone())).admin();
+    for (id, payload, platform) in [
+        (
+            "mixed",
+            r#"{"id":"mixed","name":"Mixed","paths":["mixed"],"content_type":"rom"}"#,
+            None,
+        ),
+        (
+            "fixed",
+            r#"{"id":"fixed","name":"Fixed","paths":["fixed"],"content_type":"rom","platform":" Switch "}"#,
+            Some("switch"),
+        ),
+    ] {
+        json_body(admin.post(ADMIN_LIBRARIES, payload).await, Status::CREATED).await;
+        wait_for_library_scan(&state, id).await;
+        for route in [LIBRARIES, ADMIN_LIBRARIES] {
+            let list = admin.read(route).await;
+            let library = list["libraries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|lib| lib["id"] == id)
+                .unwrap();
+            assert_eq!(library["content_type"], "rom");
+            assert_eq!(library.get("platform").and_then(Value::as_str), platform);
+        }
+        let games = admin.read(&format!("{GAMES}?library={id}")).await;
+        assert_eq!(games["games"][0]["source_kind"], "rom");
+        assert_eq!(
+            games["games"][0].get("platform").and_then(Value::as_str),
+            platform
+        );
+    }
+
+    let url = format!("{ADMIN_LIBRARIES}/fixed");
+    for (payload, content_type, platform, source_kind, game_platform) in [
+        (json!({}), "rom", Some("switch"), "rom", Some("switch")),
+        (json!({"platform": null}), "rom", None, "rom", None),
+        (
+            json!({"platform": " GBA "}),
+            "rom",
+            Some("gba"),
+            "rom",
+            Some("gba"),
+        ),
+        (json!({"content_type": "rom"}), "rom", None, "rom", None),
+        (
+            json!({"platform": "switch"}),
+            "rom",
+            Some("switch"),
+            "rom",
+            Some("switch"),
+        ),
+        (
+            json!({"content_type": "pc"}),
+            "pc",
+            None,
+            "archive",
+            Some("pc"),
+        ),
+        (json!({"content_type": "rom"}), "rom", None, "rom", None),
+    ] {
+        let mut payload = payload;
+        payload["name"] = json!("Renamed");
+        payload["paths"] = json!(["fixed"]);
+        ok(admin.put(&url, payload.to_string()).await).await;
+        wait_for_library_scan(&state, "fixed").await;
+        for route in [&url, &format!("{LIBRARIES}/fixed")] {
+            let detail = admin.read(route).await;
+            let lib = &detail["library"];
+            assert_eq!(lib["content_type"], content_type, "{payload}");
+            assert_eq!(
+                lib.get("platform").and_then(Value::as_str),
+                platform,
+                "{payload}"
+            );
+        }
+        let games = admin.read(&format!("{GAMES}?library=fixed")).await;
+        assert_eq!(games["games"][0]["source_kind"], source_kind, "{payload}");
+        assert_eq!(
+            games["games"][0].get("platform").and_then(Value::as_str),
+            game_platform,
+            "{payload}"
+        );
+    }
+    ok(admin.delete(&url).await).await;
+    assert_not_found(admin.get(&url).await).await;
+}
+
+#[tokio::test]
+async fn rom_scan_preview_normalizes_and_validates_platform() {
+    let fixture = AdminFixture::new();
+    fs::write(
+        mkdir(fixture.temp.path(), "preview").join("Game.zip"),
+        b"rom",
+    )
+    .unwrap();
+    let admin = fixture.admin();
+    let url = format!("{ADMIN_LIBRARIES}/scan-preview");
+    for (payload, kind, platform) in [
+        (
+            r#"{"paths":["preview"],"platform":" Switch "}"#,
+            "rom",
+            Some("switch"),
+        ),
+        (
+            r#"{"paths":["preview"],"content_type":"rom","platform":"  "}"#,
+            "rom",
+            None,
+        ),
+        (
+            r#"{"paths":["preview"],"content_type":"rom","platform":" PC "}"#,
+            "archive",
+            Some("pc"),
+        ),
+    ] {
+        let preview = ok(admin.post(&url, payload).await).await;
+        assert_eq!(preview["total_games"], 1);
+        let item = &preview["items"][0];
+        assert_eq!(item["source_kind"], kind);
+        assert_eq!(item.get("platform").and_then(Value::as_str), platform);
+    }
+    assert_error(
+        admin
+            .post(
+                &url,
+                r#"{"paths":["preview"],"content_type":"rom","platform":"unknown"}"#,
+            )
+            .await,
+        Status::BAD_REQUEST,
+        "INVALID_LIBRARY",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -2995,6 +3463,29 @@ async fn metadata_api_reports_authoritative_languages_and_plugins() {
         ])
     );
     assert_eq!(body["default_plugins"], json!(["steam", "vndb"]));
+    let platforms = body["platforms"].as_array().unwrap();
+    assert_eq!(platforms.len(), 32);
+    assert_eq!(
+        platforms
+            .iter()
+            .map(|platform| platform["id"].as_str().unwrap())
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        32
+    );
+    assert!(platforms.iter().all(|platform| {
+        ["id", "name", "short_name", "family"].iter().all(|field| {
+            platform[*field]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        })
+    }));
+    assert!(platforms.contains(&json!({
+        "id": "switch",
+        "name": "Nintendo Switch",
+        "short_name": "Switch",
+        "family": "nintendo",
+    })));
     let plugins = body["plugins"].as_array().unwrap();
     let steam = plugins
         .iter()
@@ -3007,6 +3498,7 @@ async fn metadata_api_reports_authoritative_languages_and_plugins() {
             "name": "Steam",
             "enabled": true,
             "capabilities": ["metadata", "artwork"],
+            "supported_platforms": [],
             "external_id_key": "steam",
             "id_patterns": [{"prefix": "appid", "separators": [":", "="], "include_prefix": false}],
         })
