@@ -13,6 +13,7 @@
 - 已落盘设计方案 [design.md](design.md) 并更新 [功能索引](../README.md)。遵循 `AGENTS.md`「设计与施工分轮」规范，本轮未修改任何 `core/` 或 `web/` 代码，停下等待用户确认方案后再进入施工。
 - **2026-12-27（阶段 1 完成，提交 `6219070`）**：经 Codex Worker（`gpt-6.2-sol`，`thread_id: 01a2b68f-5a28-7480-ae72-3d9865979430`）完成标准平台注册表（32 个平台、`core/src/catalog/platform.rs`）、库级 `content_type` / `platform` 配置归一化校验、`SourceKind::Rom` 枚举、`GameRecord` / `LibrarySnapshot` 平台字段与 `meta.json` `platform` 覆盖（联动 `Catalog` ETag），以及幂等 SQLite Schema `v2 -> v3` 迁移与存量 PC 游戏回填 `'pc'`。验证结果（临时副本逐字节对齐工作区执行）：`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过、`config::`（18 通过）、`db::`（18 通过）、`catalog::`（36 通过）、`m2_saves_meta_and_immediately_updates_detail_and_etag`（1 通过）。
 - **2026-12-27（阶段 2 完成，提交 `7ce20da`）**：经 Codex Worker（`gpt-6.2-sol`，`thread_id: 01a2b69b-dbf2-7e62-87a8-5148913b0628`）新增 `core/src/catalog/rom.rs` 并接入 `discovery.rs`、`scanner.rs`、`admin_libraries.rs`、`inspect.rs`，实现光盘描述文件（`.cue`/`.gdi`/`.mds`/`.ccd`）轨道吸纳（拒绝跨目录引用）、`.m3u` 与 Redump `(Disc N)` 多碟聚合、包裹式 ROM 与 Switch/3DS/PKG 同游戏多包聚合（`base`/`update`/`dlc`/`rom_part`）、四级平台推断及 `.md` Markdown 附件与 Mega Drive ROM 区分。验证结果：`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过、`catalog::`（41 通过、0 失败）。
+- **2026-12-27（阶段 3 完成，提交 `a9beea7`）**：经 Codex Worker（`gpt-6.2-sol`，`thread_id: 01a2b6a7-2052-7fa3-a8db-8ed80e45a9f4`）完成 `core/src/plugin/matcher.rs` 四项 ROM 命名清洗（前导序号/年份双查询、ROM 元标签识别与单字/纯数字标题保护、主机序列号与 Scene 尾缀剥离、No-Intro 倒装冠词还原），保持 `api_version = 1` 扩展 `PluginContext.platform`/`source_kind`、`SearchCandidate.platforms` 同平台优先消歧（空数组保持原分值不变）、`PluginManifest.supported_platforms` 校验与能力输出，并在 `plugins/{vndb,dlsite,getchu}/plugin.toml` 中标注 `supported_platforms = ["pc"]`。验证结果：`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过、`plugin::`（82 通过、0 失败）。
 
 ---
 
@@ -20,6 +21,6 @@
 
 - [x] 阶段 1：标准平台注册表、配置模型与 SQLite Schema v3 迁移（`6219070`）
 - [x] 阶段 2：ROM 扫描发现、多轨光盘（`.cue+.bin`/`.gdi`/`.mds`）与多碟/多包聚合引擎（`7ce20da`）
-- [ ] 阶段 3：No-Intro / Redump / Switch 命名清洗与刮削平台上下文扩展
+- [x] 阶段 3：No-Intro / Redump / Switch 命名清洗与刮削平台上下文扩展（`a9beea7`）
 - [ ] 阶段 4：ROM HTTP `Range` 直传分发与 API 契约集成
 - [ ] 阶段 5：Web 前端交互适配、Mock 夹具与端到端闭环验收
