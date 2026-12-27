@@ -23,6 +23,7 @@ use matcher::{
 use runtime::{
     FetchRequest, PluginContext, PluginRuntime, PluginScript, PluginTestResult, SearchCandidate,
 };
+pub use settings::UpdateNetworkSettingsRequest;
 use settings::{NetworkSettings, PluginSettings, PluginSettingsEntry};
 use writer::{merge_and_write_meta, ApplyResult};
 
@@ -349,6 +350,49 @@ mod tests {
             &[],
             Path::new("."),
         )))
+    }
+
+    #[tokio::test]
+    async fn network_settings_patch_preserves_credentials_until_explicitly_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ScraperManager::load(dir.path().into(), manager_catalog())
+            .await
+            .unwrap();
+        let proxy = "http://user:password@example.com:8080";
+        let full = serde_json::from_value::<UpdateNetworkSettingsRequest>(json!({
+            "proxy_url": proxy,
+            "request_timeout_secs": 20,
+        }))
+        .unwrap();
+        manager.update_network_settings(full).await.unwrap();
+
+        let timeout = serde_json::from_value::<UpdateNetworkSettingsRequest>(json!({
+            "request_timeout_secs": 30,
+        }))
+        .unwrap();
+        let public = manager.update_network_settings(timeout).await.unwrap();
+        assert_eq!(public.proxy_url, "http://example.com:8080/");
+        assert_eq!(public.request_timeout_secs, 30);
+        let stored = PluginSettings::load(&manager.db).unwrap();
+        assert_eq!(stored.network().proxy_url, proxy);
+        assert_eq!(stored.network().request_timeout_secs, 30);
+        assert_eq!(manager.registry().transport.network().proxy_url, proxy);
+        assert_eq!(
+            manager.registry().transport.network().request_timeout_secs,
+            30
+        );
+
+        let clear = serde_json::from_value::<UpdateNetworkSettingsRequest>(json!({
+            "proxy_url": "",
+        }))
+        .unwrap();
+        let public = manager.update_network_settings(clear).await.unwrap();
+        assert_eq!(public.proxy_url, "");
+        assert_eq!(public.request_timeout_secs, 30);
+        let stored = PluginSettings::load(&manager.db).unwrap();
+        assert_eq!(stored.network().proxy_url, "");
+        assert_eq!(stored.network().request_timeout_secs, 30);
+        assert_eq!(manager.registry().transport.network().proxy_url, "");
     }
 
     #[tokio::test]

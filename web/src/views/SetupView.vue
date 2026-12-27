@@ -4,7 +4,7 @@ import { useRouter } from 'vue-router'
 import { ApiError } from '../api'
 import { setup } from '../state/auth'
 import { accountError, usernameHint, validUsername, validPassword, passwordHint } from '../utils/validation'
-import { refreshCatalog } from '../state/catalog'
+import { catalog, refreshCatalog } from '../state/catalog'
 import { toast } from '../state/toast'
 import { isDarkTheme, toggleTheme } from '../utils/theme'
 import FluentIcon from '../components/FluentIcon.vue'
@@ -43,7 +43,9 @@ async function submit() {
     })
     await refreshCatalog()
     toast('超级管理员账户已创建')
-    await router.replace('/')
+    await router.replace(catalog.libraries.length === 0 && catalog.overview?.config_writable
+      ? { path: '/console', query: { tab: 'libraries', create: '1' } }
+      : '/')
   } catch (e) {
     if (e instanceof ApiError && e.code === 'ALREADY_INITIALIZED') {
       error.value = '实例已完成初始化，正在跳转登录页…'

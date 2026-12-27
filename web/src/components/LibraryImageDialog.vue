@@ -29,6 +29,7 @@ const dragOver = ref(false)
 const busy = ref(false)
 const error = ref('')
 const currentCoverUrl = ref<string | null>(props.library.cover_url)
+const confirmReset = ref(false)
 
 const sourceLabel = computed(() => {
   if (currentCoverUrl.value) return '自定义封面'
@@ -70,6 +71,7 @@ async function uploadFile(file: File) {
   }
   busy.value = true
   error.value = ''
+  confirmReset.value = false
   try {
     const response = await api.uploadLibraryCover(props.library.id, file)
     currentCoverUrl.value = response.cover_url
@@ -202,14 +204,20 @@ async function resetCover() {
 
     <div class="actions image-dialog-actions">
       <button
-        v-if="currentCoverUrl"
+        v-if="currentCoverUrl && !confirmReset"
         type="button"
         class="danger-button"
         :disabled="busy"
-        @click="resetCover"
+        @click="confirmReset = true"
       >
         恢复自动拼贴
       </button>
+      <template v-else-if="currentCoverUrl">
+        <button type="button" class="danger-button" :disabled="busy" @click="resetCover">
+          确认恢复
+        </button>
+        <button type="button" :disabled="busy" @click="confirmReset = false">取消</button>
+      </template>
       <button type="button" class="close-push" :disabled="busy" @click="handleClose">
         关闭
       </button>

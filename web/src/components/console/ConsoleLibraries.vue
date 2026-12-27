@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { api, type AdminLibrary, type LibraryMutationResponse } from '../../api'
 import { useLibraryActions } from '../../composables/useLibraryActions'
 import { catalog, refreshCatalog } from '../../state/catalog'
@@ -17,6 +17,7 @@ import ConsoleHeading from './ConsoleHeading.vue'
 import ConsoleLibraryCards from './ConsoleLibraryCards.vue'
 
 const router = useRouter()
+const route = useRoute()
 const { coverUpdated: updateCover } = useLibraryActions()
 const error = ref('')
 const busy = ref(false)
@@ -31,7 +32,7 @@ const canWriteConfig = computed(() => Boolean(catalog.overview?.config_writable)
 
 let loading: Promise<void> | undefined
 let mutationRevision = 0
-let active = false
+const active = ref(false)
 
 function loadLibraries() {
   if (loading) return loading
@@ -47,15 +48,32 @@ function loadLibraries() {
 }
 
 onActivated(() => {
-  active = true
+  active.value = true
   error.value = ''
   void loadLibraries()
 })
 
-onDeactivated(() => { active = false })
+onDeactivated(() => { active.value = false })
 
 watch(() => catalog.libraries.filter(lib => lib.scanning).map(lib => lib.id), (scanning, previous) => {
-  if (active && previous.some(id => !scanning.includes(id))) void loadLibraries()
+  if (active.value && previous.some(id => !scanning.includes(id))) void loadLibraries()
+})
+
+watch([active, () => route.fullPath, () => catalog.overview?.config_writable], async ([visible, fullPath, writable]) => {
+  if (!visible || route.path !== '/console' || route.query.tab !== 'libraries' || writable === undefined) return
+  const { create, edit, ...query } = route.query
+  if (create === undefined && edit === undefined) return
+
+  if (writable && typeof edit === 'string') {
+    await loadLibraries()
+    if (!active.value || route.fullPath !== fullPath) return
+    const library = libraries.value.find(lib => lib.id === edit)
+    if (library) openEditLibrary(library)
+    else if (!error.value) error.value = '未找到该游戏库。'
+  } else if (writable && create === '1') {
+    openCreateLibrary()
+  }
+  await router.replace({ path: route.path, query, hash: route.hash })
 })
 
 function openCreateLibrary() {
@@ -146,6 +164,7 @@ async function removeLibrary() {
 
   <LibraryEditorDialog
     v-if="editor"
+    :key="editing?.id"
     :library="editing"
     @close="editor = false"
     @saved="changed"

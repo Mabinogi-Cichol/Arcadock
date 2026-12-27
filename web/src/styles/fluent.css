@@ -267,7 +267,8 @@ input:not([type=checkbox]):focus, textarea:focus, select:focus, .search:focus-wi
 
 .dialog-heading { display: flex; align-items: start; justify-content: space-between; gap: 16px; }
 .notice { padding: 16px; border: 1px solid var(--stroke-subtle); border-radius: 8px; background: var(--card-fill); }
-.modal-surface { width: min(620px,100%); max-height: 90vh; overflow: auto; border-radius: 12px; padding: 24px; }
+:root:has(dialog[open]) body { overflow: hidden; }
+.modal-surface { width: min(620px,100%); max-height: 90vh; overflow: auto; overscroll-behavior: contain; border-radius: 12px; padding: 24px; }
 .modal-surface label { margin: 14px 0; }
 .modal-surface .actions { margin-top: 20px; }
 
@@ -420,6 +421,13 @@ input:not([type=checkbox]):focus, textarea:focus, select:focus, .search:focus-wi
 
 .card-menu-trigger:hover {
   background: var(--media-control-hover);
+}
+
+@media (any-pointer: coarse) {
+  .card-menu-trigger {
+    width: 40px;
+    height: 40px;
+  }
 }
 
 .card-dropdown {

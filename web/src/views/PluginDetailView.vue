@@ -81,12 +81,10 @@ watch(pluginId, () => {
   void loadPlugin()
 }, { immediate: true })
 
-async function savePlugin(enabled?: boolean) {
+const payloadValues = computed(() => {
   const target = plugin.value
-  if (!target || busy.value || loading.value) return
-  busy.value = true
-  actionError.value = ''
-  const payloadValues = Object.fromEntries(target.manifest.settings.flatMap(field => {
+  if (!target) return {}
+  return Object.fromEntries(target.manifest.settings.flatMap(field => {
     const value = values.value[field.key]
     if (field.type !== 'secret') {
       const current = target.settings.values[field.key]
@@ -96,10 +94,18 @@ async function savePlugin(enabled?: boolean) {
     if (clearKeys.value.includes(field.key)) return [[field.key, '']]
     return value === '' ? [] : [[field.key, value]]
   }))
+})
+const isDirty = computed(() => Object.keys(payloadValues.value).length > 0)
+
+async function savePlugin(enabled?: boolean) {
+  const target = plugin.value
+  if (!target || busy.value || loading.value) return false
+  busy.value = true
+  actionError.value = ''
   try {
     const data = await api.updatePlugin(
       target.manifest.id,
-      enabled === undefined ? { values: payloadValues } : { enabled }
+      enabled === undefined ? { values: payloadValues.value } : { enabled }
     )
     target.settings = data.settings
     if (enabled !== undefined) void refreshServiceMeta()
@@ -111,8 +117,10 @@ async function savePlugin(enabled?: boolean) {
     }
     testResult.value = null
     toast(enabled === undefined ? '插件配置已保存' : enabled ? '插件已启用' : '插件已停用')
+    return true
   } catch {
     actionError.value = '无法保存插件配置，请检查参数后重试。'
+    return false
   } finally {
     busy.value = false
   }
@@ -137,9 +145,11 @@ function undoSecretClear(key: string) {
 async function runTest() {
   const target = plugin.value
   if (!target || busy.value || loading.value) return
+  testResult.value = null
+  if (isDirty.value && !await savePlugin()) return
+  if (pluginId.value !== target.manifest.id || plugin.value !== target) return
   busy.value = true
   actionError.value = ''
-  testResult.value = null
   try {
     testResult.value = await api.testPlugin(target.manifest.id)
   } catch {
@@ -200,7 +210,7 @@ async function runTest() {
             <span>{{ plugin.settings.enabled ? '已启用' : '已停用' }}</span>
           </label>
           <button type="button" :disabled="busy || loading" @click="runTest">
-            <FluentIcon name="check-circle" /> 测试连接
+            <FluentIcon name="check-circle" /> {{ isDirty ? '保存并测试连接' : '测试连接' }}
           </button>
         </div>
       </header>

@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, type Detail } from '../api'
+import { api, type Detail, type Slot } from '../api'
 import { isAdmin } from '../state/auth'
 import { catalog } from '../state/catalog'
 import { errorMessage } from '../utils/validation'
-import { formatNumber, formatSize } from '../utils/format'
+import { toast } from '../state/toast'
+import { buildLaunchOptions } from '../utils/steam'
+import { copyText, formatNumber, formatSize } from '../utils/format'
 import { gamePath, libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
 import GameScrapeDialog from '../components/GameScrapeDialog.vue'
@@ -23,15 +25,56 @@ const scraping = ref(false)
 const tagsExpanded = ref(false)
 const screenshotIndex = ref<number | null>(null)
 const downloadingVolumes = ref(false)
+const triggeredVolumes = ref(new Set<string>())
+const showDownloadHelp = ref(false)
 const archiveFormat = computed(() => game.value?.archive_format?.toUpperCase())
 const volumeComponents = computed(() => game.value?.source_kind === 'archive'
   ? game.value.components.filter(component => component.kind === 'volume')
   : [])
 
+const steamFields = computed(() => {
+  if (!game.value) return []
+  const { launch, steam, source_kind } = game.value
+  return [
+    {
+      label: '启动程序路径',
+      value: launch.exe ?? '',
+      help: source_kind === 'archive' ? '解压归档后按此相对路径添加非 Steam 游戏' : '',
+    },
+    { label: '工作目录', value: launch.working_dir },
+    { label: '推荐兼容层 (Proton)', value: steam.proton.tool ?? '' },
+    { label: '启动选项 (LaunchOptions)', value: buildLaunchOptions(launch, steam.proton) },
+  ].filter(field => field.value.trim())
+})
+
+const steamAssetLabels: Record<Slot, string> = {
+  cover_p: '竖版海报',
+  cover_wide: '横版封面',
+  hero: '顶部英雄图',
+  logo: '透明徽标',
+  icon: '图标',
+}
+const steamAssets = computed(() =>
+  (Object.keys(steamAssetLabels) as Slot[])
+    .map(slot => ({ label: steamAssetLabels[slot], url: game.value?.assets[slot] }))
+    .filter(asset => asset.url)
+)
+
+async function copySteamField(value: string) {
+  try {
+    await copyText(value)
+    toast('已复制')
+  } catch (e) {
+    toast(errorMessage(e))
+  }
+}
+
 async function downloadVolumes(downloadUrl: string) {
   if (downloadingVolumes.value) return
   const volumes = volumeComponents.value
+  const triggered = triggeredVolumes.value
   downloadingVolumes.value = true
+  showDownloadHelp.value = true
   const link = document.createElement('a')
   link.hidden = true
   link.download = ''
@@ -41,11 +84,28 @@ async function downloadVolumes(downloadUrl: string) {
       if (index > 0) await new Promise(resolve => setTimeout(resolve, 275))
       link.href = api.downloadUrl(downloadUrl, volume.name)
       link.click()
+      triggered.add(volume.name)
     }
   } finally {
     link.remove()
     downloadingVolumes.value = false
   }
+}
+
+async function copyVolumeLinks(downloadUrl: string) {
+  const links = volumeComponents.value.map(volume =>
+    new URL(api.downloadUrl(downloadUrl, volume.name), document.baseURI).href)
+  try {
+    await copyText(links.join('\n'))
+    toast('已复制全部分卷直链')
+  } catch (e) {
+    toast(errorMessage(e))
+  }
+}
+
+function componentDownloadLabel(component: Detail['components'][number]) {
+  if (component.kind !== 'volume') return '仅下载此项'
+  return triggeredVolumes.value.has(component.name) ? '重新下载' : '下载此卷'
 }
 
 function moveScreenshot(step: number) {
@@ -71,6 +131,8 @@ watch(gameId, () => {
   scraping.value = false
   tagsExpanded.value = false
   screenshotIndex.value = null
+  triggeredVolumes.value = new Set()
+  showDownloadHelp.value = false
 })
 const hint = ref(false)
 const logoFailed = ref(false)
@@ -125,7 +187,12 @@ watch([game, () => route.fullPath], ([detail]) => {
   const path = gamePath(detail)
   const { from, fromLibrary, ...query } = route.query
   if (route.path !== path || from !== undefined || fromLibrary !== undefined) {
-    router.replace({ path, query, hash: route.hash })
+    const target = { path, query, hash: route.hash }
+    router.replace({
+      ...target,
+      // Vue Router merges custom state over its own URL bookkeeping.
+      state: { ...window.history.state, current: router.resolve(target).fullPath, replaced: true },
+    })
   }
 })
 
@@ -140,6 +207,17 @@ watch(
   },
   { immediate: true }
 )
+
+function closeDrawer() {
+  drawer.value = false
+  const { manage, ...query } = route.query
+  if (manage !== '1') return
+  const target = { path: route.path, query, hash: route.hash }
+  void router.replace({
+    ...target,
+    state: { ...window.history.state, current: router.resolve(target).fullPath, replaced: true },
+  })
+}
 
 function updated(next: Detail) {
   game.value = next
@@ -158,36 +236,44 @@ const returnState = computed(() => {
   return history.location === route.fullPath ? history.state : {}
 })
 
-const backTarget = computed(() => {
-  const { back, fromLibrary, from } = returnState.value
-  if (from === 'home') return '/'
-  const libraryId = typeof fromLibrary === 'string' ? fromLibrary : game.value?.library_id
-  const path = from === 'all' ? '/all' : libraryId ? pathForLibrary(libraryId) : '/'
-  if (typeof back === 'string' && (fromLibrary || from === 'all')) {
-    const previous = router.resolve(back)
-    if (previous.path === path || (fromLibrary && previous.path === '/all'
-      && typeof previous.query.library === 'string')) return previous.fullPath
+const historyBack = computed(() => {
+  const { back } = returnState.value
+  if (typeof back === 'string' && back.startsWith('/') && !/^\/(?:[/\\]|login|setup)/.test(back)) {
+    return back
   }
-  return path
+})
+
+const backTarget = computed(() => {
+  if (historyBack.value) return historyBack.value
+  const { fromLibrary, from } = returnState.value
+  if (from === 'home') return '/'
+  if (from === 'all') return '/all'
+  const libraryId = typeof fromLibrary === 'string' ? fromLibrary : game.value?.library_id
+  return libraryId ? pathForLibrary(libraryId) : '/'
 })
 
 const backLabel = computed(() => {
   const { fromLibrary, from } = returnState.value
+  if (historyBack.value?.startsWith('/console')) return '返回控制台'
   if (fromLibrary) return '返回游戏库'
   if (from === 'all') return '返回全部游戏'
   if (from === 'home') return '返回主页'
   return '返回游戏库'
 })
+
+function goBack(event: MouseEvent) {
+  if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+  event.preventDefault()
+  if (historyBack.value) router.back()
+  else void router.push(backTarget.value)
+}
 </script>
 
 <template>
   <div class="detail-page">
-    <RouterLink
-      :to="backTarget"
-      class="back-link"
-    >
+    <a :href="backTarget" class="back-link" @click="goBack">
       <FluentIcon name="back" /> {{ backLabel }}
-    </RouterLink>
+    </a>
 
     <div v-if="loading" class="empty">正在加载游戏…</div>
     <div v-else-if="error" class="empty">
@@ -229,7 +315,7 @@ const backLabel = computed(() => {
               :alt="game.title"
               @error="logoFailed = true"
             >
-            <h1 v-else>{{ game.title }}</h1>
+            <h1 v-else :title="game.title">{{ game.title }}</h1>
 
             <nav v-if="game.category_path.length" class="category-breadcrumb small" aria-label="目录分类路径">
               <RouterLink :to="pathForLibrary(game.library_id)">{{ libraryName }}</RouterLink>
@@ -285,8 +371,11 @@ const backLabel = computed(() => {
                 <template v-if="game.source_kind === 'archive'">下载归档{{ archiveFormat ? ` (${archiveFormat})` : '' }}</template>
                 <template v-else>下载游戏 (ZIP)</template>
               </a>
-              <button class="button steam-coming-soon" title="敬请期待" @click="hint = !hint">
-                <FluentIcon name="gamepad" /> 一键安装至 Steam
+              <button v-if="volumeComponents.length" type="button" @click="copyVolumeLinks(game.download_url)">
+                <FluentIcon name="copy" /> 复制全部分卷直链
+              </button>
+              <button type="button" class="button steam-coming-soon" :aria-expanded="hint" @click="hint = !hint">
+                <FluentIcon name="gamepad" /> 一键安装至 Steam <span class="chip small" aria-hidden="true">即将推出</span>
               </button>
               <button v-if="isAdmin" class="button" @click="scraping = true">
                 <FluentIcon name="wand" /> 在线刮削
@@ -296,21 +385,39 @@ const backLabel = computed(() => {
               </button>
             </div>
 
+            <p v-if="showDownloadHelp" class="hint" role="status">
+              若浏览器拦截了后续分卷，请点击地址栏旁的下载拦截图标，允许此站点下载多个文件，再点相应分卷的「重新下载」。
+            </p>
+
             <Transition name="fade-slide">
               <div v-if="hint" class="hint">
-                一键安装将在后续阶段由本地客户端支持。
-                <button
-                  v-if="isAdmin"
-                  class="text-button"
-                  @click="drawer = true; hint = false"
-                >
-                  打开管理面板
-                </button>
+                一键自动下载、添加 Steam 启动项与设置艺术图即将由轻量本地助手支持；当前可直接使用下方配置与封面手动入库。
               </div>
             </Transition>
           </div>
         </div>
       </div>
+
+      <section v-if="steamFields.length || steamAssets.length" class="about" aria-labelledby="steam-library-heading">
+        <h2 id="steam-library-heading">Steam 入库配置与封面</h2>
+        <dl v-if="steamFields.length" class="steam-fields">
+          <div v-for="field in steamFields" :key="field.label" class="steam-field">
+            <dt class="muted small">{{ field.label }}</dt>
+            <dd><code>{{ field.value }}</code></dd>
+            <dd v-if="field.help" class="muted small">{{ field.help }}</dd>
+            <dd class="steam-field-action">
+              <button type="button" :aria-label="`复制${field.label}`" @click="copySteamField(field.value)">
+                <FluentIcon name="copy" /> 复制
+              </button>
+            </dd>
+          </div>
+        </dl>
+        <div v-if="steamAssets.length" class="actions">
+          <a v-for="asset in steamAssets" :key="asset.label" :href="image(asset.url)" download class="button">
+            <FluentIcon name="download" /> {{ asset.label }}
+          </a>
+        </div>
+      </section>
 
       <section v-if="game.screenshots.length" class="about">
         <h2>预览图集</h2>
@@ -331,14 +438,17 @@ const backLabel = computed(() => {
               <span class="muted small">
                 <template v-if="component.kind !== 'volume'">{{ formatNumber(component.file_count) }} 个文件 · </template>{{ formatSize(component.size_bytes) }}
               </span>
+              <span v-if="component.kind === 'volume' && triggeredVolumes.has(component.name)" class="chip success">已触发</span>
             </div>
             <a
               :href="api.downloadUrl(game.download_url, component.name)"
-              :aria-label="`${component.kind === 'volume' ? '下载此卷' : '仅下载此项'}：${component.name}`"
+              :aria-label="`${componentDownloadLabel(component)}：${component.name}`"
               download
               class="button"
+              @click="component.kind === 'volume' && triggeredVolumes.add(component.name)"
             >
-              <FluentIcon name="download" /> {{ component.kind === 'volume' ? '下载此卷' : '仅下载此项' }}
+              <FluentIcon name="download" />
+              {{ componentDownloadLabel(component) }}
             </a>
           </li>
         </ul>
@@ -371,7 +481,7 @@ const backLabel = computed(() => {
         v-if="isAdmin && drawer"
         :game="game"
         :stamp="stamp"
-        @close="drawer = false"
+        @close="closeDrawer"
         @updated="updated"
       />
     </template>
@@ -426,6 +536,10 @@ const backLabel = computed(() => {
   padding-bottom: 8px;
 }
 .detail-copy h1 {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
   min-width: 0;
   overflow-wrap: anywhere;
   font-size: 42px;
@@ -508,6 +622,19 @@ const backLabel = computed(() => {
 .metadata { font-variant-numeric: tabular-nums; }
 
 .steam-coming-soon { color: var(--muted); }
+
+.steam-fields { display: grid; gap: 10px; margin: 0 0 16px; }
+.steam-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 3px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--stroke-subtle);
+  border-radius: 8px;
+}
+.steam-field dd { grid-column: 1; margin: 0; overflow-wrap: anywhere; }
+.steam-field .steam-field-action { grid-column: 2; grid-row: 1 / span 2; }
 
 .category-breadcrumb,
 .component-info,

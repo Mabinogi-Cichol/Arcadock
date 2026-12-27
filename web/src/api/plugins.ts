@@ -121,7 +121,7 @@ export interface ScrapeJobDetail extends ScrapeJob {
 
 export const pluginsApi = {
   getPlugins: () => request<PluginReport & { network: PluginNetworkSettings }>('/admin/plugins'),
-  updatePluginSettings: (payload: PluginNetworkSettings) =>
+  updatePluginSettings: (payload: { proxy_url?: string; request_timeout_secs: number }) =>
     sendJson<{ network: PluginNetworkSettings }>('/admin/plugins/settings', 'PUT', payload),
   updatePlugin: (id: string, payload: { enabled?: boolean; values?: Record<string, PluginSettingValue> }) =>
     sendJson<{ settings: PluginSettings }>(pluginPath(id), 'PUT', payload),

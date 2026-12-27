@@ -95,7 +95,9 @@ watch(
   <AppShell v-else>
     <RouterView v-slot="{ Component }">
       <Transition name="page-fade" mode="out-in">
-        <component :is="Component" />
+        <KeepAlive :include="['HomeView', 'LibraryView']">
+          <component :is="Component" />
+        </KeepAlive>
       </Transition>
     </RouterView>
   </AppShell>

@@ -19,7 +19,7 @@ use url::Url;
 
 use crate::config::{validate_scraper_config, ScrapeMode, ScraperConfig};
 use crate::plugin::{
-    jobs::JobStartError, run_local, runtime::FetchRequest, settings::NetworkSettings,
+    jobs::JobStartError, run_local, runtime::FetchRequest, UpdateNetworkSettingsRequest,
 };
 
 pub(super) const PLUGIN_NOT_FOUND: ApiError = ApiError::NotFound("plugin not found");
@@ -87,7 +87,7 @@ pub(super) async fn plugin_thumb(
 
 pub(super) async fn update_plugin_network(
     State(state): State<AppState>,
-    payload: Result<Json<NetworkSettings>, JsonRejection>,
+    payload: Result<Json<UpdateNetworkSettingsRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let network = scrape_payload(payload)?;
     state.scraper.initialize().await;

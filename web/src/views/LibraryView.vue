@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { useLibraryActions } from '../composables/useLibraryActions'
-import { computed, onUnmounted, ref, watch } from 'vue'
-import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
-import { api, type AdminLibrary, type Game } from '../api'
+import { computed, nextTick, onActivated, onDeactivated, onUnmounted, ref, watch } from 'vue'
+import { onBeforeRouteLeave, useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
+import { api, type AdminLibrary, type Detail, type Game } from '../api'
 import { isAdmin } from '../state/auth'
 import { activeScrapeJobs, cancelScrapeJob, jobPercent, scanPercent, scanStatusText, tasks } from '../state/tasks'
 import { catalog, refreshCatalog } from '../state/catalog'
@@ -12,6 +12,8 @@ import { formatSize } from '../utils/format'
 import { libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
 import GameCard from '../components/GameCard.vue'
+import GameManageDrawer from '../components/GameManageDrawer.vue'
+import GameScrapeDialog from '../components/GameScrapeDialog.vue'
 import LibraryCover from '../components/LibraryCover.vue'
 import LibraryEditorDialog from '../components/LibraryEditorDialog.vue'
 import LibraryScrapeDialog from '../components/LibraryScrapeDialog.vue'
@@ -23,6 +25,8 @@ type ViewMode = 'poster' | 'wide' | 'list'
 type SortBy = 'title' | 'size' | 'folder' | 'metadata'
 type SortDir = 'asc' | 'desc'
 type MetaFilter = 'all' | 'complete' | 'pending'
+
+defineOptions({ name: 'LibraryView' })
 
 const VIEW_MODE_KEY = 'arcadock:view-mode'
 const SORT_BY_KEY = 'arcadock:sort-by'
@@ -51,6 +55,8 @@ function writeStorage(key: string, value: string) {
 const route = useRoute()
 const router = useRouter()
 const libraryActions = useLibraryActions()
+const active = ref(false)
+const isListRoute = computed(() => route.name === 'library' || route.name === 'all-games')
 
 const games = ref<Game[]>([]),
   hasLoaded = ref(false),
@@ -63,12 +69,21 @@ function queryValue(key: string) {
 }
 
 function replaceFilters(query: LocationQueryRaw) {
+  if (!active.value || !isListRoute.value) return
   return router.replace({ query: { ...route.query, ...query }, hash: route.hash })
 }
 
+const searchText = ref('')
+watch([active, isListRoute, () => route.query.q], ([visible, list]) => {
+  if (visible && list) searchText.value = queryValue('q')
+})
+
 const search = computed({
-  get: () => queryValue('q'),
-  set: value => { void replaceFilters({ q: value || undefined }) },
+  get: () => searchText.value,
+  set: value => {
+    searchText.value = value
+    void replaceFilters({ q: value || undefined })
+  },
 })
 const tag = computed({
   get: () => queryValue('tag'),
@@ -119,11 +134,11 @@ const currentLibrary = computed(() =>
 )
 const libraryId = computed(() => currentLibrary.value?.id ?? libraryKey.value)
 
-watch([currentLibrary, librarySlug], ([library, slug]) => {
-  if (library?.slug && slug === library.id && slug !== library.slug) {
+watch([active, isListRoute, currentLibrary, librarySlug], ([visible, list, library, slug]) => {
+  if (visible && list && library?.slug && slug === library.id && slug !== library.slug) {
     router.replace({ path: libraryPath(library), query: route.query, hash: route.hash })
   }
-}, { immediate: true })
+})
 
 const missingLibrary = computed(
   () => !!libraryId.value && catalog.revision > 0 && !currentLibrary.value
@@ -202,18 +217,45 @@ async function load() {
 
 onUnmounted(clearFetchTimer)
 
+let loadedLibrary: string | undefined
+let loadedRevision: number | undefined
+let savedScroll: { path: string; top: number } | undefined
+
 watch(
-  [libraryId, () => catalog.revision],
-  ([nextLib], [prevLib]) => {
-    if (nextLib !== prevLib) {
+  [active, isListRoute, libraryId, () => catalog.revision],
+  ([visible, list, nextLibrary, revision]) => {
+    if (!visible || !list || (nextLibrary === loadedLibrary && revision === loadedRevision)) return
+    if (nextLibrary !== loadedLibrary) {
       showJob.value = false
       tagsExpanded.value = false
       tagSearch.value = ''
     }
-    load()
-  },
-  { immediate: true }
+    loadedLibrary = nextLibrary
+    loadedRevision = revision
+    void load()
+  }
 )
+
+onBeforeRouteLeave((_, from) => {
+  gameEditor.value = undefined
+  savedScroll = { path: from.fullPath, top: window.scrollY }
+})
+
+onActivated(async () => {
+  active.value = true
+  await nextTick()
+  const scroll = savedScroll
+  if (scroll?.path !== route.fullPath) return
+  requestAnimationFrame(() => {
+    if (active.value && scroll.path === route.fullPath) {
+      window.scrollTo({ top: scroll.top, behavior: 'instant' })
+    }
+  })
+})
+
+onDeactivated(() => {
+  active.value = false
+})
 
 const tags = computed(() => {
   const counts = new Map<string, number>()
@@ -281,11 +323,40 @@ function setCategory(value: string) {
 }
 
 function clearFilters() {
+  searchText.value = ''
   return replaceFilters({ q: undefined, tag: undefined, meta: undefined, category: undefined })
 }
 
 function libraryNameOf(id: string) {
   return catalog.libraries.find(l => l.id === id)?.name
+}
+
+const gameEditor = ref<{ kind: 'scrape' | 'manage'; game: Detail }>()
+const assetStamps = ref<Record<string, number>>({})
+let loadingGameEditor = false
+
+async function openGameEditor(kind: 'scrape' | 'manage', game: Game) {
+  if (loadingGameEditor || !isAdmin.value) return
+  const path = route.path
+  loadingGameEditor = true
+  try {
+    const detail = await api.game(game.id)
+    if (route.path === path && isAdmin.value) gameEditor.value = { kind, game: detail }
+  } catch (e) {
+    toast(`读取游戏详情失败：${errorMessage(e)}`)
+  } finally {
+    loadingGameEditor = false
+  }
+}
+
+const openScrape = (game: Game) => openGameEditor('scrape', game)
+const openManage = (game: Game) => openGameEditor('manage', game)
+
+function onGameUpdated(game: Detail) {
+  if (gameEditor.value) gameEditor.value.game = game
+  assetStamps.value[game.id] = Date.now()
+  const index = games.value.findIndex(item => item.id === game.id)
+  if (index !== -1) games.value[index] = { ...game, tags: game.steam.tags }
 }
 
 async function openManageLibrary() {
@@ -612,8 +683,19 @@ const onCoverUpdated = (url: string | null) => libraryActions.coverUpdated(image
       <div class="empty-icon">
         <FluentIcon name="all" />
       </div>
-      <h2>这里还没有游戏</h2>
-      <p>游戏库为空，或尚未完成扫描。</p>
+      <h2>{{ route.name === 'all-games' && !catalog.libraries.length ? '暂无可访问的游戏库' : '这里还没有游戏' }}</h2>
+      <template v-if="route.name === 'all-games'">
+        <p v-if="!catalog.libraries.length">
+          {{ isAdmin ? '尚未配置任何游戏库，请前往控制台创建。' : '当前账号尚未分配游戏库权限，请联系管理员处理。' }}
+        </p>
+        <p v-else>
+          {{ isAdmin ? '游戏库为空，或尚未完成扫描。可前往控制台扫描游戏库。' : '可访问的游戏库中暂无游戏。' }}
+        </p>
+        <RouterLink v-if="isAdmin" :to="{ path: '/console', query: { tab: 'libraries' } }" class="button primary">
+          前往游戏库管理
+        </RouterLink>
+      </template>
+      <p v-else>游戏库为空，或尚未完成扫描。</p>
       <button
         v-if="isAdmin && currentLibrary"
         type="button"
@@ -647,8 +729,25 @@ const onCoverUpdated = (url: string | null) => libraryActions.coverUpdated(image
         :library-name="!libraryId ? libraryNameOf(game.library_id) : undefined"
         :from-library="libraryId || undefined"
         :from="!libraryId ? 'all' : undefined"
+        :asset-stamp="assetStamps[game.id]"
+        @scrape="openScrape"
+        @manage="openManage"
       />
     </div>
+
+    <GameScrapeDialog
+      v-if="isAdmin && gameEditor?.kind === 'scrape'"
+      :game="gameEditor.game"
+      @close="gameEditor = undefined"
+      @applied="onGameUpdated"
+    />
+    <GameManageDrawer
+      v-if="isAdmin && gameEditor?.kind === 'manage'"
+      :game="gameEditor.game"
+      :stamp="catalog.revision"
+      @close="gameEditor = undefined"
+      @updated="onGameUpdated"
+    />
 
     <LibraryScrapeDialog
       v-if="isAdmin && scrapingLibrary && scrapingLibrary.id === libraryId"

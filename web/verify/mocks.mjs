@@ -265,7 +265,10 @@ export async function installMocks(page, preset, baseUrl) {
       case 'GET /auth/me': return send({ user })
       case 'GET /meta':
         return send({
-          languages: ['zh-CN', 'zh-TW', 'en', 'ja'],
+          languages: [
+            'zh-Hans', 'zh-Hant', 'en', 'ja', 'ko', 'de', 'fr', 'es', 'es-419', 'ru',
+            'pt-BR', 'pt', 'it', 'pl', 'tr', 'nl', 'uk', 'th', 'vi', 'id',
+          ],
           default_plugins: ['steam', 'vndb'],
           plugins: plugins.map(({ id, name, enabled, external_id_key, capabilities }) => ({
             id,
@@ -356,9 +359,11 @@ export async function installMocks(page, preset, baseUrl) {
       }
       case 'GET /admin/plugins': return send({ plugins, errors: [], network })
       case 'POST /admin/plugins/reload': return send({ plugins, errors: [] })
-      case 'PUT /admin/plugins/settings':
-        network = body()
+      case 'PUT /admin/plugins/settings': {
+        const { proxy_url = network.proxy_url, request_timeout_secs = network.request_timeout_secs } = body()
+        network = { proxy_url, request_timeout_secs }
         return send({ network })
+      }
       case 'GET /admin/scrape/jobs':
         return send({ jobs: [...jobs.values()].map(({ items, ...job }) => job).reverse() })
     }

@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import BaseModal from './BaseModal.vue'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, useId, watch } from 'vue'
 import { api, scrapeModeLabels, type ScraperConfig, type LibraryMutationResponse, type AdminLibrary, type AdminLibraryPath, type ScanConfig, type ScanMode, type ScanPreviewResult, type SystemSettings } from '../api'
 import { loadServiceMeta, serviceMeta } from '../state/meta'
+import { useLibraryActions } from '../composables/useLibraryActions'
+import { toast } from '../state/toast'
 import { errorMessage } from '../utils/validation'
 import { metadataLanguages, metadataLanguageName } from '../utils/language'
 import DirPickerDialog from './DirPickerDialog.vue'
@@ -15,6 +17,8 @@ const emit = defineEmits<{
   'edit-image': []
 }>()
 
+const formId = useId()
+const { scanLibrary } = useLibraryActions()
 const name = ref(props.library?.name || '')
 const slug = ref(props.library?.slug ?? '')
 const paths = ref(props.library?.paths.map(p => p.raw) || [''])
@@ -37,9 +41,14 @@ const scraper = ref<ScraperConfig>(props.library
       language: null,
       fallback_language: null,
     })
+const initialScraper = ref({ ...scraper.value, providers: [...scraper.value.providers] })
+const scraperChanged = computed(() => JSON.stringify(scraper.value) !== JSON.stringify(initialScraper.value))
 let providersEdited = false
 const defaults = props.library ? Promise.resolve(null) : loadServiceMeta().then(meta => {
-  if (meta && !providersEdited) scraper.value.providers = [...meta.default_plugins]
+  if (meta && !providersEdited) {
+    initialScraper.value.providers = [...meta.default_plugins]
+    scraper.value.providers = [...meta.default_plugins]
+  }
   return meta
 })
 const systemSettings = ref<SystemSettings | null>(null)
@@ -99,6 +108,14 @@ const scanListFields = [
   { key: 'force_category_paths', label: '强制分类路径', placeholder: '相对路径，例如 PC/RPG' },
 ] as const
 const scanLists = ref(scanListFields.map(({ key }) => initialScan[key]?.join('\n') ?? ''))
+function editorSnapshot() {
+  return JSON.stringify([
+    name.value, slug.value, paths.value, mode.value, depth.value, maxDepth.value,
+    standardLayout.value, includeArchives.value, scanLists.value,
+  ])
+}
+const initialEditor = editorSnapshot()
+const isDirty = computed(() => scraperChanged.value || editorSnapshot() !== initialEditor)
 const modes: Record<ScanMode, string> = {
   auto: '自动识别（推荐）',
   fixed_depth: '固定层级',
@@ -208,8 +225,9 @@ function isPathOnline(info: AdminLibraryPath) {
   return info.exists && info.is_dir && info.readable
 }
 
-function close() {
-  if (!busy.value && picker.value === null) emit('close')
+function beforeDismiss() {
+  return !busy.value && picker.value === null
+    && (!isDirty.value || window.confirm('放弃未保存的修改？'))
 }
 onMounted(async () => {
   try {
@@ -219,8 +237,9 @@ onMounted(async () => {
   }
 })
 
-async function save() {
+async function save(event: SubmitEvent) {
   if (busy.value) return
+  const scanLibraryId = event.submitter?.getAttribute('value') === 'scan' ? props.library?.id : undefined
   if (
     !name.value.trim() ||
     !paths.value.length ||
@@ -257,6 +276,13 @@ async function save() {
     const result = props.library
       ? await api.updateLibrary(props.library.id, payload)
       : await api.createLibrary(payload)
+    if (scanLibraryId) {
+      try {
+        await scanLibrary(scanLibraryId, { mode: 'fill_missing' })
+      } catch (e) {
+        toast(`游戏库已保存，扫描未启动：${errorMessage(e)}`)
+      }
+    }
     emit('saved', result)
   } catch (e) {
     error.value = errorMessage(e)
@@ -267,7 +293,9 @@ async function save() {
 </script>
 
 <template>
-  <BaseModal class="library-editor-dialog" :aria-label="library ? '编辑游戏库' : '新建游戏库'" @close="close">
+  <BaseModal class="library-editor-dialog" :aria-label="library ? '编辑游戏库' : '新建游戏库'"
+    :before-dismiss="beforeDismiss" @close="emit('close')"
+  >
     <div class="dialog-heading">
       <div>
         <h2>{{ library ? '管理设置与目录' : '新建游戏库' }}</h2>
@@ -284,7 +312,7 @@ async function save() {
       </button>
     </div>
 
-    <form class="editor-form" @submit.prevent="save">
+    <form :id="formId" class="editor-form" @submit.prevent="save">
       <section class="editor-section">
         <h3 class="editor-section-title">基础信息</h3>
         <label>
@@ -363,13 +391,21 @@ async function save() {
           </div>
         </div>
 
+        <label v-if="showScanRules">
+          扫描模式
+          <select v-model="mode" :disabled="busy">
+            <option v-for="(label, value) in modes" :key="value" :value="value">{{ label }}</option>
+          </select>
+        </label>
+        <label class="scan-layout-toggle">
+          <input v-model="includeArchives" type="checkbox" role="switch" :disabled="busy" aria-describedby="archive-scan-hint">
+          扫描压缩包归档
+        </label>
+        <p id="archive-scan-hint" class="muted small section-hint">
+          支持 .zip / .7z / .rar / .tar.* 及多卷归档，免解压直传下载。
+        </p>
+
         <template v-if="showScanRules">
-          <label>
-            扫描模式
-            <select v-model="mode" :disabled="busy">
-              <option v-for="(label, value) in modes" :key="value" :value="value">{{ label }}</option>
-            </select>
-          </label>
           <label v-if="mode === 'fixed_depth'">
             层级深度
             <input v-model.number="depth" type="number" min="1" max="10" required :disabled="busy">
@@ -390,13 +426,6 @@ async function save() {
             <textarea v-model="scanLists[index]" rows="2" :placeholder="field.placeholder" :disabled="busy"></textarea>
           </label>
           <p class="muted small section-hint">列表可按行或用逗号分隔。强制路径相对于目录源。</p>
-          <label class="scan-layout-toggle">
-            <input v-model="includeArchives" type="checkbox" role="switch" :disabled="busy" aria-describedby="archive-scan-hint">
-            扫描压缩包归档
-          </label>
-          <p id="archive-scan-hint" class="muted small section-hint">
-            支持 .zip / .7z / .rar / .tar.* 及多卷归档，免解压直传下载。
-          </p>
         </template>
 
         <p v-if="previewError" class="error" role="alert">{{ previewError }}</p>
@@ -483,13 +512,15 @@ async function save() {
           </label>
         </template>
       </section>
+    </form>
 
+    <footer class="editor-footer">
       <p v-if="busy" class="notice editor-busy-notice" role="status">
         <FluentIcon name="refresh" class="spinning" />
         <span>正在保存配置…</span>
       </p>
 
-      <p v-if="error" class="error">{{ error }}</p>
+      <p v-if="error" class="error" role="alert">{{ error }}</p>
 
       <div class="actions editor-actions">
         <button
@@ -503,17 +534,21 @@ async function save() {
         </button>
         <div class="actions end close-push">
           <button type="button" :disabled="busy" @click="emit('close')">取消</button>
-          <button class="primary" :disabled="busy">
+          <button type="submit" :form="formId" class="primary" :disabled="busy">
             <FluentIcon v-if="busy" name="refresh" class="spinning" />
             <span>{{ busy ? '正在保存…' : '保存' }}</span>
           </button>
+          <button v-if="library && scraperChanged" type="submit" :form="formId" value="scan" :disabled="busy">
+            保存并立即扫描补全
+          </button>
         </div>
       </div>
-    </form>
+    </footer>
   </BaseModal>
 
     <DirPickerDialog
       v-if="picker !== null"
+      :initial-path="paths[picker]"
       @close="picker = null"
       @select="path => { if (picker !== null) paths[picker] = path; picker = null }"
     />
@@ -524,10 +559,34 @@ async function save() {
 @media (max-width:1023px) { .path-row { flex-wrap: wrap; } .path-row input { flex-basis: 100%; } }
 .library-editor-dialog {
   width: min(760px, 92vw);
-  padding: 28px 32px;
+  max-height: min(90dvh, calc(100dvh - 24px));
+  padding: 0;
+  overflow: hidden;
+}
+.library-editor-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.library-editor-dialog .dialog-heading, .editor-footer {
+  flex: none;
+  padding: 16px 32px;
+}
+.library-editor-dialog .dialog-heading > div { min-width: 0; }
+.library-editor-dialog .dialog-heading p {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.editor-footer {
+  border-top: 1px solid var(--stroke-subtle);
 }
 
 .editor-form {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px 32px 16px;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -637,7 +696,7 @@ async function save() {
   margin: 0;
 }
 
-.editor-actions {
+.editor-footer .editor-actions {
   margin-top: 4px;
   display: flex;
   align-items: center;
@@ -660,8 +719,8 @@ async function save() {
 }
 
 @media (max-width: 560px) {
-  .library-editor-dialog {
-    padding: 22px 18px;
+  .library-editor-dialog .dialog-heading, .editor-form, .editor-footer {
+    padding-inline: 18px;
   }
   .editor-path-item .path-row {
     flex-wrap: wrap;
@@ -674,6 +733,12 @@ async function save() {
 .scraper-providers { padding: 0; margin: 0; list-style: none; }
 .scraper-providers li { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .scraper-providers .actions { margin-top: 0; flex-wrap: nowrap; }
+@media (any-pointer: coarse) {
+  .scraper-providers .icon-button {
+    width: 36px;
+    height: 36px;
+  }
+}
 .scraper-check { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
 .scraper-check input { width: auto; margin: 0; }
 

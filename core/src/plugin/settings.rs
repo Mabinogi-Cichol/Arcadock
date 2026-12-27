@@ -18,6 +18,22 @@ pub struct NetworkSettings {
     pub request_timeout_secs: u64,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdateNetworkSettingsRequest {
+    pub proxy_url: Option<String>,
+    pub request_timeout_secs: Option<u64>,
+}
+
+impl From<NetworkSettings> for UpdateNetworkSettingsRequest {
+    fn from(network: NetworkSettings) -> Self {
+        Self {
+            proxy_url: Some(network.proxy_url),
+            request_timeout_secs: Some(network.request_timeout_secs),
+        }
+    }
+}
+
 impl Default for NetworkSettings {
     fn default() -> Self {
         Self {

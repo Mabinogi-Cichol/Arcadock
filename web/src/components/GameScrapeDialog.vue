@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import BaseModal from './BaseModal.vue'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import {
   api, scrapeModeLabels, type Detail, type ScrapeApplyResult,
   type ScrapeAutoResult, type ScrapeCandidate, type ScrapeMode,
@@ -14,6 +14,7 @@ const props = defineProps<{ game: Detail }>()
 const emit = defineEmits<{ close: []; applied: [game: Detail] }>()
 
 const body = ref<HTMLElement>()
+const applyButton = ref<HTMLButtonElement>()
 const fallbackPlugins = ref<{ id: string; name: string; enabled: boolean }[]>([])
 const plugins = computed(() => (serviceMeta.value?.plugins ?? fallbackPlugins.value).filter(plugin => plugin.enabled))
 const query = ref('')
@@ -25,7 +26,33 @@ const selected = ref<ScrapeCandidate | null>(null)
 const result = ref<ScrapeApplyResult | ScrapeAutoResult | null>(null)
 const busy = ref<'load' | 'search' | 'apply' | 'auto' | null>('load')
 const error = ref('')
+const errorPluginId = ref<string>()
 const autoLabels = { succeeded: '匹配成功', unmatched: '未匹配', failed: '刮削失败' }
+const resultLabels: Record<string, string> = {
+  title: '标题',
+  sort_title: '排序标题',
+  original_title: '原始标题',
+  summary: '简介',
+  version: '版本',
+  release_date: '发行日期',
+  developers: '开发商',
+  publishers: '发行商',
+  'steam.tags': '标签',
+  external_ids: '外部 ID',
+  cover_p: '竖版海报',
+  cover_wide: '横版封面',
+  hero: '顶部英雄图',
+  logo: '透明徽标',
+  icon: '图标',
+  screenshots: '预览图',
+}
+
+function resultLabel(text: string) {
+  return text.replace(/\b(?:external_ids(?:\.[\w-]+)?|steam\.tags|\w+)\b/g, key => {
+    if (key.startsWith('external_ids.')) return `外部 ID（${pluginName(key.slice('external_ids.'.length))}）`
+    return Object.hasOwn(resultLabels, key) ? resultLabels[key] : key
+  })
+}
 
 const sources = computed(() => {
   const counts = new Map<string, { name: string; count: number }>()
@@ -55,6 +82,10 @@ function pluginName(id: string) {
   return plugins.value.find(plugin => plugin.id === id)?.name ?? id
 }
 
+function pluginConfigPath(id?: string) {
+  return id ? `/console/plugins/${encodeURIComponent(id)}` : '/console?tab=plugins'
+}
+
 let mounted = true
 onUnmounted(() => { mounted = false })
 
@@ -74,7 +105,7 @@ onMounted(async () => {
   } finally {
     busy.value = null
   }
-  if (!error.value && mounted) await search()
+  if (!error.value && mounted) await search(true)
 })
 
 function close() {
@@ -82,7 +113,7 @@ function close() {
   emit('close')
 }
 
-async function search() {
+async function search(initial = false) {
   if (busy.value) return
   searchResult.value = null
   sourceFilter.value = ''
@@ -90,11 +121,13 @@ async function search() {
   selected.value = null
   result.value = null
   error.value = ''
+  errorPluginId.value = undefined
   busy.value = 'search'
   try {
     searchResult.value = await api.scrapeSearch(props.game.id, {
       query: query.value.trim() || undefined,
     })
+    if (initial && !query.value.trim()) query.value = searchResult.value.query
   } catch {
     error.value = '搜索失败，请检查插件配置与网络连接。'
   } finally {
@@ -106,6 +139,7 @@ async function apply(candidate?: ScrapeCandidate) {
   if (busy.value) return
   busy.value = candidate ? 'apply' : 'auto'
   error.value = ''
+  errorPluginId.value = undefined
   result.value = null
   try {
     const next = candidate
@@ -115,13 +149,28 @@ async function apply(candidate?: ScrapeCandidate) {
     if (next.game) {
       emit('applied', next.game)
       void refreshCatalog().catch(() => toast('刮削结果已保存，游戏库摘要刷新失败。'))
+      if (!next.warnings.length && (!('status' in next) || next.status === 'succeeded')) {
+        toast('刮削结果已保存')
+        emit('close')
+      }
     }
   } catch {
     error.value = '刮削失败，请检查插件配置与网络连接。'
+    errorPluginId.value = candidate?.plugin_id
   } finally {
     body.value?.scrollTo(0, 0)
     busy.value = null
   }
+}
+
+async function chooseCandidate(candidate: ScrapeCandidate) {
+  if (mode.value !== 'replace_all') {
+    await apply(candidate)
+    return
+  }
+  selected.value = candidate
+  await nextTick()
+  applyButton.value?.focus()
 }
 </script>
 
@@ -132,14 +181,14 @@ async function apply(candidate?: ScrapeCandidate) {
         <h2>在线刮削</h2>
         <p class="muted small">{{ game.title }}</p>
       </div>
-      <button class="icon-button" type="button" aria-label="关闭" autofocus :disabled="busy === 'apply' || busy === 'auto'" @click="close">
+      <button class="icon-button" type="button" aria-label="关闭" :disabled="busy === 'apply' || busy === 'auto'" @click="close">
         <FluentIcon name="close" />
       </button>
     </header>
 
-    <div v-if="plugins.length" class="scrape-controls">
-      <form class="scrape-form" role="search" @submit.prevent="search">
-        <input v-model="query" type="search" aria-label="搜索词" :disabled="!!busy" placeholder="游戏名或插件支持的外部 ID">
+    <div v-if="busy === 'load' || plugins.length" class="scrape-controls">
+      <form class="scrape-form" role="search" @submit.prevent="search()">
+        <input v-model="query" type="search" aria-label="搜索词" autofocus :readonly="!!busy" placeholder="游戏名或插件支持的外部 ID">
         <button type="submit" :disabled="!!busy">
           <FluentIcon name="search" /> {{ busy === 'search' ? '正在搜索…' : '搜索' }}
         </button>
@@ -158,8 +207,14 @@ async function apply(candidate?: ScrapeCandidate) {
     <div ref="body" class="scrape-body">
       <p v-if="busy === 'load'" role="status" class="muted">正在加载刮削配置…</p>
       <p v-else-if="busy === 'search'" role="status" class="muted">正在搜索刮削来源…</p>
-      <p v-else-if="!plugins.length && !error" class="notice">请先在控制台的「插件」页启用可用插件。</p>
-      <p v-if="error" class="error small" role="alert">{{ error }}</p>
+      <p v-else-if="!plugins.length && !error" class="notice">
+        请先启用可用插件。
+        <RouterLink :to="pluginConfigPath()">前往插件配置 →</RouterLink>
+      </p>
+      <p v-if="error" class="error small" role="alert">
+        {{ error }}
+        <RouterLink :to="pluginConfigPath(errorPluginId)">前往插件配置 →</RouterLink>
+      </p>
       <div v-if="result" class="notice scrape-result" role="status">
         <template v-if="'status' in result">
           <strong>{{ autoLabels[result.status] }}</strong>
@@ -168,21 +223,23 @@ async function apply(candidate?: ScrapeCandidate) {
             <span v-if="pluginName(result.plugin_id) !== result.plugin_id" class="muted small">（{{ result.plugin_id }}）</span>
           </div>
           <div v-if="result.matched_id">匹配 ID {{ result.matched_id }}</div>
+          <RouterLink v-if="result.status === 'failed'" :to="pluginConfigPath(result.plugin_id)">前往插件配置 →</RouterLink>
         </template>
         <template v-else>
           <strong>已更新 {{ result.updated_fields.length }} 个字段和 {{ result.updated_assets.length }} 张艺术图</strong>
           <div v-if="result.updated_screenshots">已更新 {{ result.updated_screenshots }} 张预览图</div>
-          <div v-if="result.updated_fields.length">字段 {{ result.updated_fields.join('、') }}</div>
-          <div v-if="result.updated_assets.length">艺术图 {{ result.updated_assets.join('、') }}</div>
+          <div v-if="result.updated_fields.length">字段 {{ result.updated_fields.map(resultLabel).join('、') }}</div>
+          <div v-if="result.updated_assets.length">艺术图 {{ result.updated_assets.map(resultLabel).join('、') }}</div>
         </template>
         <ul v-if="result.warnings.length">
-          <li v-for="(warning, index) in result.warnings" :key="index">{{ warning }}</li>
+          <li v-for="(warning, index) in result.warnings" :key="index">{{ resultLabel(warning) }}</li>
         </ul>
       </div>
       <template v-if="searchResult">
         <p class="muted small">检索词：{{ searchResult.query }}</p>
-        <p v-if="searchResult.errors.length" class="notice scrape-source-notice small" role="status">
-          {{ searchResult.errors.map(source => source.plugin_name).join('、') }} 暂不可用。
+        <p v-for="source in searchResult.errors" :key="source.plugin_id" class="notice scrape-source-notice small" role="status">
+          {{ source.plugin_name }} 暂不可用。
+          <RouterLink :to="pluginConfigPath(source.plugin_id)">前往插件配置 →</RouterLink>
         </p>
         <p v-if="!searchResult.candidates.length && plugins.length" class="muted" role="status">
           「{{ searchResult.query }}」未找到候选。
@@ -190,7 +247,7 @@ async function apply(candidate?: ScrapeCandidate) {
         <ul v-if="visibleCandidates.length" class="scrape-candidates" aria-label="搜索候选">
           <li v-for="candidate in visibleCandidates" :key="candidateKey(candidate)">
             <button type="button" class="scrape-candidate" :disabled="!!busy"
-              :aria-pressed="selected === candidate" @click="selected = candidate" @dblclick="apply(candidate)">
+              :aria-pressed="selected === candidate" @click="selected = candidate" @dblclick="chooseCandidate(candidate)">
               <span class="scrape-poster">
                 <img v-if="candidate.thumb_url && !failedPosters.has(candidateKey(candidate))"
                   :src="candidate.thumb_url" alt="" loading="lazy" referrerpolicy="no-referrer"
@@ -224,7 +281,7 @@ async function apply(candidate?: ScrapeCandidate) {
           <button type="button" :disabled="!!busy" @click="apply()">
             <FluentIcon name="wand" /> {{ busy === 'auto' ? '正在匹配…' : '一键自动匹配' }}
           </button>
-          <button type="button" class="primary" :disabled="!!busy || !selected" @click="selected && apply(selected)">
+          <button ref="applyButton" type="button" class="primary" :disabled="!!busy || !selected" @click="selected && apply(selected)">
             {{ busy === 'apply' ? '正在应用…' : '应用所选' }}
           </button>
         </div>

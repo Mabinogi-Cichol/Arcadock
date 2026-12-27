@@ -147,6 +147,13 @@ async function rescan() {
         >
           前往修正 →
         </RouterLink>
+        <RouterLink
+          v-else-if="item.library_id"
+          class="text-button manage-directory"
+          :to="{ path: '/console', query: { tab: 'libraries', edit: item.library_id } }"
+        >
+          管理目录 →
+        </RouterLink>
         <p>路径：{{ item.path }}</p>
         <p>原因：{{ item.reason }}</p>
       </div>
@@ -219,6 +226,7 @@ tbody tr {
   margin: 8px 0 0;
   color: var(--muted);
 }
+.manage-directory { float: right; margin-left: 8px; }
 @media(max-width:1023px) {
   .ops-columns {
     grid-template-columns: 1fr;

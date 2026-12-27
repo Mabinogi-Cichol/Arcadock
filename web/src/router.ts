@@ -20,11 +20,16 @@ function safeRedirect(target: unknown): string {
 
 const router = createRouter({
   history: createWebHistory(),
+  scrollBehavior(to, from, savedPosition) {
+    if (savedPosition) return savedPosition
+    if (to.hash) return { el: to.hash }
+    if (to.path !== from.path || !window.history.state?.replaced) return { top: 0 }
+  },
   routes: [
     { path: '/setup', component: SetupView, meta: { bare: true } },
     { path: '/login', component: LoginView, meta: { bare: true } },
     { path: '/', component: HomeView },
-    { path: '/all', component: LibraryView },
+    { path: '/all', name: 'all-games', component: LibraryView },
     { path: '/libraries/:slug', name: 'library', component: LibraryView },
     { path: '/games/:slug~:gameId', component: GameDetailView },
     { path: '/games/:gameId', component: GameDetailView },
