@@ -3,7 +3,7 @@ import { useContextMenu } from '../composables/useContextMenu'
 import { useLibraryActions } from '../composables/useLibraryActions'
 import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
-import { api, type AdminLibrary, type Game, type Library } from '../api'
+import { api, type AdminLibrary, type Detail, type Game, type Library } from '../api'
 import { isAdmin } from '../state/auth'
 import { activeScrapeJobs, jobPercent, scanPercent } from '../state/tasks'
 import { catalog } from '../state/catalog'
@@ -13,6 +13,8 @@ import { formatSize } from '../utils/format'
 import { libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
 import GameCard from '../components/GameCard.vue'
+import GameManageDrawer from '../components/GameManageDrawer.vue'
+import GameScrapeDialog from '../components/GameScrapeDialog.vue'
 import LibraryCover from '../components/LibraryCover.vue'
 import LibraryImageDialog from '../components/LibraryImageDialog.vue'
 import LibraryJobDialog from '../components/LibraryJobDialog.vue'
@@ -26,6 +28,39 @@ const SHELF_LIMIT = 12
 const route = useRoute()
 const router = useRouter()
 const libraryActions = useLibraryActions()
+const globalSearch = ref('')
+const gameEditor = ref<{ kind: 'scrape' | 'manage'; game: Detail }>()
+const assetStamps = ref<Record<string, number>>({})
+let loadingGameEditor = false
+
+async function openGameEditor(kind: 'scrape' | 'manage', game: Game) {
+  if (loadingGameEditor || !isAdmin.value) return
+  const path = route.path
+  loadingGameEditor = true
+  try {
+    const detail = await api.game(game.id)
+    if (route.path === path && isAdmin.value) gameEditor.value = { kind, game: detail }
+  } catch (e) {
+    toast(`读取游戏详情失败：${errorMessage(e)}`)
+  } finally {
+    loadingGameEditor = false
+  }
+}
+
+const openScrape = (game: Game) => openGameEditor('scrape', game)
+const openManage = (game: Game) => openGameEditor('manage', game)
+
+function onGameUpdated(game: Detail) {
+  if (gameEditor.value) gameEditor.value.game = game
+  assetStamps.value[game.id] = Date.now()
+  const index = games.value.findIndex(item => item.id === game.id)
+  if (index !== -1) games.value[index] = { ...game, tags: game.steam.tags }
+}
+
+function submitGlobalSearch() {
+  const q = globalSearch.value.trim()
+  if (q) void router.push({ name: 'all-games', query: { q } })
+}
 
 const games = ref<Game[]>([])
 const hasLoaded = ref(false)
@@ -197,6 +232,7 @@ const coverUpdated = (url: string | null) => libraryActions.coverUpdated(imageEd
 let savedScroll: { path: string; top: number } | undefined
 
 onBeforeRouteLeave((_, from) => {
+  gameEditor.value = undefined
   savedScroll = { path: from.fullPath, top: window.scrollY }
 })
 
@@ -226,6 +262,16 @@ onUnmounted(() => {
         <div>
           <h1>我的游戏库</h1>
         </div>
+        <form class="search home-search" role="search" @submit.prevent="submitGlobalSearch">
+          <FluentIcon name="search" />
+          <input
+            v-model="globalSearch"
+            type="search"
+            aria-label="搜索全部游戏"
+            placeholder="搜索全部游戏标题、文件夹或标签…"
+          >
+          <button type="submit" :disabled="!globalSearch.trim()">搜索</button>
+        </form>
       </header>
 
       <div v-if="!catalog.libraries.length && catalog.revision === 0" class="home-library-grid">
@@ -437,6 +483,9 @@ onUnmounted(() => {
               variant="poster"
               from="home"
               class="shelf-card"
+              :asset-stamp="assetStamps[game.id]"
+              @scrape="openScrape"
+              @manage="openManage"
             />
           </div>
 
@@ -452,6 +501,20 @@ onUnmounted(() => {
         </div>
       </section>
     </template>
+
+    <GameScrapeDialog
+      v-if="isAdmin && gameEditor?.kind === 'scrape'"
+      :game="gameEditor.game"
+      @close="gameEditor = undefined"
+      @applied="onGameUpdated"
+    />
+    <GameManageDrawer
+      v-if="isAdmin && gameEditor?.kind === 'manage'"
+      :game="gameEditor.game"
+      :stamp="catalog.revision"
+      @close="gameEditor = undefined"
+      @updated="onGameUpdated"
+    />
 
     <LibraryScrapeDialog
       v-if="isAdmin && scrapingLibrary"
@@ -481,6 +544,19 @@ onUnmounted(() => {
 
 .home-heading {
   margin-bottom: 20px;
+}
+
+.home-search {
+  width: min(420px, 100%);
+  min-width: 0;
+}
+
+.home-search input {
+  min-width: 0;
+}
+
+.home-search button {
+  flex: none;
 }
 
 .home-library-grid {
