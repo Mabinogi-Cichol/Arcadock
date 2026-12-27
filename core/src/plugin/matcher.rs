@@ -63,7 +63,7 @@ const DEFAULT_MATCH_SCORING: MatchScoringConfig = MatchScoringConfig {
     min_creator_contains_cjk: 2,
 };
 
-fn clean_search_query(folder_name: &str) -> String {
+fn clean_search_query(folder_name: &str) -> (String, bool) {
     let mut spaced = String::with_capacity(folder_name.len());
     let mut chars = folder_name.char_indices().peekable();
     let mut previous: Option<char> = None;
@@ -93,20 +93,32 @@ fn clean_search_query(folder_name: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let mut title = normalized.as_str();
+    let mut numeric_title = false;
     loop {
-        let leading =
-            edge_block_end(title.char_indices(), false).map(|offset| title[offset..].trim_start());
+        let leading = edge_block_end(title.char_indices(), false)
+            .map(|offset| (title[offset..].trim_start(), &title[..offset]));
         let trailing = edge_block_end(title.char_indices().rev(), true)
-            .map(|offset| title[..offset].trim_end());
-        if let Some(core) = leading
-            .into_iter()
-            .chain(trailing)
-            .find(|core| title_letters(core) >= 2)
-            .or_else(|| without_format_suffix(title))
+            .map(|offset| (title[..offset].trim_end(), &title[offset..]));
+        if let Some((core, numeric)) =
+            leading.into_iter().chain(trailing).find_map(|(core, tag)| {
+                let letters = title_letters(core);
+                if letters >= 2 {
+                    return Some((core, false));
+                }
+                let mut content = tag.chars();
+                content.next();
+                content.next_back();
+                let rom_tag = is_rom_tag(content.as_str());
+                let numeric = rom_tag && digits(core);
+                (rom_tag && (letters == 1 || numeric)).then_some((core, numeric))
+            })
         {
             title = core;
+            numeric_title = numeric;
+        } else if let Some(core) = without_format_suffix(title) {
+            title = core;
         } else {
-            return title.to_owned();
+            return (title.to_owned(), numeric_title);
         }
     }
 }
@@ -122,6 +134,7 @@ fn edge_block_end(mut chars: impl Iterator<Item = (usize, char)>, reverse: bool)
     let brackets = |ch| match ch {
         '(' | ')' => Some(('(', ')')),
         '[' | ']' => Some(('[', ']')),
+        '{' | '}' => Some(('{', '}')),
         '（' | '）' => Some(('（', '）')),
         '【' | '】' => Some(('【', '】')),
         _ => None,
@@ -157,10 +170,127 @@ fn edge_block_end(mut chars: impl Iterator<Item = (usize, char)>, reverse: bool)
     None
 }
 
+fn digits(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn version(part: &str) -> bool {
+    part.split('.').all(digits)
+}
+
+fn is_rom_region(part: &str) -> bool {
+    [
+        "usa",
+        "japan",
+        "europe",
+        "world",
+        "asia",
+        "australia",
+        "brazil",
+        "canada",
+        "china",
+        "france",
+        "germany",
+        "hong kong",
+        "italy",
+        "korea",
+        "netherlands",
+        "russia",
+        "spain",
+        "sweden",
+        "taiwan",
+        "uk",
+        "jpn",
+        "eur",
+        "pal",
+    ]
+    .contains(&part)
+}
+
+fn is_console_serial(word: &str) -> bool {
+    let label_end = word.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let (label, number) = word.split_at(label_end);
+    let label = label.to_ascii_uppercase();
+    let number = match label.as_str() {
+        "CUSA" | "PPSA" => number,
+        _ if label.len() == 4
+            && matches!(&label[..2], "SC" | "SL" | "UC" | "UL" | "BC" | "BL" | "NP") =>
+        {
+            let Some(number) = number.strip_prefix('-') else {
+                return false;
+            };
+            number
+        }
+        _ => return false,
+    };
+    number.len() == 5 && digits(number)
+}
+
+fn is_rom_tag(tag: &str) -> bool {
+    let tag = tag.trim().to_ascii_lowercase();
+    if matches!(
+        tag.as_str(),
+        "!" | "proto" | "beta" | "demo" | "sample" | "unl" | "base" | "upd" | "update" | "dlc"
+    ) || tag.len() == 16
+        && tag.starts_with("0100")
+        && tag.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || is_console_serial(&tag)
+        || tag.strip_prefix('v').is_some_and(version)
+        || tag.strip_prefix("rev ").is_some_and(version)
+        || ['b', 'o', 'h', 'f', 'p', 't']
+            .iter()
+            .any(|&mark| tag.strip_prefix(mark).is_some_and(digits))
+        || tag
+            .strip_prefix("t+")
+            .or_else(|| tag.strip_prefix("t-"))
+            .is_some_and(|lang| {
+                (2..=3).contains(&lang.len()) && lang.bytes().all(|byte| byte.is_ascii_alphabetic())
+            })
+    {
+        return true;
+    }
+    if let Some(disc) = tag
+        .strip_prefix("disc ")
+        .or_else(|| tag.strip_prefix("disk "))
+    {
+        return digits(disc) || disc.len() == 1 && disc.as_bytes()[0].is_ascii_alphabetic();
+    }
+    tag.split(',').all(|part| {
+        let part = part.trim();
+        is_rom_region(part)
+            || [
+                "en", "ja", "zh", "fr", "de", "es", "it", "nl", "pt", "ru", "ko", "sv", "no", "da",
+                "fi", "pl", "cs", "hu",
+            ]
+            .contains(&part)
+    })
+}
+
 fn without_format_suffix(title: &str) -> Option<&str> {
     let (prefix, word) = title.rsplit_once(' ')?;
-    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
-    let version = |part: &str| part.split('.').all(digits);
+    if is_console_serial(word) {
+        return Some(prefix);
+    }
+    if let Some((platform, group)) = word.split_once('-') {
+        let region = prefix.rsplit_once(' ').filter(|(_, region)| {
+            region.bytes().all(|byte| byte.is_ascii_uppercase())
+                && is_rom_region(&region.to_ascii_lowercase())
+        });
+        if ([
+            "NSW", "SWITCH", "PSP", "PS1", "PS2", "PS3", "PS4", "PS5", "PSV", "NDS", "3DS", "GBA",
+            "WII", "WIIU", "XBOX", "X360",
+        ]
+        .contains(&platform)
+            || is_rom_region(&platform.to_ascii_lowercase())
+                && platform.bytes().all(|byte| byte.is_ascii_uppercase()))
+            && group.len() >= 2
+            && group.as_bytes()[0].is_ascii_uppercase()
+            && group.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && (region.is_some() || group.bytes().all(|byte| !byte.is_ascii_lowercase()))
+        {
+            return Some(region.map_or(prefix, |(core, _)| core));
+        }
+    }
     let release_version = |part: &str| {
         let number = part
             .rsplit_once('-')
@@ -237,8 +367,13 @@ pub(super) fn provider_queries<'a>(
 }
 
 pub(super) fn build_search_queries(folder_name: &str) -> Vec<String> {
-    let title = clean_search_query(folder_name);
-    let valid = |query: &str| title_letters(query) > 0 && !catalog::hash_name(query);
+    let raw_title = folder_name.trim();
+    let (list_title, preserve_prefix) =
+        without_rom_list_number(raw_title).unwrap_or((raw_title, false));
+    let (title, numeric_title) = clean_search_query(list_title);
+    let valid = |query: &str| {
+        (title_letters(query) > 0 || numeric_title && digits(query)) && !catalog::hash_name(query)
+    };
     if !valid(&title) {
         return Vec::new();
     }
@@ -249,7 +384,18 @@ pub(super) fn build_search_queries(folder_name: &str) -> Vec<String> {
             queries.push(query.to_owned());
         }
     };
-    push_query(&title);
+    if preserve_prefix {
+        push_query(&clean_search_query(raw_title).0);
+    }
+    let restored = restore_article(&title);
+    let title = if let Some((full, main)) = &restored {
+        push_query(full);
+        push_query(main);
+        full
+    } else {
+        push_query(&title);
+        &title
+    };
     if let Some((main, _)) = title.split_once(" + ") {
         push_query(main);
     }
@@ -292,6 +438,43 @@ pub(super) fn build_search_queries(folder_name: &str) -> Vec<String> {
         push_query(original);
     }
     queries
+}
+
+fn without_rom_list_number(title: &str) -> Option<(&str, bool)> {
+    let number = title.strip_prefix('#').unwrap_or(title);
+    let len = number.bytes().take_while(u8::is_ascii_digit).count();
+    if len == 0 || !(title.starts_with('#') || number.starts_with('0') || len == 4) {
+        return None;
+    }
+    let core = number[len..].trim_start().strip_prefix(['-', '.', '_'])?;
+    if !core.starts_with(char::is_whitespace) || core.trim_start().is_empty() {
+        return None;
+    }
+    let preserve = !title.starts_with('#')
+        && len == 4
+        && (number.starts_with("19") || number.starts_with("20"));
+    Some((core.trim_start(), preserve))
+}
+
+fn restore_article(title: &str) -> Option<(String, String)> {
+    let (name, tail) = title.split_once(',')?;
+    if name.contains(['-', ':']) || name.trim().is_empty() {
+        return None;
+    }
+    let tail = tail.trim_start();
+    let (article, subtitle) = tail.find(['-', ':']).map_or((tail, ""), |offset| {
+        (tail[..offset].trim_end(), tail[offset..].trim_end())
+    });
+    if !matches!(article, "The" | "A" | "An") || subtitle.len() == 1 {
+        return None;
+    }
+    let main = format!("{article} {}", name.trim_end());
+    let full = match subtitle.split_at_checked(1) {
+        Some(("-", rest)) => format!("{main} - {}", rest.trim_start()),
+        Some((":", rest)) => format!("{main}: {}", rest.trim_start()),
+        _ => main.clone(),
+    };
+    Some((full, main))
 }
 
 pub fn match_score(query: &str, candidate_title: &str) -> f64 {
@@ -632,6 +815,7 @@ pub(super) fn effective_score(
     query: &str,
     primary_query: &str,
     category_path: &[String],
+    platform: Option<&str>,
     candidate: &SearchCandidate,
 ) -> (f64, bool) {
     let title_score = std::iter::once(&candidate.title)
@@ -643,15 +827,24 @@ pub(super) fn effective_score(
         .fold(0.0, f64::max);
     let creator_match = title_score >= DEFAULT_MATCH_SCORING.creator_min_score
         && creator_context_matches(category_path, candidate);
-    (
-        title_score
-            + if creator_match {
-                DEFAULT_MATCH_SCORING.creator_bonus
-            } else {
-                0.0
-            },
-        creator_match,
-    )
+    let score = title_score
+        + if creator_match {
+            DEFAULT_MATCH_SCORING.creator_bonus
+        } else {
+            0.0
+        };
+    if platform.is_some_and(|platform| {
+        !candidate.platforms.is_empty()
+            && !candidate
+                .platforms
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(platform))
+    }) {
+        // Outweigh the creator bonus and the ambiguity margin for same-title candidates.
+        ((score - 0.32).max(0.0), false)
+    } else {
+        (score, creator_match)
+    }
 }
 
 pub(super) async fn search_best(
@@ -668,8 +861,13 @@ pub(super) async fn search_best(
     for &(query, explicit_id) in queries {
         let start = scored.len();
         for candidate in runtime.call_search(ctx, query).await? {
-            let (mut score, creator_match) =
-                effective_score(query, primary_query, category_path, &candidate);
+            let (mut score, creator_match) = effective_score(
+                query,
+                primary_query,
+                category_path,
+                ctx.platform.as_deref(),
+                &candidate,
+            );
             let explicit = explicit_id.is_some_and(|id| id.eq_ignore_ascii_case(&candidate.id));
             let mut rejection = if explicit || creator_match {
                 None
@@ -752,7 +950,7 @@ mod tests {
             ("S.T.A.L.K.E.R. 2", "S.T.A.L.K.E.R. 2"),
             ("Game Name 2.5", "Game Name 2.5"),
         ] {
-            assert_eq!(clean_search_query(folder), title, "{folder}");
+            assert_eq!(clean_search_query(folder).0, title, "{folder}");
         }
     }
 
@@ -768,6 +966,70 @@ mod tests {
         for title in ["Game Name: II", "Game Name - 2", "Game Name -", "Game-Name"] {
             assert_eq!(build_search_queries(title), [title]);
         }
+    }
+
+    #[test]
+    fn rom_queries_strip_numbers_and_metadata_and_restore_articles() {
+        for (folder, expected) in [
+            ("0045 - Castlevania", vec!["Castlevania"]),
+            ("#123 - Metroid", vec!["Metroid"]),
+            ("2345_ Pokemon", vec!["Pokemon"]),
+            ("2345. Pokemon", vec!["Pokemon"]),
+            (
+                "1943 - The Battle of Midway",
+                vec!["1943 - The Battle of Midway", "The Battle of Midway"],
+            ),
+            (
+                "Legend of Zelda, The - The Minish Cap",
+                vec![
+                    "The Legend of Zelda - The Minish Cap",
+                    "The Legend of Zelda",
+                ],
+            ),
+            (
+                "Adventure, An: Story",
+                vec!["An Adventure: Story", "An Adventure"],
+            ),
+            ("零 (Japan)", vec!["零"]),
+            ("D (USA)", vec!["D"]),
+            ("D (USA) (Disc 1)", vec!["D"]),
+            ("1942 (USA)", vec!["1942"]),
+            ("1942 {En,Ja,Zh} (Disk A) (Rev 1) (Proto)", vec!["1942"]),
+            ("D [0100F2C0115B6000][v0][BASE]", vec!["D"]),
+            ("D [v65536][UPD]", vec!["D"]),
+            ("D [!][b1][T+Chi][T-En]", vec!["D"]),
+            ("D [SLPS-01234]", vec!["D"]),
+            ("D (Unknown)", vec!["D (Unknown)"]),
+            ("1942 (Unknown)", vec!["1942 (Unknown)"]),
+            ("Game SCUS-97113", vec!["Game"]),
+            ("Game ULJS-00001", vec!["Game"]),
+            ("Game BLJM-60001", vec!["Game"]),
+            ("Game CUSA00473", vec!["Game"]),
+            ("Game NSW-VENOM", vec!["Game"]),
+            ("Game JPN PSP-Caravan", vec!["Game"]),
+            ("Game PSP-Caravan", vec!["Game PSP-Caravan"]),
+        ] {
+            assert_eq!(build_search_queries(folder), expected, "{folder}");
+        }
+    }
+
+    #[test]
+    fn platform_scoring_preserves_legacy_scores_without_platform_context() {
+        let mut candidate: SearchCandidate = serde_json::from_value(json!({
+            "id": "legacy",
+            "title": "Game",
+            "developers": ["Studio"],
+        }))
+        .unwrap();
+        let category_path = ["Studio".into()];
+        let score = |platform, candidate: &SearchCandidate| {
+            effective_score("Game", "Game", &category_path, platform, candidate)
+        };
+        assert_eq!(score(Some("switch"), &candidate), (1.25, true));
+        candidate.platforms = vec!["SWITCH".into()];
+        assert_eq!(score(None, &candidate), (1.25, true));
+        assert_eq!(score(Some("switch"), &candidate), (1.25, true));
+        assert_eq!(score(Some("ps2"), &candidate), (1.25 - 0.32, false));
     }
 
     #[test]
@@ -855,7 +1117,7 @@ mod tests {
             ("Game [broken)", "Game [broken)"),
             ("Game (Part) Story", "Game (Part) Story"),
         ] {
-            assert_eq!(clean_search_query(folder), query, "{folder}");
+            assert_eq!(clean_search_query(folder).0, query, "{folder}");
         }
         assert_eq!(match_score("Hades", "Hades"), 1.0);
         assert_eq!(match_score("HADES II", "Hades-II!"), 1.0);
@@ -1308,7 +1570,7 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(
-                effective_score("Fallback", primary, &[], &result),
+                effective_score("Fallback", primary, &[], None, &result),
                 (score, false)
             );
         }
@@ -1320,8 +1582,13 @@ mod tests {
             "developers": ["Black Lilith"]
         }))
         .unwrap();
-        let (score, creator_match) =
-            effective_score(query, query, &["GAL".into(), "Lilith".into()], &candidate);
+        let (score, creator_match) = effective_score(
+            query,
+            query,
+            &["GAL".into(), "Lilith".into()],
+            None,
+            &candidate,
+        );
         assert!((score - (0.76 + 0.10 * (14.0 / 23.0) + 0.25)).abs() < 1e-12);
         assert!(creator_match);
         assert_eq!(match_rejection(query, score - 0.25), None);
@@ -1408,11 +1675,17 @@ mod tests {
             assert!(!creator_context_matches(&[layer.into()], &candidate));
         }
         assert_eq!(
-            effective_score("UKIE", "UKIE", &["Empress".into()], &candidate),
+            effective_score("UKIE", "UKIE", &["Empress".into()], None, &candidate),
             (1.05, true)
         );
         assert_eq!(
-            effective_score("Unrelated", "Unrelated", &["Empress".into()], &candidate),
+            effective_score(
+                "Unrelated",
+                "Unrelated",
+                &["Empress".into()],
+                None,
+                &candidate
+            ),
             (match_score("Unrelated", "Yukie"), false)
         );
 

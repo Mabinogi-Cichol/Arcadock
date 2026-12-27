@@ -14,10 +14,14 @@ use crate::auth::{SessionRecord, UserRecord, UserRole};
 use crate::catalog::{
     GameMetadataFields, LaunchConfig, ScanError, SourceKind, SteamConfig, SteamMetadata,
 };
-use crate::config::{generate_library_slug, normalize_language, LibraryConfig, SystemSettings};
+use crate::config::{
+    generate_library_slug, normalize_language, LibraryConfig, LibraryContentType, SystemSettings,
+};
 use crate::plugin::settings::{NetworkSettings, PluginSettingsEntry};
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
+const GAMES_PLATFORM_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS idx_games_platform ON games(platform)";
 const SYSTEM_SETTINGS: &str = "system_settings";
 const LIBRARIES_SEEDED: &str = "libraries_seeded";
 pub const JOB_HISTORY_LIMIT: u32 = 100;
@@ -34,7 +38,9 @@ CREATE TABLE IF NOT EXISTS libraries (
     total_size_bytes    INTEGER NOT NULL DEFAULT 0,
     last_scanned_at     TEXT,
     last_duration_ms    INTEGER NOT NULL DEFAULT 0,
-    updated_at          TEXT NOT NULL
+    updated_at          TEXT NOT NULL,
+    content_type        TEXT NOT NULL DEFAULT 'pc',
+    platform            TEXT
 );
 
 CREATE TABLE IF NOT EXISTS games (
@@ -55,7 +61,9 @@ CREATE TABLE IF NOT EXISTS games (
     launch_json         TEXT NOT NULL DEFAULT '{}',
     steam_json          TEXT NOT NULL DEFAULT '{}',
     external_ids_json   TEXT NOT NULL DEFAULT '{}',
-    updated_at          TEXT NOT NULL
+    updated_at          TEXT NOT NULL,
+    platform            TEXT,
+    inferred_platform   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_games_library_id ON games(library_id);
 CREATE INDEX IF NOT EXISTS idx_games_sort_title ON games(sort_title);
@@ -213,15 +221,19 @@ pub struct StoredGame {
     pub components: Vec<StoredGameComponent>,
     pub root_path: PathBuf,
     pub source_kind: SourceKind,
+    pub inferred_platform: Option<String>,
+    pub platform: Option<String>,
     pub size_bytes: u64,
     pub file_count: u64,
     pub metadata: StoredGameMetadata,
     pub updated_at: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StoredGameMetadata {
     pub has_metadata: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_override: Option<String>,
     pub title: String,
     pub sort_title: String,
     pub version: Option<String>,
@@ -240,6 +252,8 @@ struct GameMetadataJson {
     steam: SteamMetadata,
     #[serde(default)]
     details: GameMetadataFields,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    platform_override: Option<String>,
 }
 
 impl StoredGameMetadata {
@@ -250,6 +264,7 @@ impl StoredGameMetadata {
                 tags: self.tags.clone(),
             },
             details: self.details.clone(),
+            platform_override: self.platform_override.clone(),
         })
     }
 }
@@ -319,9 +334,14 @@ impl Db {
 
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(SCHEMA)?;
-            if version < SCHEMA_VERSION {
+            if version < 2 {
                 migrate_v2(&tx)?;
+            }
+            if version < 3 {
+                migrate_v3(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            } else {
+                tx.execute(GAMES_PLATFORM_INDEX, [])?;
             }
             initialize_system_settings(&tx)?;
             tx.commit()?;
@@ -422,7 +442,7 @@ impl Db {
     ) -> Result<bool, DbError> {
         Ok(self.lock()?.execute(
             "UPDATE libraries SET name = ?2, paths_json = ?3, scan_config_json = ?4,
-                 scraper_config_json = ?5, updated_at = ?6, slug = ?8,
+                 scraper_config_json = ?5, updated_at = ?6, slug = ?8, content_type = ?9, platform = ?10,
                  last_scanned_at = CASE WHEN ?7 THEN NULL ELSE last_scanned_at END,
                  last_duration_ms = CASE WHEN ?7 THEN 0 ELSE last_duration_ms END WHERE id = ?1",
             params![
@@ -434,6 +454,8 @@ impl Db {
                 updated_at,
                 needs_scan,
                 config.slug,
+                library_content_type(config.content_type),
+                config.platform,
             ],
         )? != 0)
     }
@@ -522,14 +544,15 @@ impl Db {
             let mut insert_game = tx.prepare(
                 "INSERT INTO games (id, library_id, folder_name, category_path_json, components_json,
                      root_path, source_kind, has_metadata, title, sort_title, version, summary, size_bytes,
-                     file_count, launch_json, steam_json, external_ids_json, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                     file_count, launch_json, steam_json, external_ids_json, updated_at, platform, inferred_platform)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             )?;
             for game in games {
                 let metadata = &game.metadata;
                 let source_kind = match game.source_kind {
                     SourceKind::Directory => "directory",
                     SourceKind::Archive => "archive",
+                    SourceKind::Rom => "rom",
                 };
                 let root_path = game
                     .root_path
@@ -553,7 +576,9 @@ impl Db {
                     encode_json(&metadata.launch)?,
                     metadata.encode_steam_json()?,
                     encode_json(&metadata.external_ids)?,
-                    game.updated_at
+                    game.updated_at,
+                    game.platform,
+                    game.inferred_platform,
                 ])?;
             }
         }
@@ -574,11 +599,12 @@ impl Db {
         let tx = connection.transaction()?;
         let changed = tx.execute(
             "UPDATE games SET has_metadata = ?2, title = ?3, sort_title = ?4, version = ?5, summary = ?6,
-                 launch_json = ?7, steam_json = ?8, external_ids_json = ?9, updated_at = ?10
+                 launch_json = ?7, steam_json = ?8, external_ids_json = ?9, updated_at = ?10,
+                 platform = COALESCE(?12, inferred_platform)
              WHERE id = ?1 AND library_id = ?11",
             params![id, metadata.has_metadata, metadata.title, metadata.sort_title, metadata.version,
                 metadata.summary, encode_json(&metadata.launch)?, metadata.encode_steam_json()?,
-                encode_json(&metadata.external_ids)?, updated_at, library_id],
+                encode_json(&metadata.external_ids)?, updated_at, library_id, metadata.platform_override],
         )?;
         if changed == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
@@ -1066,16 +1092,57 @@ fn upsert_session(connection: &Connection, session: &SessionRecord) -> Result<()
     Ok(())
 }
 
+fn migrate_v3(connection: &Connection) -> Result<(), DbError> {
+    let libraries = query_all(connection, "PRAGMA table_info(libraries)", [], |row| {
+        row.get::<_, String>(1)
+    })?;
+    if !libraries.iter().any(|column| column == "content_type") {
+        connection.execute(
+            "ALTER TABLE libraries ADD COLUMN content_type TEXT NOT NULL DEFAULT 'pc'",
+            [],
+        )?;
+    }
+    if !libraries.iter().any(|column| column == "platform") {
+        connection.execute("ALTER TABLE libraries ADD COLUMN platform TEXT", [])?;
+    }
+    let games = query_all(connection, "PRAGMA table_info(games)", [], |row| {
+        row.get::<_, String>(1)
+    })?;
+    if !games.iter().any(|column| column == "platform") {
+        connection.execute("ALTER TABLE games ADD COLUMN platform TEXT", [])?;
+    }
+    if !games.iter().any(|column| column == "inferred_platform") {
+        connection.execute("ALTER TABLE games ADD COLUMN inferred_platform TEXT", [])?;
+    }
+    connection.execute_batch(
+        "UPDATE games SET inferred_platform = 'pc'
+         WHERE inferred_platform IS NULL
+           AND library_id IN (SELECT id FROM libraries WHERE content_type = 'pc');
+         UPDATE games SET platform = COALESCE(platform, inferred_platform)
+         WHERE platform IS NULL AND inferred_platform IS NOT NULL;",
+    )?;
+    connection.execute(GAMES_PLATFORM_INDEX, [])?;
+    Ok(())
+}
+
+fn library_content_type(content_type: LibraryContentType) -> &'static str {
+    match content_type {
+        LibraryContentType::Pc => "pc",
+        LibraryContentType::Rom => "rom",
+    }
+}
+
 fn insert_library_row(
     connection: &Connection,
     config: &LibraryConfig,
     updated_at: &str,
 ) -> rusqlite::Result<()> {
     connection.execute(
-        "INSERT INTO libraries (id, name, paths_json, scan_config_json, scraper_config_json, updated_at, slug)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO libraries (id, name, paths_json, scan_config_json, scraper_config_json, updated_at, slug, content_type, platform)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![config.id, config.name, encode_json(&config.paths)?, encode_json(&config.scan)?,
-            encode_json(&config.scraper)?, updated_at, config.slug],
+            encode_json(&config.scraper)?, updated_at, config.slug,
+            library_content_type(config.content_type), config.platform],
     )?;
     Ok(())
 }
@@ -1165,8 +1232,22 @@ fn decode_json<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Re
 }
 
 fn read_library(row: &Row<'_>) -> rusqlite::Result<StoredLibrary> {
+    let content_type_index = row.as_ref().column_index("content_type")?;
+    let content_type = match row.get::<_, String>(content_type_index)?.as_str() {
+        "pc" => LibraryContentType::Pc,
+        "rom" => LibraryContentType::Rom,
+        value => {
+            return Err(invalid_text_value(
+                content_type_index,
+                "content_type",
+                value,
+            ))
+        }
+    };
     Ok(StoredLibrary {
         config: LibraryConfig {
+            content_type,
+            platform: row.get("platform")?,
             id: row.get(0)?,
             name: row.get(1)?,
             paths: decode_json(row, 2)?,
@@ -1189,6 +1270,7 @@ fn read_game(row: &Row<'_>) -> rusqlite::Result<StoredGame> {
     let source_kind = match row.get::<_, String>(6)?.as_str() {
         "directory" => SourceKind::Directory,
         "archive" => SourceKind::Archive,
+        "rom" => SourceKind::Rom,
         value => return Err(invalid_text_value(6, "source_kind", value)),
     };
     let metadata: GameMetadataJson = decode_json(row, 15)?;
@@ -1200,9 +1282,12 @@ fn read_game(row: &Row<'_>) -> rusqlite::Result<StoredGame> {
         components: decode_json(row, 4)?,
         root_path: PathBuf::from(row.get::<_, String>(5)?),
         source_kind,
+        inferred_platform: row.get("inferred_platform")?,
+        platform: row.get("platform")?,
         size_bytes: row.get(12)?,
         file_count: row.get(13)?,
         metadata: StoredGameMetadata {
+            platform_override: metadata.platform_override,
             has_metadata: row.get(7)?,
             title: row.get(8)?,
             sort_title: row.get(9)?,
@@ -1314,6 +1399,8 @@ mod tests {
 
     fn library(id: &str) -> LibraryConfig {
         LibraryConfig {
+            content_type: Default::default(),
+            platform: None,
             slug: None,
             id: id.into(),
             name: format!("Library {id}"),
@@ -1339,9 +1426,12 @@ mod tests {
             }],
             root_path,
             source_kind: SourceKind::Directory,
+            inferred_platform: Some("pc".into()),
+            platform: Some("pc".into()),
             size_bytes: 50,
             file_count: 5,
             metadata: StoredGameMetadata {
+                platform_override: None,
                 has_metadata: true,
                 title: "Game".into(),
                 sort_title: "game".into(),
@@ -1409,7 +1499,7 @@ mod tests {
                 .pragma_query_value(None, pragma, |row| row.get::<_, i32>(0))
                 .unwrap()
         };
-        assert_eq!(pragma_number("user_version"), 2);
+        assert_eq!(pragma_number("user_version"), 3);
         assert_eq!(pragma_number("synchronous"), 1);
         assert_eq!(pragma_number("foreign_keys"), 1);
         assert_eq!(pragma_number("busy_timeout"), 5000);
@@ -1433,6 +1523,7 @@ mod tests {
                 "app_meta",
                 "games",
                 "idx_games_library_id",
+                "idx_games_platform",
                 "idx_games_sort_title",
                 "idx_job_items_job_id",
                 "idx_jobs_library_created",
@@ -1576,6 +1667,80 @@ mod tests {
     }
 
     #[test]
+    fn migrates_v2_games_to_pc_without_rescanning() {
+        let (temp, db) = open_db();
+        let path = temp.path().join("arcadock.db");
+        let games = [game("original", "lib")];
+        db.insert_library(&library("lib"), CREATED).unwrap();
+        db.replace_library_scan("lib", &stats(&games, &[]), &games, &[], UPDATED)
+            .unwrap();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "DROP INDEX idx_games_platform;
+             ALTER TABLE games DROP COLUMN platform;
+             ALTER TABLE games DROP COLUMN inferred_platform;
+             ALTER TABLE libraries DROP COLUMN content_type;
+             ALTER TABLE libraries DROP COLUMN platform;
+             PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        drop(db);
+
+        for attempt in 0..3 {
+            let db = Db::open(&path).unwrap();
+            let library = db.get_library("lib").unwrap().unwrap();
+            assert_eq!(library.config.content_type, LibraryContentType::Pc);
+            assert_eq!(library.config.platform, None);
+            assert_eq!(library.scan, stats(&games, &[]));
+            assert_eq!(db.list_games(None).unwrap(), games);
+            let connection = db.lock().unwrap();
+            let version: i32 = connection
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 3);
+            if attempt == 0 {
+                connection.pragma_update(None, "user_version", 2).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn rom_platform_and_override_round_trip() {
+        let (_temp, db) = open_db();
+        let mut config = library("lib");
+        config.content_type = LibraryContentType::Rom;
+        config.platform = Some("switch".into());
+        db.insert_library(&config, CREATED).unwrap();
+        assert_eq!(db.get_library("lib").unwrap().unwrap().config, config);
+        config.platform = Some("ps2".into());
+        assert!(db.update_library_config(&config, true, UPDATED).unwrap());
+        assert_eq!(db.get_library("lib").unwrap().unwrap().config, config);
+
+        let mut rom = game("rom", "lib");
+        rom.source_kind = SourceKind::Rom;
+        rom.inferred_platform = config.platform;
+        rom.platform.clone_from(&rom.inferred_platform);
+        let mut games = [rom];
+        db.replace_library_scan("lib", &stats(&games, &[]), &games, &[], UPDATED)
+            .unwrap();
+        assert_eq!(db.list_games(None).unwrap(), games);
+        for platform_override in [Some("psx".to_owned()), None] {
+            let rom = &mut games[0];
+            rom.metadata.platform_override = platform_override;
+            rom.platform = rom
+                .metadata
+                .platform_override
+                .clone()
+                .or_else(|| rom.inferred_platform.clone());
+            rom.updated_at = UPDATED.into();
+            db.update_game_metadata("lib", "rom", &rom.metadata, &[], UPDATED)
+                .unwrap();
+            assert_eq!(db.list_games(None).unwrap(), games);
+        }
+    }
+
+    #[test]
     fn schema_initialization_rolls_back_on_error() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("arcadock.db");
@@ -1664,7 +1829,7 @@ mod tests {
             connection
                 .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
                 .unwrap(),
-            2
+            3
         );
     }
 
@@ -2143,14 +2308,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("arcadock.db");
         let connection = Connection::open(&path).unwrap();
-        connection.pragma_update(None, "user_version", 3).unwrap();
+        connection.pragma_update(None, "user_version", 4).unwrap();
         drop(connection);
         let original = fs::read(&path).unwrap();
 
         let error = Db::open(&path)
             .err()
             .expect("expected an unsupported version error");
-        assert!(error.to_string().contains("unsupported schema version 3"));
+        assert!(error.to_string().contains("unsupported schema version 4"));
         assert_eq!(fs::read(path).unwrap(), original);
     }
 }

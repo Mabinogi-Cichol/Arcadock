@@ -843,6 +843,8 @@ mod tests {
         let assets = dir.join("assets");
         let meta = dir.join("meta.json");
         let library = LibraryConfig {
+            content_type: Default::default(),
+            platform: None,
             slug: None,
             id: "pc".into(),
             name: "PC".into(),

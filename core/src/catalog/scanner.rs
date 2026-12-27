@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::config::{LibraryConfig, ScanConfig};
+use crate::config::{LibraryConfig, LibraryContentType, ScanConfig};
 
 use super::{classification::*, discovery::*, index::*, meta_io::*, model::*, paths::*};
 
@@ -13,11 +13,13 @@ use super::{classification::*, discovery::*, index::*, meta_io::*, model::*, pat
 pub fn preview_library_scan(
     paths: &[PathBuf],
     scan: &ScanConfig,
+    content_type: LibraryContentType,
+    library_platform: Option<&str>,
     limit: usize,
 ) -> ScanPreviewResult {
     let start = Instant::now();
     let mut items = Vec::new();
-    let discovery = discover_games(paths, scan, "", |found| {
+    let discovery = discover_games(paths, scan, "", content_type, library_platform, |found| {
         if items.len() < limit {
             items.push(found.item);
         }
@@ -43,7 +45,7 @@ pub fn inspect_scan(library: &LibraryConfig, limit: usize) -> serde_json::Value 
     let mut items = Vec::new();
     let component_layout =
         library.scan.use_standard_package_layout || !library.scan.component_subdirs.is_empty();
-    let discovery = discover_games(&library.paths, &library.scan, &library.id, |found| {
+    let inspect = |found: DiscoveredGame| {
         let item = &found.item;
         let name = item.folder_name.to_lowercase();
         if standard_component_kind(&name).is_some() {
@@ -71,6 +73,7 @@ pub fn inspect_scan(library: &LibraryConfig, limit: usize) -> serde_json::Value 
                 "folder_name": item.folder_name,
                 "category_path": item.category_path,
                 "root_path": item.root_path,
+                "platform": item.platform,
                 "matched_by": item.matched_by,
                 "components": components,
                 "file_count": file_count,
@@ -97,7 +100,15 @@ pub fn inspect_scan(library: &LibraryConfig, limit: usize) -> serde_json::Value 
                 }
             }
         }
-    });
+    };
+    let discovery = discover_games(
+        &library.paths,
+        &library.scan,
+        &library.id,
+        library.content_type,
+        library.platform.as_deref(),
+        inspect,
+    );
     let total = discovery.seen_ids.len();
     errors.extend(discovery.errors);
     errors.sort_unstable();
@@ -133,9 +144,16 @@ pub fn scan_single_library_with_progress<F: FnMut(ScanProgress)>(
     let mut total_size_bytes = 0u64;
     let library_id = &library.id;
     let mut discovered = Vec::new();
-    let discovery = discover_games(&library.paths, &library.scan, library_id, |found| {
-        discovered.push(found);
-    });
+    let discovery = discover_games(
+        &library.paths,
+        &library.scan,
+        library_id,
+        library.content_type,
+        library.platform.as_deref(),
+        |found| {
+            discovered.push(found);
+        },
+    );
     let total = discovered.len();
     on_progress(ScanProgress {
         processed: 0,
@@ -173,6 +191,7 @@ fn scan_game(
     let (size_bytes, file_count, components) = measure_game(&found, library, scan_errors);
     let DiscoveredGame { id, item, .. } = found;
     let root_path = item.root_path;
+    let inferred_platform = item.platform;
     let mut game = GameRecord {
         id,
         library_id: library.id.clone(),
@@ -181,6 +200,9 @@ fn scan_game(
         components,
         root_path,
         source_kind: item.source_kind,
+        platform: inferred_platform.clone(),
+        inferred_platform,
+        platform_override: None,
         size_bytes,
         file_count,
         has_metadata: false,
@@ -237,35 +259,48 @@ fn measure_game(
     errors: &mut Vec<ScanError>,
 ) -> (u64, u64, Vec<GameComponent>) {
     let root = &found.item.root_path;
-    let Some(archive) = &found.archive else {
-        return measure_directory(root, library, &found.id, errors);
-    };
     let mut size = 0u64;
     let mut count = 0;
     let mut components = Vec::new();
-    for path in &archive.files {
-        match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_file() => {
-                size = size.saturating_add(meta.len());
-                count += 1;
-                if archive.is_volume || path != root {
-                    let kind = if archive.is_volume {
-                        "volume"
-                    } else {
-                        "archive"
-                    };
-                    components.push(GameComponent {
-                        name: directory_name(path),
-                        kind: Some(kind.into()),
-                        root_path: path.clone(),
-                        size_bytes: meta.len(),
-                        file_count: 1,
-                    });
-                }
+    let mut measure = |path: &PathBuf, kind: Option<&str>| match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            size = size.saturating_add(meta.len());
+            count += 1;
+            if let Some(kind) = kind {
+                components.push(GameComponent {
+                    name: directory_name(path),
+                    kind: Some(kind.into()),
+                    root_path: path.clone(),
+                    size_bytes: meta.len(),
+                    file_count: 1,
+                });
             }
-            Ok(_) => {}
-            Err(error) => errors.push(scan_error(&library.id, Some(&found.id), path, error)),
         }
+        Ok(_) => {}
+        Err(error) => errors.push(scan_error(&library.id, Some(&found.id), path, error)),
+    };
+    if found.item.source_kind == SourceKind::Rom {
+        for (path, kind) in &found.rom_files {
+            measure(
+                path,
+                (found.rom_files.len() > 1 || path != root).then_some(*kind),
+            );
+        }
+    } else if let Some(archive) = &found.archive {
+        for path in &archive.files {
+            measure(
+                path,
+                if archive.is_volume {
+                    Some("volume")
+                } else if path != root {
+                    Some("archive")
+                } else {
+                    None
+                },
+            );
+        }
+    } else {
+        return measure_directory(root, library, &found.id, errors);
     }
     (size, count, components)
 }

@@ -180,6 +180,7 @@ impl ScraperManager {
                     "id": manifest.id,
                     "name": manifest.name,
                     "capabilities": manifest.capabilities,
+                    "supported_platforms": manifest.supported_platforms,
                     "external_id_key": manifest.external_id_key,
                     "id_patterns": manifest.id_patterns,
                     "enabled": registry.settings.effective_plugin(manifest).enabled,

@@ -14,6 +14,8 @@ pub struct PluginManifest {
     pub description: Option<String>,
     pub author: Option<String>,
     pub capabilities: Vec<PluginCapability>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_platforms: Vec<String>,
     pub external_id_key: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub id_patterns: Vec<IdPattern>,
@@ -70,7 +72,7 @@ pub struct PluginSelectOption {
 
 impl PluginManifest {
     pub fn parse(input: &str, expected_id: Option<&str>) -> Result<Self, String> {
-        let manifest: Self = toml::from_str(input).map_err(|error: toml::de::Error| {
+        let mut manifest: Self = toml::from_str(input).map_err(|error: toml::de::Error| {
             format!(
                 "invalid plugin.toml at byte {:?}",
                 error.span().map(|span| span.start)
@@ -94,6 +96,16 @@ impl PluginManifest {
         if manifest.capabilities.is_empty() {
             return Err("capabilities must not be empty".into());
         }
+        for platform in &mut manifest.supported_platforms {
+            platform.make_ascii_lowercase();
+            if !crate::catalog::valid_platform_id(platform) {
+                return Err(format!("invalid supported_platforms ID {platform:?}"));
+            }
+        }
+        let mut platforms = HashSet::new();
+        manifest
+            .supported_platforms
+            .retain(|platform| platforms.insert(platform.clone()));
         if manifest.allowed_hosts.is_empty()
             || !manifest
                 .allowed_hosts
@@ -229,6 +241,31 @@ label = "Token"
 type = "secret"
 default = ""
 "#;
+
+    #[test]
+    fn validates_supported_platforms_for_v1_manifests() {
+        let legacy = PluginManifest::parse(MANIFEST, None).unwrap();
+        assert!(legacy.supported_platforms.is_empty());
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("supported_platforms")
+            .is_none());
+        let parse = |platforms| {
+            PluginManifest::parse(
+                &format!("supported_platforms = {platforms}\n{MANIFEST}"),
+                None,
+            )
+        };
+        let manifest = parse(r#"["PC", "Switch", "pc"]"#).unwrap();
+        assert_eq!(manifest.api_version, 1);
+        assert_eq!(manifest.supported_platforms, ["pc", "switch"]);
+        for platforms in [r#"["pc", "unknown-platform"]"#, r#"[" pc"]"#, r#"[""]"#] {
+            assert!(parse(platforms)
+                .err()
+                .unwrap()
+                .contains("supported_platforms"));
+        }
+    }
 
     #[test]
     fn validates_manifest() {

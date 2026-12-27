@@ -182,6 +182,7 @@ impl ScraperManager {
             .map_or_else(|| interactive_query(&game, query), |matched| matched.query);
         let external_ids = interactive_external_ids(&game, &query);
         let (runtime, ctx) = self.invocation(&registry, plugin, config, external_ids, true)?;
+        let ctx = ctx.with_source(game.platform.clone(), game.source_kind);
         let candidates = if query.is_empty()
             && !ctx
                 .external_ids
@@ -236,8 +237,14 @@ impl ScraperManager {
                 let searches: Vec<_> = plugins
                     .into_iter()
                     .map(|plugin| {
-                        let invocation =
-                            self.invocation(&registry, plugin, config, external_ids.clone(), true);
+                        let invocation = self
+                            .invocation(&registry, plugin, config, external_ids.clone(), true)
+                            .map(|(runtime, ctx)| {
+                                (
+                                    runtime,
+                                    ctx.with_source(game.platform.clone(), game.source_kind),
+                                )
+                            });
                         let query = query.clone();
                         let external_id_key = plugin.manifest.external_id_key.clone();
                         let task = tokio::task::spawn_local(async move {
@@ -285,6 +292,7 @@ impl ScraperManager {
                         &result.query,
                         &result.query,
                         &game.category_path,
+                        game.platform.as_deref(),
                         &candidate.candidate,
                     );
                     (score, candidate)
@@ -309,6 +317,7 @@ impl ScraperManager {
         let registry = self.registry();
         let plugin = registry.plugin(id)?;
         let (runtime, ctx) = self.invocation(&registry, plugin, config, game.external_ids, true)?;
+        let ctx = ctx.with_source(game.platform.clone(), game.source_kind);
         let payload = runtime.call_fetch(&ctx, request).await?;
         self.apply(item_id, plugin, &runtime, request, payload, mode)
             .await
@@ -413,6 +422,7 @@ impl ScraperManager {
                 }
                 let (mut runtime, ctx) =
                     self.invocation(&registry, plugin, config, external_ids, true)?;
+                let ctx = ctx.with_source(game.platform.clone(), game.source_kind);
                 if bound_id.is_none()
                     && matches!(plugin.source, PluginSource::Builtin)
                     && matches!(id, "steam" | "dlsite" | "getchu")

@@ -37,7 +37,12 @@ pub(super) async fn get_executables(
     let root = {
         let catalog = state.read_catalog();
         let game = catalog.get_game(&id).ok_or(GAME_NOT_FOUND)?;
-        if game.source_kind == SourceKind::Archive {
+        if game.source_kind != SourceKind::Directory
+            || game
+                .platform
+                .as_deref()
+                .is_some_and(|platform| platform != "pc")
+        {
             return Ok(json_response(json!({"executables": []})));
         }
         game.root_path.clone()
@@ -69,6 +74,17 @@ pub(super) async fn put_meta(
         .insert("schema_version".into(), json!(1));
     let mut metadata: RawMetaFile =
         serde_json::from_value(payload).map_err(|_| ApiError::InvalidMeta)?;
+    metadata.platform = metadata
+        .platform
+        .map(|platform| platform.trim().to_ascii_lowercase())
+        .filter(|platform| !platform.is_empty());
+    if metadata
+        .platform
+        .as_deref()
+        .is_some_and(|platform| !game_catalog::valid_platform_id(platform))
+    {
+        return Err(ApiError::InvalidMeta);
+    }
     if metadata
         .launch
         .exe

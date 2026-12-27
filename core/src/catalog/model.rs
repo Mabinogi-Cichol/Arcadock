@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::LibraryConfig;
+use crate::config::{LibraryConfig, LibraryContentType};
 use crate::db::{StoredGame, StoredGameComponent, StoredGameMetadata};
 
 use super::meta_io::*;
@@ -13,6 +13,9 @@ pub struct LibrarySnapshot {
     pub id: String,
     pub slug: String,
     pub name: String,
+    pub content_type: LibraryContentType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     pub game_count: usize,
     pub path_count: usize,
     pub error_count: usize,
@@ -31,6 +34,8 @@ impl LibrarySnapshot {
             id: library.id.clone(),
             slug: library.slug().to_owned(),
             name: library.name.clone(),
+            content_type: library.content_type,
+            platform: library.platform.clone(),
             game_count: 0,
             path_count: library.paths.len(),
             error_count: 0,
@@ -42,11 +47,12 @@ impl LibrarySnapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {
     Directory,
     Archive,
+    Rom,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -92,6 +98,9 @@ pub struct GameRecord {
     pub components: Vec<GameComponent>,
     pub root_path: PathBuf,
     pub source_kind: SourceKind,
+    pub inferred_platform: Option<String>,
+    pub platform_override: Option<String>,
+    pub platform: Option<String>,
     pub has_metadata: bool,
     pub title: String,
     pub sort_title: String,
@@ -131,6 +140,8 @@ pub struct GameComponent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScanPreviewItem {
     pub source_kind: SourceKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     #[serde(skip)]
     pub root_path: PathBuf,
     pub relative_path: String,
@@ -208,6 +219,8 @@ pub(crate) struct RawMetaFile {
     pub(crate) sort_title: Option<String>,
     pub(crate) version: Option<String>,
     pub(crate) summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) platform: Option<String>,
     #[serde(default)]
     pub launch: LaunchConfig,
     #[serde(default)]
@@ -231,6 +244,7 @@ impl GameRecord {
     pub fn stored_metadata(&self) -> StoredGameMetadata {
         StoredGameMetadata {
             has_metadata: self.has_metadata,
+            platform_override: self.platform_override.clone(),
             title: self.title.clone(),
             sort_title: self.sort_title.clone(),
             version: self.version.clone(),
@@ -262,6 +276,8 @@ impl GameRecord {
                 .collect(),
             root_path: self.root_path.clone(),
             source_kind: self.source_kind,
+            inferred_platform: self.inferred_platform.clone(),
+            platform: self.platform.clone(),
             size_bytes: self.size_bytes,
             file_count: self.file_count,
             metadata: self.stored_metadata(),

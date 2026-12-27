@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use super::{index::*, model::*, paths::*, scanner::*};
+use super::{index::*, model::*, paths::*, scanner::*, valid_platform_id};
 
 pub fn read_library_cover(data_dir: &Path, library_id: &str) -> (Option<PathBuf>, [u8; 32]) {
     let libraries_dir = data_dir.join("libraries");
@@ -64,6 +64,26 @@ pub fn read_game_meta(game: &mut GameRecord, data_dir: &Path, scan_errors: &mut 
         .map(str::to_owned)
         .collect();
 
+    game.platform_override = metadata
+        .platform
+        .map(|platform| platform.trim().to_ascii_lowercase())
+        .filter(|platform| !platform.is_empty())
+        .filter(|platform| {
+            if valid_platform_id(platform) {
+                return true;
+            }
+            scan_errors.push(scan_error(
+                &game.library_id,
+                Some(&game.id),
+                &meta_path,
+                format!("invalid platform {platform:?}"),
+            ));
+            false
+        });
+    game.platform = game
+        .platform_override
+        .clone()
+        .or_else(|| game.inferred_platform.clone());
     game.has_metadata = has_metadata;
     game.title = title;
     game.sort_title = sort_title;

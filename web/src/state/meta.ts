@@ -1,8 +1,9 @@
-import { shallowRef } from 'vue'
+import { computed, shallowRef } from 'vue'
 import { api, type ServiceMeta } from '../api'
 import { isAuthenticated } from './auth'
 
 export const serviceMeta = shallowRef<ServiceMeta | null>(null)
+export const platforms = computed(() => serviceMeta.value?.platforms ?? [])
 let pending: Promise<ServiceMeta | null> | undefined
 
 export function clearServiceMeta() {

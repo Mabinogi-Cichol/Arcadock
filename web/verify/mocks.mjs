@@ -2,6 +2,40 @@ export const presets = ['default', 'empty', 'overflow', 'uninitialized', 'guest'
 
 const apiPrefix = '/api/v1'
 const timestamp = '2026-01-15T08:30:00Z'
+const platforms = [
+  ["pc", "PC (Windows / Linux)", "PC", "pc"],
+  ["dos", "MS-DOS", "DOS", "pc"],
+  ["switch", "Nintendo Switch", "Switch", "nintendo"],
+  ["wiiu", "Nintendo Wii U", "Wii U", "nintendo"],
+  ["wii", "Nintendo Wii", "Wii", "nintendo"],
+  ["gc", "GameCube", "GC", "nintendo"],
+  ["3ds", "Nintendo 3DS", "3DS", "nintendo"],
+  ["nds", "Nintendo DS", "NDS", "nintendo"],
+  ["gba", "Game Boy Advance", "GBA", "nintendo"],
+  ["gbc", "Game Boy Color", "GBC", "nintendo"],
+  ["gb", "Game Boy", "GB", "nintendo"],
+  ["n64", "Nintendo 64", "N64", "nintendo"],
+  ["snes", "Super Nintendo", "SNES", "nintendo"],
+  ["nes", "NES / FC", "NES", "nintendo"],
+  ["ps3", "PlayStation 3", "PS3", "sony"],
+  ["ps2", "PlayStation 2", "PS2", "sony"],
+  ["psx", "PlayStation", "PS1", "sony"],
+  ["psp", "PlayStation Portable", "PSP", "sony"],
+  ["psvita", "PlayStation Vita", "PSV", "sony"],
+  ["dreamcast", "Sega Dreamcast", "DC", "sega"],
+  ["saturn", "Sega Saturn", "Saturn", "sega"],
+  ["megadrive", "Mega Drive / Genesis", "MD", "sega"],
+  ["mastersystem", "Master System", "SMS", "sega"],
+  ["gamegear", "Game Gear", "GG", "sega"],
+  ["arcade", "Arcade (MAME / FBNeo)", "Arcade", "arcade"],
+  ["neogeo", "Neo Geo", "Neo Geo", "arcade"],
+  ["pcengine", "PC Engine / TG-16", "PCE", "other"],
+  ["ngp", "Neo Geo Pocket", "NGP", "other"],
+  ["wonderswan", "WonderSwan", "WS", "other"],
+  ["atari2600", "Atari 2600", "Atari 2600", "other"],
+  ["xbox", "Xbox", "Xbox", "other"],
+  ["xbox360", "Xbox 360", "X360", "other"],
+].map(([id, name, short_name, family]) => ({ id, name, short_name, family }))
 const slots = ['cover_p', 'cover_wide', 'hero', 'logo', 'icon']
 const ok = { ok: true }
 const config = { config_mode: 'file', config_writable: true }
@@ -43,6 +77,16 @@ function makeGame(id, library_id, title, overflow) {
     launch: { exe: 'bin/game.exe', working_dir: 'bin', args: '' },
     steam: { tags, proton: { tool: null, env: {}, launch_options: '' } },
     external_ids: { steam: '1000' },
+  }
+}
+
+function makeRom(id, title, platform, rom_format, size_bytes, components = []) {
+  return {
+    ...makeGame(id, 'lib-rom', title, false),
+    source_kind: 'rom', platform, rom_format, size_bytes, components,
+    file_count: components.length || 1,
+    source_file_name: components.length ? undefined : `${title}.${rom_format}`,
+    category_path: [], version: null, external_ids: {},
   }
 }
 
@@ -130,10 +174,12 @@ export async function installMocks(page, preset, baseUrl) {
     users.set('user-2', makeUser('user-2', 'player', 'user', '普通玩家'))
   }
 
-  function libraryRecord(id, { name, slug, paths, scan, scraper }, existing) {
+  function libraryRecord(id, { name, slug, paths, scan, scraper, content_type, platform }, existing) {
     return {
       id, name, slug: slug ?? existing?.slug ?? id, scanning: existing?.scanning ?? false, scan: scan ?? existing?.scan ?? { mode: 'auto' },
       scraper: scraper ?? existing?.scraper ?? defaultScraper,
+      content_type: content_type ?? existing?.content_type,
+      platform: platform === undefined ? existing?.platform : platform,
       paths: paths.map(raw => ({ raw, resolved: raw, exists: true, is_dir: true, readable: true })),
       cover_url: existing?.cover_url ?? null,
     }
@@ -150,7 +196,7 @@ export async function installMocks(page, preset, baseUrl) {
       game_count: contents.length, error_count: 0,
       total_size_bytes: contents.reduce((sum, game) => sum + game.size_bytes, 0),
       cover_url: library.cover_url, preview_covers: contents.map(game => game.assets.cover_p).filter(Boolean).slice(0, 3),
-      scanning: library.scanning,
+      scanning: library.scanning, content_type: library.content_type, platform: library.platform,
       ...(library.scan_progress ? { scan_progress: library.scan_progress } : {}),
     }
   }
@@ -198,6 +244,22 @@ export async function installMocks(page, preset, baseUrl) {
     games.set('game-2', makeGame('game-2', 'lib-1', '雾中航线', overflow))
     games.set('game-3', makeGame('game-3', 'lib-2', '夜行列车', overflow))
     if (preset === 'default') {
+      libraries.set('lib-rom', libraryRecord('lib-rom', {
+        name: '多平台 ROM', paths: [root + '/ROM'], content_type: 'rom', platform: null,
+        scraper: { ...defaultScraper, providers: ['steam'] },
+      }))
+      const discComponents = [
+        ['星轨纪事.m3u', 'playlist', 64],
+        ['星轨纪事 (Disc 1).cue', 'cue', 128],
+        ['星轨纪事 (Disc 1).bin', 'disc', 671_088_640],
+        ['星轨纪事 (Disc 1) (Track 02).bin', 'track', 20_971_520],
+        ['星轨纪事 (Disc 2).cue', 'cue', 128],
+        ['星轨纪事 (Disc 2).bin', 'disc', 671_088_640],
+      ].map(([name, kind, size_bytes]) => ({ name, kind, size_bytes, file_count: 1 }))
+      games.set('rom-switch', makeRom('rom-switch', '云岛远航', 'switch', 'nsp', 7_301_444_403))
+      games.set('rom-gba', makeRom('rom-gba', '像素奇旅', 'gba', 'gba', 16_777_216))
+      games.set('rom-ps1', makeRom('rom-ps1', '星轨纪事', 'psx', 'm3u',
+        discComponents.reduce((sum, component) => sum + component.size_bytes, 0), discComponents))
       games.set('game-archive-1', {
         ...makeGame('game-archive-1', 'lib-1', 'White Album 2', false),
         source_kind: 'archive', archive_format: '7z', source_file_name: 'White Album 2.7z',
@@ -214,6 +276,9 @@ export async function installMocks(page, preset, baseUrl) {
     }
     makeJob('lib-1')
   }
+
+  plugins.find(plugin => plugin.manifest.id === 'vndb').manifest.supported_platforms = ['pc']
+  const detectedPlatforms = new Map([...games.values()].map(game => [game.id, game.platform]))
 
   await page.route(url => url.pathname.startsWith(apiPrefix + '/')
     || eligibleImages.test(url.pathname) || url.origin !== origin, async route => {
@@ -270,12 +335,14 @@ export async function installMocks(page, preset, baseUrl) {
             'pt-BR', 'pt', 'it', 'pl', 'tr', 'nl', 'uk', 'th', 'vi', 'id',
           ],
           default_plugins: ['steam', 'vndb'],
-          plugins: plugins.map(({ id, name, enabled, external_id_key, capabilities }) => ({
-            id,
-            name,
-            enabled,
-            external_id_key,
-            capabilities,
+          platforms,
+          plugins: plugins.map(({ manifest, settings }) => ({
+            id: manifest.id,
+            name: manifest.name,
+            enabled: settings.enabled,
+            external_id_key: manifest.external_id_key,
+            capabilities: manifest.capabilities,
+            supported_platforms: manifest.supported_platforms,
             id_patterns: [],
           })),
         })
@@ -294,8 +361,8 @@ export async function installMocks(page, preset, baseUrl) {
         const filtered = gameList(targetLibrary?.id).filter(game =>
           category.every((segment, index) => game.category_path[index]?.toLowerCase() === segment))
         return send({ games: filtered.map(game => {
-          const { id, library_id, folder_name, title, version, size_bytes, file_count, has_metadata, assets, category_path, source_kind, archive_format } = game
-          return { id, library_id, folder_name, title, version, size_bytes, file_count, has_metadata, assets, category_path, source_kind, archive_format, tags: game.steam.tags }
+          const { id, library_id, folder_name, title, version, size_bytes, file_count, has_metadata, assets, category_path, source_kind, archive_format, platform, rom_format } = game
+          return { id, library_id, folder_name, title, version, size_bytes, file_count, has_metadata, assets, category_path, source_kind, archive_format, platform, rom_format, tags: game.steam.tags }
         }) })
       }
       case 'GET /admin/overview': {
@@ -311,10 +378,21 @@ export async function installMocks(page, preset, baseUrl) {
         return send({ ...adminLibraries(), ...scanSummary() }, 201)
       }
       case 'POST /admin/libraries/scan-preview': {
-        const { paths, scan } = body()
+        const { paths, scan, content_type, platform } = body()
+        if (content_type === 'rom') {
+          const items = paths.length ? gameList('lib-rom')
+            .filter(game => !platform || game.platform === platform)
+            .map(game => ({
+              relative_path: game.source_file_name ?? game.components[0].name,
+              folder_name: game.folder_name, category_path: game.category_path,
+              source_kind: game.source_kind, platform: game.platform,
+              matched_by: game.components.length ? 'rom_multidisc' : 'rom_file',
+            })) : []
+          return send({ items, total_games: items.length, ignored_count: 0, truncated: false, duration_ms: 12, errors: [] })
+        }
         const includeArchives = scan?.include_archives !== false
         const items = paths.length ? gameList()
-          .filter(game => includeArchives || game.source_kind !== 'archive')
+          .filter(game => game.source_kind !== 'rom' && (includeArchives || game.source_kind !== 'archive'))
           .map(game => {
             const { category_path, folder_name, source_kind, source_file_name } = game
             const relativeName = source_file_name ?? (source_kind === 'archive' ? game.components[0].name : folder_name)
@@ -382,6 +460,18 @@ export async function installMocks(page, preset, baseUrl) {
         if (method === 'GET' && !action) return send(game)
         if (method === 'GET' && assetSlot && Object.hasOwn(game.assets, assetSlot)) return image(route, path)
         if (method === 'GET' && action === '/download') {
+          if (game.source_kind === 'rom') {
+            const component = url.searchParams.get('component')
+            const filename = game.components.length
+              ? game.components.find(item => item.name === component)?.name
+              : game.source_file_name
+            if (!filename) return error(route, 400, 'BAD_REQUEST', 'ROM component required')
+            return route.fulfill({
+              contentType: 'application/octet-stream',
+              headers: { 'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(filename) },
+              body: Buffer.from('Mock ROM download'),
+            })
+          }
           const zip = Buffer.alloc(22)
           zip.writeUInt32LE(0x06054b50)
           return route.fulfill({
@@ -461,10 +551,15 @@ export async function installMocks(page, preset, baseUrl) {
       case 'admin/games':
         if (!game) return notFound(route, 'game not found')
         if (method === 'GET' && action === '/executables') {
-          return send({ executables: [{ path: 'bin/game.exe', working_dir: 'bin' }] })
+          const isRom = game.source_kind === 'rom' || (game.platform && game.platform !== 'pc')
+          return send({ executables: isRom ? [] : [{ path: 'bin/game.exe', working_dir: 'bin' }] })
         }
         if (method === 'PUT' && action === '/meta') {
-          const meta = body()
+          const { platform, ...meta } = body()
+          if (platform !== undefined) {
+            game.platform_override = platform || undefined
+            game.platform = game.platform_override ?? detectedPlatforms.get(id)
+          }
           Object.assign(game, meta, {
             title: meta.title ?? game.folder_name, sort_title: meta.sort_title ?? meta.title ?? game.folder_name,
           })

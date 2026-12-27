@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { platforms } from '../state/meta'
+import { groupPlatforms, platformName } from '../utils/platform'
 import { isAdmin } from '../state/auth'
 import GameScrapeDialog from './GameScrapeDialog.vue'
 import FluentIcon from './FluentIcon.vue'
@@ -23,6 +25,7 @@ const slots: { key: Slot; size: string }[] = [
 
 function initial(g = props.game): Meta {
   return {
+    platform: g.platform_override ?? null,
     title: g.has_metadata ? g.title : '',
     sort_title: g.sort_title,
     version: g.version || '',
@@ -37,6 +40,14 @@ function initial(g = props.game): Meta {
 }
 
 const form = ref<Meta>(initial())
+const platformGroups = computed(() => groupPlatforms(platforms.value))
+const automaticPlatform = computed(() => !props.game.platform_override && props.game.platform
+  ? `自动识别（当前：${platformName(platforms.value, props.game.platform)}）`
+  : '自动识别')
+const showLaunch = computed(() => {
+  const platform = form.value.platform ?? props.game.platform
+  return props.game.source_kind !== 'rom' && (!platform || platform === 'pc')
+})
 const tags = ref(props.game.steam.tags.join(', '))
 const env = ref(Object.entries(props.game.steam.proton.env).map(([key, value]) => ({ key, value })))
 const candidates = ref<Executable[]>([])
@@ -189,7 +200,7 @@ function onKey(event: KeyboardEvent) {
 onMounted(() => {
   document.addEventListener('keydown', onKey)
   document.body.classList.add('drawer-open')
-  if (props.game.source_kind !== 'archive') loadCandidates()
+  if (showLaunch.value && props.game.source_kind !== 'archive') loadCandidates()
 })
 
 onUnmounted(() => {
@@ -223,6 +234,15 @@ onUnmounted(() => {
           <section class="drawer-section">
             <h3>基础信息</h3>
             <label>
+              所属平台
+              <select v-model="form.platform">
+                <option :value="null">{{ automaticPlatform }}</option>
+                <optgroup v-for="group in platformGroups" :key="group.id" :label="group.label">
+                  <option v-for="item in group.platforms" :key="item.id" :value="item.id">{{ item.name }}</option>
+                </optgroup>
+              </select>
+            </label>
+            <label>
               标题
               <input v-model="form.title" placeholder="留空时使用文件夹名">
             </label>
@@ -244,7 +264,7 @@ onUnmounted(() => {
             </label>
           </section>
 
-          <section class="drawer-section">
+          <section v-if="showLaunch" class="drawer-section">
             <h3>启动项与 Steam 预配置</h3>
             <p v-if="game.source_kind === 'archive'" class="muted small">
               归档源不支持自动扫描压缩包内文件，可手动填写解压后的启动程序相对路径。

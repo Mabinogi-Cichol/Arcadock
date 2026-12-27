@@ -6,7 +6,15 @@ export interface SystemSettings {
   metadata_fallback_language: string
 }
 
+export interface PlatformInfo {
+  id: string
+  name: string
+  short_name: string
+  family: string
+}
+
 export interface ServiceMeta {
+  platforms: PlatformInfo[]
   languages: string[]
   default_plugins: string[]
   plugins: {
@@ -15,6 +23,7 @@ export interface ServiceMeta {
     enabled: boolean
     external_id_key: string
     capabilities: PluginCapability[]
+    supported_platforms?: string[]
     id_patterns: IdPattern[]
   }[]
 }

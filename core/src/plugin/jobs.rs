@@ -976,6 +976,8 @@ mod tests {
         }
         let data = dir.path().join("data");
         let library = LibraryConfig {
+            content_type: Default::default(),
+            platform: None,
             slug: None,
             id: "large".into(),
             name: "Large".into(),
@@ -1122,6 +1124,8 @@ mod tests {
         std::fs::create_dir_all(sources.join("Locked")).unwrap();
         let data = dir.path().join("data");
         let library = LibraryConfig {
+            content_type: Default::default(),
+            platform: None,
             slug: None,
             id: "library".into(),
             name: "Library".into(),

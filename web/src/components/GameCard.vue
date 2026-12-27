@@ -5,6 +5,8 @@ import { useContextMenu } from '../composables/useContextMenu'
 import { isAdmin } from '../state/auth'
 import { toast } from '../state/toast'
 import { formatSize } from '../utils/format'
+import { platforms } from '../state/meta'
+import { platformName } from '../utils/platform'
 import { gamePath } from '../utils/slug'
 import FluentIcon from './FluentIcon.vue'
 
@@ -12,6 +14,7 @@ const props = withDefaults(
   defineProps<{
     game: Game
     libraryName?: string
+    showPlatform?: boolean
     variant?: 'poster' | 'wide' | 'list'
     from?: 'home' | 'all'
     fromLibrary?: string
@@ -52,6 +55,17 @@ const archiveFormat = computed(() => props.game.source_kind === 'archive'
   ? props.game.archive_format?.toUpperCase()
   : undefined)
 
+const romFormat = computed(() => {
+  const format = props.game.rom_format?.toUpperCase()
+  if (!format) return undefined
+  if (platformLabel.value && platformLabel.value.toUpperCase() === format) return undefined
+  return format
+})
+const platformLabel = computed(() => {
+  const id = props.game.platform
+  return props.showPlatform && id && id !== 'pc' ? platformName(platforms.value, id, true) : ''
+})
+
 const trigger = ref<HTMLButtonElement>()
 const menu = ref<HTMLElement>()
 const { openMenu, close } = useContextMenu<boolean>(target =>
@@ -60,7 +74,8 @@ const { openMenu, close } = useContextMenu<boolean>(target =>
 const menuPosition = ref({ left: 0, top: 0 })
 const downloadUrl = ref<string | null>(null)
 const isArchive = computed(() => props.game.source_kind === 'archive')
-const readArchive = computed(() => isArchive.value && props.game.file_count <= 1)
+const isRom = computed(() => props.game.source_kind === 'rom')
+const needsDetail = computed(() => isArchive.value || isRom.value)
 let menuRequest = 0
 
 watch(openMenu, (visible, _, onCleanup) => {
@@ -85,8 +100,8 @@ async function showMenu(event: MouseEvent) {
   const anchor = trigger.value!.getBoundingClientRect()
   const x = anchored ? anchor.right : event.clientX
   const y = anchored ? anchor.bottom + 6 : event.clientY
-  downloadUrl.value = isArchive.value ? '' : `/api/v1/games/${encodeURIComponent(id)}/download`
-  if (readArchive.value) downloadUrl.value = null
+  downloadUrl.value = needsDetail.value ? '' : `/api/v1/games/${encodeURIComponent(id)}/download`
+  if (needsDetail.value && props.game.file_count <= 1) downloadUrl.value = null
   openMenu.value = true
   await nextTick()
   if (request !== menuRequest || !menu.value) return
@@ -99,7 +114,7 @@ async function showMenu(event: MouseEvent) {
     } catch {
       if (request !== menuRequest || !openMenu.value) return
       close()
-      toast('无法读取归档下载信息')
+      toast(isRom.value ? '无法读取 ROM 下载信息' : '无法读取归档下载信息')
       return
     }
     await nextTick()
@@ -185,6 +200,8 @@ watch(imageSrc, (next, prev) => {
             <span v-if="libraryName" class="chip library-badge">{{ libraryName }}</span>
             <span v-if="game.version">{{ game.version }}</span>
             <span>{{ formatSize(game.size_bytes) }}</span>
+            <span v-if="platformLabel" class="chip">{{ platformLabel }}</span>
+            <span v-if="romFormat" class="chip">{{ romFormat }}</span>
             <span v-if="archiveFormat" class="chip archive-badge">{{ archiveFormat }}</span>
             <span v-if="game.category_path.length" class="list-folder" :title="game.category_path.join(' / ')">
               {{ game.category_path.join(' / ') }}
@@ -228,7 +245,7 @@ watch(imageSrc, (next, prev) => {
         <div class="card-info">
           <strong class="card-title">{{ game.title }}</strong>
           <span class="muted">
-            {{ game.version ? `${game.version} · ` : '' }}{{ formatSize(game.size_bytes) }}{{ archiveFormat ? ` · ${archiveFormat}` : '' }}
+            {{ game.version ? `${game.version} · ` : '' }}{{ formatSize(game.size_bytes) }}{{ archiveFormat ? ` · ${archiveFormat}` : '' }}{{ platformLabel ? ` · ${platformLabel}` : '' }}{{ romFormat ? ` · ${romFormat}` : '' }}
           </span>
           <span v-if="libraryName" class="chip library-badge">{{ libraryName }}</span>
         </div>
@@ -262,7 +279,7 @@ watch(imageSrc, (next, prev) => {
           直接下载
         </a>
         <RouterLink v-else :to="detailTo" class="dropdown-item" role="menuitem" @click="close">
-          查看分卷并下载
+          {{ isRom ? '查看文件并下载' : '查看分卷并下载' }}
         </RouterLink>
         <template v-if="isAdmin">
           <button type="button" class="dropdown-item" role="menuitem" @click="closeAndFocus(); emit('scrape', game)">

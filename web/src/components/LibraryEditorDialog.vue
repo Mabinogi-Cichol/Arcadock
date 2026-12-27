@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import BaseModal from './BaseModal.vue'
-import { computed, onMounted, ref, useId, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, useId, watch } from 'vue'
 import { api, scrapeModeLabels, type ScraperConfig, type LibraryMutationResponse, type AdminLibrary, type AdminLibraryPath, type ScanConfig, type ScanMode, type ScanPreviewResult, type SystemSettings } from '../api'
-import { loadServiceMeta, serviceMeta } from '../state/meta'
+import { loadServiceMeta, platforms, serviceMeta } from '../state/meta'
 import { useLibraryActions } from '../composables/useLibraryActions'
 import { toast } from '../state/toast'
 import { errorMessage } from '../utils/validation'
 import { metadataLanguages, metadataLanguageName } from '../utils/language'
+import { groupPlatforms, platformName } from '../utils/platform'
 import DirPickerDialog from './DirPickerDialog.vue'
 import FluentIcon from './FluentIcon.vue'
 
@@ -20,6 +21,19 @@ const emit = defineEmits<{
 const formId = useId()
 const { scanLibrary } = useLibraryActions()
 const name = ref(props.library?.name || '')
+const contentMode = ref(props.library?.content_type === 'rom'
+  ? (props.library.platform ? 'single' : 'mixed')
+  : 'pc')
+const initialContentMode = contentMode.value
+const lockedPlatform = ref(props.library?.platform ?? '')
+const libraryContent = computed<{ content_type: 'pc' | 'rom'; platform: string | null }>(() => ({
+  content_type: contentMode.value === 'pc' ? 'pc' : 'rom',
+  platform: contentMode.value === 'single' ? lockedPlatform.value || null : null,
+}))
+const platformGroups = computed(() => groupPlatforms(platforms.value.filter(item => item.id !== 'pc')))
+const namePlaceholder = computed(() => libraryContent.value.platform
+  ? `例如：${platformName(platforms.value, libraryContent.value.platform)}`
+  : contentMode.value === 'pc' ? '例如：独立游戏' : '例如：经典游戏 ROM')
 const slug = ref(props.library?.slug ?? '')
 const paths = ref(props.library?.paths.map(p => p.raw) || [''])
 const picker = ref<number | null>(null)
@@ -47,9 +61,26 @@ let providersEdited = false
 const defaults = props.library ? Promise.resolve(null) : loadServiceMeta().then(meta => {
   if (meta && !providersEdited) {
     initialScraper.value.providers = [...meta.default_plugins]
-    scraper.value.providers = [...meta.default_plugins]
+    syncProviders()
   }
   return meta
+})
+function syncProviders() {
+  if (providersEdited) return
+  const providers = initialScraper.value.providers.filter(id => {
+    if (contentMode.value === 'pc') return true
+    const supported = serviceMeta.value?.plugins.find(plugin => plugin.id === id)?.supported_platforms
+    if (!supported?.length) return true
+    const target = libraryContent.value.platform
+    return target ? supported.includes(target) : supported.some(platform => platform !== 'pc')
+  })
+  scraper.value.providers = providers.length ? providers : ['steam']
+}
+watch([contentMode, lockedPlatform], syncProviders)
+watch(serviceMeta, () => {
+  if (!props.library || contentMode.value !== initialContentMode || lockedPlatform.value !== (props.library.platform ?? '')) {
+    syncProviders()
+  }
 })
 const systemSettings = ref<SystemSettings | null>(null)
 const systemSettingsError = ref('')
@@ -111,7 +142,7 @@ const scanLists = ref(scanListFields.map(({ key }) => initialScan[key]?.join('\n
 function editorSnapshot() {
   return JSON.stringify([
     name.value, slug.value, paths.value, mode.value, depth.value, maxDepth.value,
-    standardLayout.value, includeArchives.value, scanLists.value,
+    standardLayout.value, includeArchives.value, scanLists.value, contentMode.value, libraryContent.value.platform,
   ])
 }
 const initialEditor = editorSnapshot()
@@ -122,6 +153,12 @@ const modes: Record<ScanMode, string> = {
   flat: '扁平直铺',
 }
 const matchedByLabels = new Map([
+  ['rom_file', 'ROM 文件'],
+  ['rom_disc_set', '多轨光盘'],
+  ['rom_multidisc', '多碟 ROM'],
+  ['wrapped_rom', '包裹 ROM'],
+  ['wrapped_rom_multidisc', '包裹多碟'],
+  ['rom_package_group', '多组件 ROM'],
   ['archive_file', '归档包'],
   ['archive_volume', '分卷归档'],
   ['wrapped_archive', '包裹归档'],
@@ -182,15 +219,22 @@ const depthError = '请填写 1～10 之间的整数深度。'
 const preview = ref<ScanPreviewResult | null>(null)
 const previewBusy = ref(false)
 const previewError = ref('')
+const previewSummaryEl = ref<HTMLElement>()
 let previewRevision = 0
 
-watch([paths, scan], () => {
+watch([paths, scan, libraryContent], () => {
   previewRevision++
   preview.value = null
   previewError.value = ''
 }, { deep: true, flush: 'sync' })
 
+const missingPlatform = computed(() => contentMode.value === 'single' && !libraryContent.value.platform)
+
 async function previewScan() {
+  if (missingPlatform.value) {
+    previewError.value = '请选择 ROM 平台。'
+    return
+  }
   const sourcePaths = paths.value.map(path => path.trim()).filter(Boolean)
   if (!sourcePaths.length) {
     previewError.value = '请先填写至少一条有效的目录路径。'
@@ -205,8 +249,12 @@ async function previewScan() {
   previewError.value = ''
   preview.value = null
   try {
-    const result = await api.scanPreview(sourcePaths, scan.value)
-    if (revision === previewRevision) preview.value = result
+    const result = await api.scanPreview(sourcePaths, scan.value, libraryContent.value)
+    if (revision === previewRevision) {
+      preview.value = result
+      await nextTick()
+      previewSummaryEl.value?.scrollIntoView({ block: 'nearest' })
+    }
   } catch (e) {
     if (revision === previewRevision) previewError.value = errorMessage(e)
   } finally {
@@ -239,6 +287,10 @@ onMounted(async () => {
 
 async function save(event: SubmitEvent) {
   if (busy.value) return
+  if (missingPlatform.value) {
+    error.value = '请选择 ROM 平台。'
+    return
+  }
   const scanLibraryId = event.submitter?.getAttribute('value') === 'scan' ? props.library?.id : undefined
   if (
     !name.value.trim() ||
@@ -258,7 +310,7 @@ async function save(event: SubmitEvent) {
   try {
     const meta = await defaults
     const current = scraper.value
-    const useServerDefaults = !props.library && !meta && !providersEdited
+    const useServerDefaults = !props.library && !meta && !providersEdited && contentMode.value === 'pc'
       && current.enabled && current.default_mode === 'fill_missing'
       && current.language === null && current.fallback_language === null
     if (!useServerDefaults && !current.providers.length) {
@@ -267,6 +319,7 @@ async function save(event: SubmitEvent) {
       return
     }
     const payload = {
+      ...libraryContent.value,
       name: name.value.trim(),
       slug: slug.value.trim() || undefined,
       paths: paths.value.map(p => p.trim()),
@@ -316,8 +369,25 @@ async function save(event: SubmitEvent) {
       <section class="editor-section">
         <h3 class="editor-section-title">基础信息</h3>
         <label>
+          库内容与平台
+          <select v-model="contentMode" :disabled="busy">
+            <option value="pc">PC 免安装游戏</option>
+            <option value="mixed">多平台游戏 ROM（自动识别）</option>
+            <option value="single">单平台专属 ROM</option>
+          </select>
+        </label>
+        <label v-if="contentMode === 'single'">
+          ROM 平台
+          <select v-model="lockedPlatform" :disabled="busy" required>
+            <option value="" disabled>请选择平台</option>
+            <optgroup v-for="group in platformGroups" :key="group.id" :label="group.label">
+              <option v-for="item in group.platforms" :key="item.id" :value="item.id">{{ item.name }}</option>
+            </optgroup>
+          </select>
+        </label>
+        <label>
           名称
-          <input v-model="name" :disabled="busy" required placeholder="例如：独立游戏">
+          <input v-model="name" :disabled="busy" required :placeholder="namePlaceholder">
         </label>
         <label>
           库 URL 别名
@@ -430,7 +500,7 @@ async function save(event: SubmitEvent) {
 
         <p v-if="previewError" class="error" role="alert">{{ previewError }}</p>
         <template v-if="preview">
-          <p class="muted small" role="status">
+          <p ref="previewSummaryEl" class="muted small" role="status">
             识别 {{ preview.total_games }} 款游戏 · 跳过 {{ preview.ignored_count }} 个目录 ·
             耗时 {{ preview.duration_ms }} ms · {{ preview.truncated ? '样本已截断' : '样本未截断' }}
           </p>
@@ -438,6 +508,7 @@ async function save(event: SubmitEvent) {
             <li v-for="(item, index) in preview.items" :key="index" class="scan-preview-item">
               <strong :title="item.relative_path">{{ item.folder_name }}</strong>
               <span v-if="item.category_path.length" class="chip">{{ item.category_path.join(' / ') }}</span>
+              <span v-if="item.platform && item.platform !== 'pc'" class="chip">{{ platformName(platforms, item.platform, true) }}</span>
               <span class="status-badge badge-user" :title="item.matched_by">{{ matchedByLabel(item.matched_by) }}</span>
             </li>
           </ul>

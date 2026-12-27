@@ -15,6 +15,8 @@ use tokio::sync::mpsc;
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
+use crate::catalog::SourceKind;
+
 #[derive(Debug)]
 pub(crate) enum DistributionError {
     AssetNotFound,
@@ -87,6 +89,7 @@ pub async fn download_file(
     id: String,
     file_path: PathBuf,
     download_name: String,
+    source_kind: SourceKind,
     mut request: Request,
 ) -> Result<Response, DistributionError> {
     let canonical = tokio::task::spawn_blocking(move || canonical_game_file(&file_path))
@@ -123,7 +126,7 @@ pub async fn download_file(
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(archive_content_type(&download_name)),
+        HeaderValue::from_static(download_content_type(&download_name, source_kind)),
     );
     headers.insert(
         header::CONTENT_DISPOSITION,
@@ -137,12 +140,13 @@ pub async fn download_file(
     Ok(response)
 }
 
-fn archive_content_type(name: &str) -> &'static str {
+fn download_content_type(name: &str, source_kind: SourceKind) -> &'static str {
     let name = name.to_ascii_lowercase();
     let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
     match extension.as_bytes() {
         b"zip" => "application/zip",
         b"7z" => "application/x-7z-compressed",
+        _ if source_kind == SourceKind::Rom => "application/octet-stream",
         b"rar" => "application/vnd.rar",
         [b'r', first, second] if first.is_ascii_digit() && second.is_ascii_digit() => {
             "application/vnd.rar"

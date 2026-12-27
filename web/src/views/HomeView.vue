@@ -482,6 +482,7 @@ onUnmounted(() => {
               :game="game"
               variant="poster"
               from="home"
+              :show-platform="shelf.library.content_type === 'rom' && !shelf.library.platform"
               class="shelf-card"
               :asset-stamp="assetStamps[game.id]"
               @scrape="openScrape"
