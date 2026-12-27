@@ -7,7 +7,13 @@ pub async fn inspect_scrape(
     online: bool,
 ) -> io::Result<Value> {
     let start = std::time::Instant::now();
-    let preview = preview_library_scan(&library.paths, &library.scan, limit);
+    let preview = preview_library_scan(
+        &library.paths,
+        &library.scan,
+        library.content_type,
+        library.platform.as_deref(),
+        limit,
+    );
     tracing::debug!(
         elapsed_ms = start.elapsed().as_millis(),
         "library scan preview finished"

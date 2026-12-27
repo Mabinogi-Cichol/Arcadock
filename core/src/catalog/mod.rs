@@ -5,6 +5,7 @@ pub(crate) mod meta_io;
 mod model;
 mod paths;
 pub mod platform;
+mod rom;
 mod scanner;
 mod storage;
 

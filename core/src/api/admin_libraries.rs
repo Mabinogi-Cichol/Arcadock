@@ -20,7 +20,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::catalog::{self as game_catalog, LibrarySnapshot};
-use crate::config::{validate_scan_config, ConfigError, LibraryConfig, ScanConfig, ScraperConfig};
+use crate::config::{
+    validate_scan_config, ConfigError, LibraryConfig, LibraryContentType, ScanConfig, ScraperConfig,
+};
 
 use crate::util::{format_utc, hex_encode};
 
@@ -64,14 +66,21 @@ pub(super) struct ScanPreviewRequest {
     paths: Vec<PathBuf>,
     #[serde(default)]
     scan: ScanConfig,
+    #[serde(default)]
+    content_type: LibraryContentType,
+    platform: Option<String>,
 }
 
 pub(super) async fn scan_preview(
     State(state): State<AppState>,
     payload: Result<Json<ScanPreviewRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(ScanPreviewRequest { paths, mut scan }) =
-        payload.map_err(|_| ApiError::BadRequest("invalid scan preview request"))?;
+    let Json(ScanPreviewRequest {
+        paths,
+        mut scan,
+        content_type,
+        platform,
+    }) = payload.map_err(|_| ApiError::BadRequest("invalid scan preview request"))?;
     if paths.is_empty()
         || paths
             .iter()
@@ -87,7 +96,13 @@ pub(super) async fn scan_preview(
         .map(|path| state.config.resolve_library_path(path))
         .collect();
     let preview = tokio::task::spawn_blocking(move || {
-        game_catalog::preview_library_scan(&resolved_paths, &scan, 500)
+        game_catalog::preview_library_scan(
+            &resolved_paths,
+            &scan,
+            content_type,
+            platform.as_deref(),
+            500,
+        )
     })
     .await
     .map_err(|_| ApiError::Internal)?;
