@@ -11,12 +11,13 @@
 - 已基于 `main`（`b3b472b`）创建并切换至规范功能分支 `feature/multi-platform-rom-hosting`。
 - 已完成现有 `core/`（`config.rs`、`db.rs`、`catalog/`、`distribution.rs`、`plugin/`、`api/`）与 `web/`（`LibraryEditorDialog.vue`、`LibraryView.vue`、`GameCard.vue`、`GameDetailView.vue`、`GameManageDrawer.vue`）源码调研，并与 [archive-source-support](../archive-source-support/design.md) 的 `SourceKind`、内部单文件组件槽及 `ServeFile` HTTP `Range` 直传底座对齐复用。
 - 已落盘设计方案 [design.md](design.md) 并更新 [功能索引](../README.md)。遵循 `AGENTS.md`「设计与施工分轮」规范，本轮未修改任何 `core/` 或 `web/` 代码，停下等待用户确认方案后再进入施工。
+- **2026-12-27（阶段 1 完成，提交 `6219070`）**：经 Codex Worker（`gpt-6.2-sol`，`thread_id: 01a2b68f-5a28-7480-ae72-3d9865979430`）完成标准平台注册表（32 个平台、`core/src/catalog/platform.rs`）、库级 `content_type` / `platform` 配置归一化校验、`SourceKind::Rom` 枚举、`GameRecord` / `LibrarySnapshot` 平台字段与 `meta.json` `platform` 覆盖（联动 `Catalog` ETag），以及幂等 SQLite Schema `v2 -> v3` 迁移与存量 PC 游戏回填 `'pc'`。验证结果（临时副本逐字节对齐工作区执行）：`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过、`config::`（18 通过）、`db::`（18 通过）、`catalog::`（36 通过）、`m2_saves_meta_and_immediately_updates_detail_and_etag`（1 通过）。
 
 ---
 
 ## 分阶段施工清单
 
-- [ ] 阶段 1：标准平台注册表、配置模型与 SQLite Schema v3 迁移
+- [x] 阶段 1：标准平台注册表、配置模型与 SQLite Schema v3 迁移（`6219070`）
 - [ ] 阶段 2：ROM 扫描发现、多轨光盘（`.cue+.bin`/`.gdi`/`.mds`）与多碟/多包聚合引擎
 - [ ] 阶段 3：No-Intro / Redump / Switch 命名清洗与刮削平台上下文扩展
 - [ ] 阶段 4：ROM HTTP `Range` 直传分发与 API 契约集成
