@@ -32,6 +32,13 @@ pub fn from_storage(
                     .collect(),
                 root_path: stored.root_path,
                 source_kind: stored.source_kind,
+                platform: stored
+                    .metadata
+                    .platform_override
+                    .clone()
+                    .or_else(|| stored.inferred_platform.clone()),
+                inferred_platform: stored.inferred_platform,
+                platform_override: stored.metadata.platform_override,
                 size_bytes: stored.size_bytes,
                 file_count: stored.file_count,
                 has_metadata: stored.metadata.has_metadata,

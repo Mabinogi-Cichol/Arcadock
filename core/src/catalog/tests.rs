@@ -90,8 +90,74 @@ fn screenshots_are_rebuilt_from_disk_and_fingerprinted() {
     assert_ne!(restored.etag, before);
 }
 
+#[test]
+fn platform_metadata_overrides_library_default_and_invalid_values_keep_scanning() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = mkdir(temp.path(), "repo");
+    let root = mkdir(&repo, "Game");
+    mkdir(&repo, "Other Game");
+    let data = temp.path().join("data");
+    let metadata = meta_dir(&data, "roms", &root).join("meta.json");
+    let mut config = library("roms", &[&repo]);
+    config.content_type = crate::config::LibraryContentType::Rom;
+    config.platform = Some("switch".into());
+    let libraries = [config];
+    let id = compute_item_id("roms", &root);
+
+    fs::write(&metadata, br#"{"schema_version":1,"title":"Game"}"#).unwrap();
+    let mut catalog = scan(&libraries, &data);
+    let initial_etag = catalog.etag.clone();
+    assert_eq!(
+        catalog.get_game(&id).unwrap().platform.as_deref(),
+        Some("switch")
+    );
+
+    fs::write(
+        &metadata,
+        br#"{"schema_version":1,"title":"Game","platform":" Switch "}"#,
+    )
+    .unwrap();
+    let mut game = catalog.get_game(&id).unwrap().clone();
+    let mut errors = Vec::new();
+    read_game_meta(&mut game, &data, &mut errors);
+    assert_eq!(game.platform_override.as_deref(), Some("switch"));
+    catalog.reload_game_meta(game, errors);
+    assert_ne!(catalog.etag, initial_etag);
+    assert_eq!(catalog.etag, scan(&libraries, &data).etag);
+
+    fs::write(
+        &metadata,
+        br#"{"schema_version":1,"title":"Game","platform":" GBA "}"#,
+    )
+    .unwrap();
+    let overridden = scan(&libraries, &data);
+    let game = overridden.get_game(&id).unwrap();
+    assert_eq!(game.inferred_platform.as_deref(), Some("switch"));
+    assert_eq!(game.platform_override.as_deref(), Some("gba"));
+    assert_eq!(game.platform.as_deref(), Some("gba"));
+    let restored = from_storage(&[], vec![game.to_stored("")], Vec::new(), &data);
+    assert_eq!(restored.get_game(&id).unwrap().platform, game.platform);
+
+    fs::write(
+        &metadata,
+        br#"{"schema_version":1,"title":"Game","platform":"invalid"}"#,
+    )
+    .unwrap();
+    let invalid = scan(&libraries, &data);
+    let game = invalid.get_game(&id).unwrap();
+    assert_eq!(game.title, "Game");
+    assert_eq!(game.platform_override, None);
+    assert_eq!(game.platform.as_deref(), Some("switch"));
+    assert_eq!(invalid.games.len(), 2);
+    assert_eq!(invalid.scan_errors.len(), 1);
+    assert_eq!(invalid.scan_errors[0].item_id.as_deref(), Some(id.as_str()));
+    assert!(invalid.scan_errors[0].reason.contains("invalid platform"));
+}
+
 fn library(id: &str, paths: &[&Path]) -> LibraryConfig {
     LibraryConfig {
+        content_type: Default::default(),
+        platform: None,
         slug: None,
         id: id.into(),
         name: format!("库 {id}"),
@@ -440,6 +506,7 @@ fn adaptive_flat_and_fixed_depth() {
             result.items,
             [ScanPreviewItem {
                 source_kind: SourceKind::Directory,
+                platform: None,
                 root_path: root.join("Game"),
                 relative_path: "Game".into(),
                 folder_name: "Game".into(),
@@ -463,6 +530,7 @@ fn adaptive_flat_and_fixed_depth() {
         result.items,
         [ScanPreviewItem {
             source_kind: SourceKind::Directory,
+            platform: None,
             root_path: root.join("Genre/Game2"),
             relative_path: "Genre/Game2".into(),
             folder_name: "Game2".into(),
@@ -889,6 +957,8 @@ fn s1_scans_multiple_libraries_and_deduplicates_source_aliases() {
         catalog.libraries,
         [
             LibrarySnapshot {
+                content_type: Default::default(),
+                platform: None,
                 id: "pc".into(),
                 slug: "pc".into(),
                 name: "库 pc".into(),
@@ -901,6 +971,8 @@ fn s1_scans_multiple_libraries_and_deduplicates_source_aliases() {
                 preview_covers: Vec::new(),
             },
             LibrarySnapshot {
+                content_type: Default::default(),
+                platform: None,
                 id: "indie".into(),
                 slug: "indie".into(),
                 name: "库 indie".into(),

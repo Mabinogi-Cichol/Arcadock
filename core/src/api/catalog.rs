@@ -475,6 +475,7 @@ pub(super) async fn download_game(
         SourceKind::Archive => {
             distribution::download_file(id, root, download_name, request).await?
         }
+        SourceKind::Rom => return Err(ApiError::BadRequest("ROM download is unavailable")),
     };
     Ok(response)
 }

@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::config::{LibraryConfig, ScanConfig};
+use crate::config::{LibraryConfig, LibraryContentType, ScanConfig};
 
 use super::{classification::*, discovery::*, index::*, meta_io::*, model::*, paths::*};
 
@@ -173,6 +173,10 @@ fn scan_game(
     let (size_bytes, file_count, components) = measure_game(&found, library, scan_errors);
     let DiscoveredGame { id, item, .. } = found;
     let root_path = item.root_path;
+    let inferred_platform = match library.content_type {
+        LibraryContentType::Pc => Some("pc".into()),
+        LibraryContentType::Rom => library.platform.clone(),
+    };
     let mut game = GameRecord {
         id,
         library_id: library.id.clone(),
@@ -181,6 +185,9 @@ fn scan_game(
         components,
         root_path,
         source_kind: item.source_kind,
+        platform: inferred_platform.clone(),
+        inferred_platform,
+        platform_override: None,
         size_bytes,
         file_count,
         has_metadata: false,

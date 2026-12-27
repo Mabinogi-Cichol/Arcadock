@@ -191,6 +191,8 @@ pub(super) async fn create_library(
             return Err(ApiError::LibraryExists);
         }
         libraries.push(LibraryConfig {
+            content_type: Default::default(),
+            platform: None,
             slug: request.slug,
             id: id.clone(),
             name: request.name,
@@ -344,6 +346,7 @@ pub(super) fn library_save_error(error: ConfigError) -> ApiError {
         | ConfigError::InvalidLibraryId(_)
         | ConfigError::DuplicateLibraryId(_)
         | ConfigError::InvalidLibrarySlug(_)
+        | ConfigError::InvalidLibraryPlatform(..)
         | ConfigError::EmptyLibraryName(_)
         | ConfigError::EmptyLibraryPaths(_)
         | ConfigError::BlankLibraryPath(_) => ApiError::InvalidLibrary,

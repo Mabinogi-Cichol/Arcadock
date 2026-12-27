@@ -506,6 +506,8 @@ mod tests {
             ..Default::default()
         };
         let library = LibraryConfig {
+            content_type: Default::default(),
+            platform: None,
             slug: None,
             id: "pc".into(),
             name: "PC".into(),
@@ -721,6 +723,8 @@ mod tests {
             )
             .unwrap();
             let library = LibraryConfig {
+                content_type: Default::default(),
+                platform: None,
                 slug: None,
                 id: "pc".into(),
                 name: "PC".into(),
@@ -928,6 +932,8 @@ mod tests {
         )
         .unwrap();
         let library = LibraryConfig {
+            content_type: Default::default(),
+            platform: None,
             slug: None,
             id: "pc".into(),
             name: "PC".into(),
@@ -1097,6 +1103,8 @@ mod tests {
             ..Default::default()
         };
         let library = LibraryConfig {
+            content_type: Default::default(),
+            platform: None,
             slug: None,
             id: "pc".into(),
             name: "PC".into(),
@@ -2247,6 +2255,8 @@ mod tests {
             ..Default::default()
         };
         let library = LibraryConfig {
+            content_type: Default::default(),
+            platform: None,
             slug: None,
             id: "pc".into(),
             name: "PC".into(),
@@ -2612,6 +2622,8 @@ async fn scrape_inspection_uses_search_only_without_a_database() {
     )
     .unwrap();
     let library = LibraryConfig {
+        content_type: Default::default(),
+        platform: None,
         slug: None,
         id: "pc".into(),
         name: "PC".into(),

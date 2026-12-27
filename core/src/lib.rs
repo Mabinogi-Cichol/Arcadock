@@ -25,10 +25,13 @@ use crate::config::{Command, InspectAction};
 use crate::db::DbError;
 #[doc(hidden)]
 pub use crate::{
-    catalog::{compute_item_id, normalize_path},
+    catalog::{
+        compute_item_id, find_platform, infer_platform_from_dir, infer_platform_from_ext,
+        normalize_path, platforms,
+    },
     config::{
-        load_from_cli, AppConfig, CliArgs, ConfigSource, LibraryConfig, ScanConfig, ScanMode,
-        ScraperConfig,
+        load_from_cli, AppConfig, CliArgs, ConfigSource, LibraryConfig, LibraryContentType,
+        ScanConfig, ScanMode, ScraperConfig,
     },
     db::Db,
 };

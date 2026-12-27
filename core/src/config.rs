@@ -144,6 +144,14 @@ struct FileConfig {
     libraries: Option<toml::Value>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryContentType {
+    #[default]
+    Pc,
+    Rom,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LibraryConfig {
@@ -151,6 +159,10 @@ pub struct LibraryConfig {
     pub slug: Option<String>,
     pub name: String,
     pub paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub content_type: LibraryContentType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
     #[serde(default)]
     pub scan: ScanConfig,
     #[serde(default)]
@@ -392,6 +404,7 @@ pub enum ConfigError {
     InvalidLibraryId(String),
     DuplicateLibraryId(String),
     InvalidLibrarySlug(String),
+    InvalidLibraryPlatform(String, String),
     EmptyLibraryName(String),
     EmptyLibraryPaths(String),
     BlankLibraryPath(String),
@@ -419,6 +432,9 @@ impl fmt::Display for ConfigError {
             Self::DuplicateLibraryId(id) => write!(f, "duplicate library ID {id:?}"),
             Self::InvalidLibrarySlug(slug) => {
                 write!(f, "invalid or conflicting library slug {slug:?}")
+            }
+            Self::InvalidLibraryPlatform(id, platform) => {
+                write!(f, "library {id:?} has an invalid platform {platform:?}")
             }
             Self::EmptyLibraryName(id) => write!(f, "library {id:?} has a blank name"),
             Self::EmptyLibraryPaths(id) => write!(f, "library {id:?} has no paths"),
@@ -541,6 +557,8 @@ impl AppConfig {
 
 pub(crate) fn single_library(path: &Path) -> LibraryConfig {
     LibraryConfig {
+        content_type: Default::default(),
+        platform: None,
         slug: None,
         id: "default".into(),
         name: "游戏库".into(),
@@ -659,6 +677,27 @@ fn validate_libraries(libraries: &mut [LibraryConfig]) -> Result<(), ConfigError
         if library.paths.iter().any(|path| path_is_blank(path)) {
             return Err(ConfigError::BlankLibraryPath(library.id.clone()));
         }
+        library.platform = library
+            .platform
+            .take()
+            .map(|platform| platform.trim().to_ascii_lowercase())
+            .filter(|platform| !platform.is_empty());
+        match library.platform.as_deref() {
+            Some("pc") => {
+                library.content_type = LibraryContentType::Pc;
+                library.platform = None;
+            }
+            Some(platform) if crate::catalog::valid_platform_id(platform) => {
+                library.content_type = LibraryContentType::Rom;
+            }
+            Some(platform) => {
+                return Err(ConfigError::InvalidLibraryPlatform(
+                    library.id.clone(),
+                    platform.into(),
+                ));
+            }
+            None => {}
+        }
         validate_scan_config(&library.id, &mut library.scan)?;
         validate_scraper_config(&library.id, &mut library.scraper)?;
     }
@@ -765,6 +804,42 @@ paths = ["games", "other", "games"]
         let path = dir.path().join("arcadock.toml");
         fs::write(&path, contents).unwrap();
         path
+    }
+
+    #[test]
+    fn library_platform_defaults_and_normalizes() {
+        let base = "id = 'games'\nname = 'Games'\npaths = ['roms']\n";
+        for (extra, content_type, platform) in [
+            ("", LibraryContentType::Pc, None),
+            (
+                "platform = ' Switch '",
+                LibraryContentType::Rom,
+                Some("switch"),
+            ),
+            (
+                "content_type = 'rom'\nplatform = ' PC '",
+                LibraryContentType::Pc,
+                None,
+            ),
+            (
+                "content_type = 'rom'\nplatform = '   '",
+                LibraryContentType::Rom,
+                None,
+            ),
+        ] {
+            let mut libraries =
+                [toml::from_str::<LibraryConfig>(&format!("{base}{extra}")).unwrap()];
+            validate_libraries(&mut libraries).unwrap();
+            assert_eq!(libraries[0].content_type, content_type);
+            assert_eq!(libraries[0].platform.as_deref(), platform);
+        }
+        let mut invalid =
+            [toml::from_str::<LibraryConfig>(&format!("{base}platform = ' Unknown '")).unwrap()];
+        assert!(matches!(
+            validate_libraries(&mut invalid),
+            Err(ConfigError::InvalidLibraryPlatform(id, platform))
+                if id == "games" && platform == "unknown"
+        ));
     }
 
     fn load_file(path: PathBuf) -> Result<AppConfig, ConfigError> {
@@ -1122,6 +1197,8 @@ paths = ["indie"]
         assert_eq!(
             config.seed_libraries().unwrap(),
             [LibraryConfig {
+                content_type: Default::default(),
+                platform: None,
                 slug: Some("游戏库".into()),
                 id: "default".into(),
                 name: "游戏库".into(),

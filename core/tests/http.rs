@@ -223,6 +223,8 @@ fn mkdir(parent: &FsPath, name: &str) -> PathBuf {
 
 fn library(id: &str, paths: &[PathBuf]) -> LibraryConfig {
     LibraryConfig {
+        content_type: Default::default(),
+        platform: None,
         slug: None,
         id: id.into(),
         name: format!("库 {id}"),

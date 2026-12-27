@@ -240,6 +240,7 @@ impl Discovery<'_> {
         self.emit_game(
             ScanPreviewItem {
                 source_kind,
+                platform: None,
                 root_path: path,
                 relative_path,
                 folder_name,
@@ -267,6 +268,7 @@ impl Discovery<'_> {
             self.emit_game(
                 ScanPreviewItem {
                     source_kind: SourceKind::Archive,
+                    platform: None,
                     relative_path: relative_name(category, &directory_name(&root_path)),
                     root_path,
                     folder_name: archive.name.clone(),

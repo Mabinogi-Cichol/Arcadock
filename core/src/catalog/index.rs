@@ -200,6 +200,8 @@ impl Catalog {
             existing.name = snapshot.name;
             existing.slug = snapshot.slug;
             existing.path_count = snapshot.path_count;
+            existing.content_type = snapshot.content_type;
+            existing.platform = snapshot.platform;
         } else {
             self.libraries.push(snapshot);
         }
@@ -349,6 +351,8 @@ fn hash_game(digest: &mut Sha256, game: &GameRecord) {
             &game.components,
             &game.tags,
             &game.details,
+            &game.platform,
+            &game.platform_override,
         ),
     );
     digest.update(game.asset_digest);

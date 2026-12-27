@@ -4,6 +4,7 @@ mod index;
 pub(crate) mod meta_io;
 mod model;
 mod paths;
+pub mod platform;
 mod scanner;
 mod storage;
 
@@ -14,6 +15,10 @@ pub use self::{
     meta_io::{read_game_meta, read_library_cover},
     model::*,
     paths::{compute_item_id, normalize_path},
+    platform::{
+        find_platform, infer_platform_from_dir, infer_platform_from_ext, platforms,
+        valid_platform_id,
+    },
     scanner::{inspect_scan, preview_library_scan, scan_single_library_with_progress},
     storage::from_storage,
 };
