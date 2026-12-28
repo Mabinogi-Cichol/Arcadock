@@ -108,11 +108,11 @@ export async function run({ page, capture, baseUrl }) {
   const assertNoSteam = async () => {
     assert.equal(await page.getByRole('button', { name: /一键安装至 Steam/ }).count(), 0)
     assert.equal(await page.locator('.steam-fields').count(), 0)
-    await page.getByRole('heading', { name: '封面与艺术图素材' }).waitFor()
+    await button('下载封面与艺术图').waitFor()
   }
   await go('/games/rom-switch')
   await page.getByText('Nintendo Switch', { exact: true }).waitFor()
-  await page.getByText(/ROM 文件：云岛远航\.nsp/).waitFor()
+  await page.locator('.info-card').getByText('云岛远航.nsp', { exact: true }).waitFor()
   await page.getByRole('link', { name: '下载 ROM (NSP)' })
     .and(page.locator('a[download][href="/api/v1/games/rom-switch/download"]')).waitFor()
   await assertNoSteam()
@@ -143,10 +143,11 @@ export async function run({ page, capture, baseUrl }) {
   assert.deepEqual(executableRequests, [])
 
   await go('/games/rom-ps1')
-  await page.getByText(/多碟镜像：共 6 项/).waitFor()
+  await page.locator('.info-card').getByText('碟片数', { exact: true }).waitFor()
   await assertNoSteam()
   const downloadAll = button('下载全部碟片（共 6 项）')
   await downloadAll.waitFor()
+  await button('选择碟片 ▾').click()
   await button('复制全部直链').waitFor()
   const components = page.getByRole('list', { name: '组件明细' })
   for (const label of ['多碟清单', '光盘索引', '碟片', '数据/音轨']) {

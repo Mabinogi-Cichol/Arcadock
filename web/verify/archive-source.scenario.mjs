@@ -20,7 +20,7 @@ export async function run({ page, capture, baseUrl }) {
   await capture('archive-list')
 
   await go('/games/game-archive-1')
-  await page.getByText(/归档文件：White Album 2\.7z/).waitFor()
+  await page.locator('.info-card').getByText('White Album 2.7z', { exact: true }).waitFor()
   await page.getByRole('link', { name: '下载归档 (7Z)' })
     .and(page.locator('a[download][href="/api/v1/games/game-archive-1/download"]')).waitFor()
   await capture('archive-detail')
@@ -47,9 +47,10 @@ export async function run({ page, capture, baseUrl }) {
   assert.equal(executableRequests.length, 0, '归档抽屉不应请求可执行文件候选')
 
   await go('/games/game-archive-2')
-  await page.getByText(/分卷归档：共 2 卷/).waitFor()
+  await page.locator('.info-card').getByText('分卷数', { exact: true }).waitFor()
   const downloadAll = page.getByRole('button', { name: '下载全部分卷（共 2 卷）' })
   await downloadAll.waitFor()
+  await page.getByRole('button', { name: /选择分卷/ }).click()
   const volumes = page.getByRole('list', { name: '组件明细' })
   const expectedLinks = ['SteinsGate.part1.rar', 'SteinsGate.part2.rar'].map(name =>
     '/api/v1/games/game-archive-2/download?component=' + encodeURIComponent(name))

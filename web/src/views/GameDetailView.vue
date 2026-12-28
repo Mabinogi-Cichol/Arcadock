@@ -11,6 +11,7 @@ import { toast } from '../state/toast'
 import { buildLaunchOptions } from '../utils/steam'
 import { copyText, formatNumber, formatSize } from '../utils/format'
 import { gamePath, libraryPath } from '../utils/slug'
+import { useContextMenu } from '../composables/useContextMenu'
 import FluentIcon from '../components/FluentIcon.vue'
 import GameScrapeDialog from '../components/GameScrapeDialog.vue'
 import GameManageDrawer from '../components/GameManageDrawer.vue'
@@ -29,6 +30,10 @@ const screenshotIndex = ref<number | null>(null)
 const downloadingBatch = ref(false)
 const triggeredComponents = ref(new Set<string>())
 const showDownloadHelp = ref(false)
+const steamModal = ref(false)
+const downloadMenu = ref<HTMLElement | null>(null)
+const { openMenu, close: closeDownloadMenu, toggle: toggleDownloadMenu } = useContextMenu<string>(target =>
+  downloadMenu.value?.contains(target) ?? false)
 const isRomGame = computed(() => game.value?.source_kind === 'rom'
   || (Boolean(game.value?.platform) && game.value?.platform !== 'pc'))
 const romFormat = computed(() => game.value?.rom_format?.toUpperCase())
@@ -40,6 +45,14 @@ const volumeComponents = computed(() => game.value?.source_kind === 'archive'
   : [])
 
 const batchComponents = computed(() => romComponents.value.length ? romComponents.value : volumeComponents.value)
+const hasSelectableComponents = computed(() => romComponents.value.length > 0 || volumeComponents.value.length > 0
+  || (game.value?.components.length ?? 0) > 1
+  || (game.value?.components.length === 1 && game.value.components[0].kind !== 'base'))
+const selectionLabel = computed(() => romComponents.value.length ? '选择碟片' : volumeComponents.value.length ? '选择分卷' : '选择组件')
+function openDownloads() {
+  openMenu.value = 'downloads'
+  downloadMenu.value?.scrollIntoView({ block: 'center' })
+}
 const batchLabel = computed(() => {
   const count = batchComponents.value.length
   if (hasDiscs.value) return `下载全部碟片（共 ${count} 项）`
@@ -148,8 +161,9 @@ watch(gameId, () => {
   screenshotIndex.value = null
   triggeredComponents.value = new Set()
   showDownloadHelp.value = false
+  steamModal.value = false
+  closeDownloadMenu()
 })
-const hint = ref(false)
 const logoFailed = ref(false)
 const coverFailed = ref(false)
 const iconFailed = ref(false)
@@ -355,18 +369,8 @@ function goBack(event: MouseEvent) {
                 alt=""
                 @error="iconFailed = true"
               >
-              <template v-if="!game.category_path.length">{{ libraryName }} · </template>
               <template v-if="game.version">{{ game.version }} · </template>
               {{ formatSize(game.size_bytes) }}
-              <span v-if="isRomGame && game.platform" class="chip">{{ platformName(platforms, game.platform) }}</span>
-              <template v-if="romComponents.length">
-                · {{ hasDiscs ? '多碟镜像' : '多文件镜像' }}：共 {{ romComponents.length }} {{ hasDiscs ? '项' : '个文件' }}
-              </template>
-              <template v-else-if="game.source_kind === 'rom'">· ROM 文件：{{ game.source_file_name }}</template>
-              <template v-else>· {{ formatNumber(game.file_count) }} 个文件</template>
-              <template v-if="volumeComponents.length">· 分卷归档：共 {{ volumeComponents.length }} 卷</template>
-              <template v-else-if="game.source_kind === 'archive'">· 归档文件：{{ game.source_file_name || game.folder_name }}</template>
-              <template v-else-if="game.source_kind !== 'rom'">· 源目录名：{{ game.folder_name }}</template>
             </div>
 
             <div class="detail-tags">
@@ -397,10 +401,34 @@ function goBack(event: MouseEvent) {
                 <template v-else-if="game.source_kind === 'rom'">下载 ROM{{ romFormat ? ` (${romFormat})` : '' }}</template>
                 <template v-else>下载游戏 (ZIP)</template>
               </a>
-              <button v-if="batchComponents.length" type="button" @click="copyBatchLinks(game.download_url)">
-                <FluentIcon name="copy" /> {{ romComponents.length ? '复制全部直链' : '复制全部分卷直链' }}
-              </button>
-              <button v-if="!isRomGame" type="button" class="button steam-coming-soon" :aria-expanded="hint" @click="hint = !hint">
+              <div v-if="hasSelectableComponents" ref="downloadMenu" class="download-menu">
+                <button type="button" :aria-expanded="openMenu !== null" aria-controls="download-options" @click="toggleDownloadMenu('downloads')">
+                  {{ selectionLabel }} ▾
+                </button>
+                <div v-if="openMenu" id="download-options" class="download-panel">
+                  <div class="download-panel-header">
+                    <strong>共 {{ game.components.length }} 项 · {{ formatSize(game.size_bytes) }}</strong>
+                    <button v-if="batchComponents.length" type="button" @click="copyBatchLinks(game.download_url)">
+                      <FluentIcon name="copy" /> 复制全部直链
+                    </button>
+                  </div>
+                  <p v-if="showDownloadHelp" class="hint" role="status">若浏览器拦截了后续下载，请允许此站点下载多个文件，再点击相应项的「重新下载」。</p>
+                  <ul class="component-list" aria-label="组件明细">
+                    <li v-for="component in game.components" :key="component.name" class="component-row">
+                      <div class="component-info">
+                        <strong class="chip">{{ (component.kind && componentLabels[component.kind]) || component.name }}</strong>
+                        <span>{{ component.name }}</span>
+                        <span class="muted small"><template v-if="component.kind !== 'volume'">{{ formatNumber(component.file_count) }} 个文件 · </template>{{ formatSize(component.size_bytes) }}</span>
+                        <span v-if="triggeredComponents.has(component.name)" class="chip success">已触发</span>
+                      </div>
+                      <a :href="api.downloadUrl(game.download_url, component.name)" :aria-label="`${componentDownloadLabel(component)}：${component.name}`" download class="button" @click="triggeredComponents.add(component.name)">
+                        <FluentIcon name="download" /> {{ componentDownloadLabel(component) }}
+                      </a>
+                    </li>
+                  </ul>
+                </div>
+              </div>
+              <button v-if="!isRomGame" type="button" class="button steam-coming-soon" @click="steamModal = true">
                 <FluentIcon name="gamepad" /> 一键安装至 Steam <span class="chip small" aria-hidden="true">即将推出</span>
               </button>
               <button v-if="isAdmin" class="button" @click="scraping = true">
@@ -416,75 +444,65 @@ function goBack(event: MouseEvent) {
               <template v-else>若浏览器拦截了后续分卷，请点击地址栏旁的下载拦截图标，允许此站点下载多个文件，再点相应分卷的「重新下载」。</template>
             </p>
 
-            <Transition name="fade-slide">
-              <div v-if="hint && !isRomGame" class="hint">
-                一键自动下载、添加 Steam 启动项与设置艺术图即将由轻量本地助手支持；当前可直接使用下方配置与封面手动入库。
-              </div>
-            </Transition>
           </div>
         </div>
       </div>
 
-      <section v-if="steamFields.length || steamAssets.length" class="about" aria-labelledby="steam-library-heading">
-        <h2 id="steam-library-heading">{{ isRomGame ? '封面与艺术图素材' : 'Steam 入库配置与封面' }}</h2>
+      <div class="detail-body">
+        <section v-if="game.screenshots.length" class="gallery-section">
+          <h2>预览图集</h2>
+          <div class="gallery">
+            <button v-for="(item, index) in game.screenshots" :key="item.id" class="gallery-thumb" :aria-label="`查看预览图 ${index + 1}`" @click="screenshotIndex = index">
+              <img :src="image(item.url)" :alt="`预览图 ${index + 1}`" loading="lazy">
+            </button>
+          </div>
+        </section>
+        <div class="detail-content" :class="{ 'no-summary': !game.summary }">
+          <section v-if="game.summary" class="about">
+            <h2>关于此游戏</h2>
+            <p class="summary">{{ game.summary }}</p>
+          </section>
+          <section class="info-card" aria-label="游戏信息">
+            <h2>游戏信息</h2>
+            <dl class="info-grid">
+              <div><dt>游戏库</dt><dd>{{ libraryName }}</dd></div>
+              <div v-if="game.category_path.length"><dt>目录分类路径</dt><dd>{{ game.category_path.join(' / ') }}</dd></div>
+              <div v-if="game.platform"><dt>平台</dt><dd>{{ platformName(platforms, game.platform) }}</dd></div>
+              <div v-if="game.version"><dt>版本</dt><dd>{{ game.version }}</dd></div>
+              <div><dt>总大小</dt><dd>{{ formatSize(game.size_bytes) }}</dd></div>
+              <div><dt>{{ volumeComponents.length ? '分卷数' : hasDiscs ? '碟片数' : '文件数' }}</dt><dd>{{ volumeComponents.length || (hasDiscs ? romComponents.filter(component => component.kind === 'disc').length : formatNumber(game.file_count)) }}</dd></div>
+              <div><dt>来源类型</dt><dd>{{ game.source_kind === 'archive' ? '归档' : game.source_kind === 'rom' ? 'ROM' : '目录' }}</dd></div>
+              <div><dt>{{ game.source_kind === 'directory' ? '源目录名' : '源文件名' }}</dt><dd>{{ game.source_file_name || game.folder_name }}</dd></div>
+              <div v-if="hasSelectableComponents"><dt>包含内容</dt><dd>{{ game.components.length }} 项 <button type="button" @click="openDownloads">查看下载选项</button></dd></div>
+            </dl>
+            <button v-if="isRomGame && steamAssets.length" type="button" @click="steamModal = true">下载封面与艺术图</button>
+          </section>
+        </div>
+      </div>
+
+      <BaseModal v-if="steamModal" :aria-label="isRomGame ? '封面与艺术图素材' : 'Steam 入库辅助'" @close="steamModal = false">
+        <div class="modal-heading">
+          <h2>{{ isRomGame ? '封面与艺术图素材' : 'Steam 入库辅助' }}</h2>
+          <button type="button" aria-label="关闭弹窗" @click="steamModal = false">关闭</button>
+        </div>
+        <p v-if="!isRomGame">一键自动下载、添加 Steam 启动项与设置艺术图即将由轻量本地助手支持；当前可直接使用下方配置与封面手动入库。</p>
         <dl v-if="steamFields.length" class="steam-fields">
           <div v-for="field in steamFields" :key="field.label" class="steam-field">
             <dt class="muted small">{{ field.label }}</dt>
             <dd><code>{{ field.value }}</code></dd>
             <dd v-if="field.help" class="muted small">{{ field.help }}</dd>
             <dd class="steam-field-action">
-              <button type="button" :aria-label="`复制${field.label}`" @click="copySteamField(field.value)">
-                <FluentIcon name="copy" /> 复制
-              </button>
+              <button type="button" :aria-label="`复制${field.label}`" @click="copySteamField(field.value)"><FluentIcon name="copy" /> 复制</button>
             </dd>
           </div>
         </dl>
         <div v-if="steamAssets.length" class="actions">
-          <a v-for="asset in steamAssets" :key="asset.label" :href="image(asset.url)" download class="button">
-            <FluentIcon name="download" /> {{ asset.label }}
-          </a>
+          <a v-for="asset in steamAssets" :key="asset.label" :href="image(asset.url)" download class="button"><FluentIcon name="download" /> {{ asset.label }}</a>
         </div>
-      </section>
-
-      <section v-if="game.screenshots.length" class="about">
-        <h2>预览图集</h2>
-        <div class="gallery">
-          <button v-for="(item, index) in game.screenshots" :key="item.id" class="gallery-thumb" :aria-label="`查看预览图 ${index + 1}`" @click="screenshotIndex = index">
-            <img :src="image(item.url)" :alt="`预览图 ${index + 1}`" loading="lazy">
-          </button>
+        <div v-if="isAdmin" class="actions">
+          <button type="button" @click="steamModal = false; drawer = true">预配置与素材管理</button>
         </div>
-      </section>
-
-      <section v-if="game.components?.length" class="about">
-        <h2>包含内容</h2>
-        <ul class="component-list" aria-label="组件明细">
-          <li v-for="component in game.components" :key="component.name" class="component-row">
-            <div class="component-info">
-              <strong class="chip">{{ (component.kind && componentLabels[component.kind]) || component.name }}</strong>
-              <span v-if="component.kind === 'volume' || romComponents.length">{{ component.name }}</span>
-              <span class="muted small">
-                <template v-if="component.kind !== 'volume'">{{ formatNumber(component.file_count) }} 个文件 · </template>{{ formatSize(component.size_bytes) }}
-              </span>
-              <span v-if="triggeredComponents.has(component.name)" class="chip success">已触发</span>
-            </div>
-            <a
-              :href="api.downloadUrl(game.download_url, component.name)"
-              :aria-label="`${componentDownloadLabel(component)}：${component.name}`"
-              download
-              class="button"
-              @click="(component.kind === 'volume' || romComponents.length) && triggeredComponents.add(component.name)"
-            >
-              <FluentIcon name="download" />
-              {{ componentDownloadLabel(component) }}
-            </a>
-          </li>
-        </ul>
-      </section>
-
-      <section v-if="game.summary" class="about">
-        <h2>关于此游戏</h2>
-        <p class="summary">{{ game.summary }}</p>
-      </section>
+      </BaseModal>
 
       <GameScrapeDialog
         v-if="isAdmin && scraping"
@@ -516,7 +534,7 @@ function goBack(event: MouseEvent) {
 </template>
 
 <style scoped>
-.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr)); gap: 12px; }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); gap: 14px; }
 .gallery-thumb { padding: 0; overflow: hidden; border-radius: 8px; aspect-ratio: 16 / 9; transition: transform .18s ease; }
 .gallery-thumb:hover { transform: translateY(-3px); }
 .gallery-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
@@ -596,15 +614,28 @@ function goBack(event: MouseEvent) {
   font-size: 13px;
   color: var(--muted);
 }
-.about {
-  padding: 30px clamp(24px,4vw,64px);
-  max-width: 1000px;
-}
+.detail-body { width: 100%; padding: 30px clamp(24px, 4vw, 64px); }
+.gallery-section { margin-bottom: 30px; }
+.detail-content { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 360px); gap: clamp(28px, 3vw, 48px); align-items: start; }
+.detail-content.no-summary { grid-template-columns: minmax(0, 1fr); }
+.info-card { min-width: 0; padding: 20px; background: var(--card-fill); border: 1px solid var(--stroke-subtle); border-radius: 12px; }
+.info-grid { display: grid; gap: 16px; margin: 0 0 16px; }
+.no-summary .info-grid { grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); }
+.info-grid dt { color: var(--muted); font-size: 13px; }
+.info-grid dd { margin: 4px 0 0; overflow-wrap: anywhere; }
+.modal-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.download-menu { position: relative; }
+.download-panel { position: absolute; z-index: 15; top: calc(100% + 8px); left: 0; width: min(460px, calc(100vw - 40px)); max-height: min(60vh, 500px); overflow-y: auto; padding: 16px; background: var(--acrylic-fallback); border: 1px solid var(--stroke-subtle); border-radius: 12px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35); }
+.download-panel-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+@media (max-width: 1099px) { .detail-content { grid-template-columns: minmax(0, 1fr); } }
 .summary {
   white-space: pre-wrap;
-  line-height: 1.7;
+  line-height: 1.75;
 }
 @media(max-width:1023px) {
+  .detail-copy { position: relative; }
+  .download-menu { position: static; }
+  .download-panel { left: 0; width: min(460px, 100%); }
   .detail-intro {
     padding: 120px 20px 25px;
     gap: 20px;
@@ -616,9 +647,7 @@ function goBack(event: MouseEvent) {
   .detail-copy h1 {
     font-size: 30px;
   }
-  .about {
-    padding: 25px 20px;
-  }
+  .detail-body { padding: 25px 20px; }
   .back-link {
     left: 20px;
   }
@@ -643,6 +672,13 @@ function goBack(event: MouseEvent) {
   }
   .detail-copy .actions .primary {
     flex-basis: 100%;
+  }
+  .detail-copy .actions .download-menu {
+    flex: 1 1 100%;
+  }
+  .detail-copy .actions .download-menu > button {
+    width: 100%;
+    justify-content: center;
   }
 }
 .back-link { display: inline-flex; align-items: center; gap: 9px; }
