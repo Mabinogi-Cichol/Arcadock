@@ -328,41 +328,6 @@ watch(imageSrc, (next, prev) => {
   display: flex;
   justify-content: flex-start;
 }
-.poster {
-  aspect-ratio: 2/3;
-  overflow: hidden;
-  border-radius: 12px;
-  background: var(--surface2);
-  border: 1px solid var(--line);
-  box-shadow: var(--shadow);
-}
-.poster img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-.poster-placeholder {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  text-align: center;
-  gap: 12px;
-  padding: 18px;
-  background: var(--poster-placeholder-bg);
-  color: var(--media-text);
-  overflow-wrap: anywhere;
-}
-.poster-placeholder small {
-  opacity: .7;
-}
-.initial {
-  font-size: 52px;
-  font-weight: 700;
-  opacity: .45;
-}
 .card-info {
   padding: 13px 2px;
   display: flex;
