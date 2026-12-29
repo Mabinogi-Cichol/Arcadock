@@ -1,4 +1,5 @@
 api_version = 1
+reuse_search_http = true
 id = "steam"
 name = "Steam"
 version = "1.0.0"

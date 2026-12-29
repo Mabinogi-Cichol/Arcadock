@@ -19,9 +19,17 @@ pub struct PluginManifest {
     pub external_id_key: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub id_patterns: Vec<IdPattern>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reuse_search_http: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub batch_fetch: bool,
     pub allowed_hosts: Vec<String>,
     #[serde(default)]
     pub settings: Vec<PluginSettingSchema>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -158,6 +166,21 @@ impl PluginManifest {
         Ok(manifest)
     }
 
+    pub(super) fn accepts_batch_id(&self, id: &str) -> bool {
+        if self.id_patterns.is_empty() {
+            return !id.trim().is_empty();
+        }
+        self.id_patterns.iter().any(|pattern| {
+            // Stored IDs may contain the declared prefix or just the digits.
+            let digits = if pattern.include_prefix {
+                id.strip_prefix(&pattern.prefix).unwrap_or(id)
+            } else {
+                id
+            };
+            pattern.valid_digit_length(digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+        })
+    }
+
     pub(super) fn embedded_ids<'a>(
         &'a self,
         text: &'a str,
@@ -177,6 +200,10 @@ fn word_char(ch: char) -> bool {
 }
 
 impl IdPattern {
+    fn valid_digit_length(&self, len: usize) -> bool {
+        len > 0 && (self.digit_lengths.is_empty() || self.digit_lengths.contains(&len))
+    }
+
     fn match_start(&self, text: &str) -> Option<(String, String)> {
         let prefix = text.get(..self.prefix.len())?;
         if !prefix.eq_ignore_ascii_case(&self.prefix) {
@@ -191,10 +218,7 @@ impl IdPattern {
                 .trim_start()
         };
         let len = digits.bytes().take_while(u8::is_ascii_digit).count();
-        if len == 0
-            || (!self.digit_lengths.is_empty() && !self.digit_lengths.contains(&len))
-            || digits[len..].chars().next().is_some_and(word_char)
-        {
+        if !self.valid_digit_length(len) || digits[len..].chars().next().is_some_and(word_char) {
             return None;
         }
         let id = &digits[..len];
@@ -254,6 +278,36 @@ label = "Token"
 type = "secret"
 default = ""
 "#;
+
+    #[test]
+    fn batch_capabilities_are_optional_in_v1_manifests() {
+        let legacy = PluginManifest::parse(MANIFEST, None).unwrap();
+        assert!(!legacy.reuse_search_http);
+        assert!(!legacy.batch_fetch);
+        assert!(legacy.accepts_batch_id("opaque-id"));
+        assert!(!legacy.accepts_batch_id(" "));
+        let legacy = serde_json::to_value(legacy).unwrap();
+        assert!(legacy.get("reuse_search_http").is_none());
+        assert!(legacy.get("batch_fetch").is_none());
+
+        let declared = PluginManifest::parse(
+            &format!(
+                "reuse_search_http = true\nbatch_fetch = true\n\
+                 id_patterns = [{{ prefix = \"x\", include_prefix = true, digit_lengths = [2] }}]\n{MANIFEST}"
+            ),
+            None,
+        )
+        .unwrap();
+        for id in ["x42", "42"] {
+            assert!(declared.accepts_batch_id(id), "{id}");
+        }
+        for id in ["", "x", "x1", "42!", "y42", "X42"] {
+            assert!(!declared.accepts_batch_id(id), "{id}");
+        }
+        let declared = serde_json::to_value(declared).unwrap();
+        assert_eq!(declared["reuse_search_http"], true);
+        assert_eq!(declared["batch_fetch"], true);
+    }
 
     #[test]
     fn validates_supported_platforms_for_v1_manifests() {

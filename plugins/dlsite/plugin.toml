@@ -1,4 +1,5 @@
 api_version = 1
+reuse_search_http = true
 supported_platforms = ["pc"]
 id = "dlsite"
 name = "DLsite"

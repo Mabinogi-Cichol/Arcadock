@@ -3,7 +3,7 @@ use crate::catalog::{GameComponent, SourceKind};
 use runtime::RomFileHint;
 use std::io::Read;
 
-pub(super) const VNDB_PAGE_SIZE: usize = 100;
+pub(super) const PROVIDER_BATCH_SIZE: usize = 100;
 const ROM_HASH_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 async fn rom_file_hint(
@@ -53,13 +53,14 @@ fn hash_rom_file(path: &Path) -> io::Result<Option<RomFileHint>> {
     }))
 }
 
-pub(super) struct VndbBatch {
+pub(super) struct ProviderBatch {
+    provider: String,
     registry: Arc<PluginRegistry>,
     bindings: BTreeMap<String, String>,
     rows: BTreeMap<String, Value>,
 }
 
-impl VndbBatch {
+impl ProviderBatch {
     pub(super) async fn fetch(mut self, runtime: PluginRuntime, ctx: PluginContext) -> Self {
         let ids: Vec<_> = self
             .bindings
@@ -82,7 +83,7 @@ impl VndbBatch {
                     pending.extend([second, first]);
                 }
                 Err(error) => {
-                    tracing::debug!(%error, "VNDB batch fetch fell back to single requests")
+                    tracing::debug!(source = %self.provider, %error, "batch fetch fell back to single requests")
                 }
             }
         }
@@ -99,47 +100,57 @@ impl VndbBatch {
 }
 
 impl ScraperManager {
-    pub(super) fn plan_vndb_batch(
+    pub(super) fn plan_provider_batches(
         &self,
         config: &ScraperConfig,
         items: &[String],
-    ) -> Option<(VndbBatch, PluginRuntime, PluginContext)> {
-        if !config.providers.iter().any(|id| id == "vndb") {
-            return None;
-        }
+    ) -> Vec<(ProviderBatch, PluginRuntime, PluginContext)> {
         let registry = self.registry();
-        let plugin = registry.plugins.get("vndb")?;
-        // The bundled hook performs a context-independent transport query.
-        if !matches!(plugin.source, PluginSource::Builtin) {
-            return None;
-        }
-        let bindings: BTreeMap<_, _> = {
-            let catalog = self.catalog.read().expect("catalog lock poisoned");
-            items
-                .iter()
-                .filter_map(|item| {
-                    let id = catalog.get_game(item)?.external_ids.get("vndb")?;
-                    let digits = id.strip_prefix('v').unwrap_or(id);
-                    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
-                        .then(|| (item.clone(), id.clone()))
-                })
-                .collect()
-        };
-        if bindings.len() < 2 {
-            return None;
-        }
-        let (runtime, ctx) = self
-            .invocation(&registry, plugin, config, BTreeMap::new(), true)
-            .ok()?;
-        Some((
-            VndbBatch {
-                registry,
-                bindings,
-                rows: BTreeMap::new(),
-            },
-            runtime,
-            ctx,
-        ))
+        let mut seen = BTreeSet::new();
+        config
+            .providers
+            .iter()
+            .filter(|id| seen.insert(*id))
+            .filter_map(|provider| {
+                let plugin = registry.plugins.get(provider)?;
+                let manifest = &plugin.manifest;
+                // Bundled batch hooks perform context-independent transport queries.
+                if !manifest.batch_fetch || !matches!(plugin.source, PluginSource::Builtin) {
+                    return None;
+                }
+                let bindings: BTreeMap<_, _> = {
+                    let catalog = self.catalog.read().expect("catalog lock poisoned");
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let id = catalog
+                                .get_game(item)?
+                                .external_ids
+                                .get(&manifest.external_id_key)?;
+                            manifest
+                                .accepts_batch_id(id)
+                                .then(|| (item.clone(), id.clone()))
+                        })
+                        .collect()
+                };
+                if bindings.len() < 2 {
+                    return None;
+                }
+                let (runtime, ctx) = self
+                    .invocation(&registry, plugin, config, BTreeMap::new(), true)
+                    .ok()?;
+                Some((
+                    ProviderBatch {
+                        provider: provider.clone(),
+                        registry: registry.clone(),
+                        bindings,
+                        rows: BTreeMap::new(),
+                    },
+                    runtime,
+                    ctx,
+                ))
+            })
+            .collect()
     }
 
     pub(super) fn game(&self, id: &str) -> Result<GameRecord, String> {
@@ -414,7 +425,7 @@ impl ScraperManager {
         plugin_id: Option<&str>,
         mode: Option<ScrapeMode>,
     ) -> Result<AutoScrapeResult, ScrapeError> {
-        self.auto_scrape_with_batch(item_id, config, plugin_id, mode, None)
+        self.auto_scrape_with_batch(item_id, config, plugin_id, mode, &[])
             .await
     }
 
@@ -424,7 +435,7 @@ impl ScraperManager {
         config: &ScraperConfig,
         plugin_id: Option<&str>,
         mode: Option<ScrapeMode>,
-        batch: Option<&VndbBatch>,
+        batches: &[ProviderBatch],
     ) -> Result<AutoScrapeResult, ScrapeError> {
         let started = std::time::Instant::now();
         let _guard = self.lock_item(item_id).await;
@@ -491,7 +502,7 @@ impl ScraperManager {
                     .clone()?;
                 if bound_id.is_none()
                     && matches!(plugin.source, PluginSource::Builtin)
-                    && matches!(id, "steam" | "dlsite" | "getchu")
+                    && plugin.manifest.reuse_search_http
                     && explicit
                         .as_ref()
                         .is_some_and(|matched| matched.manifest.id == id)
@@ -536,8 +547,9 @@ impl ScraperManager {
                 } else {
                     mode
                 };
-                let row = batch
-                    .filter(|_| id == "vndb")
+                let row = batches
+                    .iter()
+                    .find(|batch| batch.provider == id)
                     .and_then(|batch| batch.row(&registry, item_id, bound_id?));
                 let payload = match row {
                     Some(row) => runtime.call_fetch_with_row(&ctx, &request, row).await?,
