@@ -1,6 +1,6 @@
 # 第一梯队多语言刮削源（ScreenScraper / GOG / Bangumi / IGDB）与插件 API 引导施工记录
 
-> 状态：设计评审中（方案调整：移除需 Key 的 `igdb` / `screenscraper`，改接 3 个免 Key ROM 源）
+> 状态：施工中（阶段 7 已完成）
 > 关联设计：[design.md](design.md)
 > 分支：`feature/scraper-tier1-multilang`
 
@@ -13,7 +13,7 @@
 - [x] 阶段 4：IGDB 内置刮削插件实现与离线单测
 - [x] 阶段 5：ScreenScraper 内置刮削插件实现与离线单测 + `core/src/plugin/mod.rs` 内置插件断言更新
 - [x] 阶段 6：全量验证门禁（`cargo fmt/clippy/test`、Web 构建、`web-ui-verify` 截图验收与真实联网 `inspect scrape` 冒烟）
-- [ ] 阶段 7：移除 `igdb` 与 `screenscraper`（含清理 `outbound.rs` 专属限流与更新测试断言）
+- [x] 阶段 7：移除 `igdb` 与 `screenscraper`（含清理 `outbound.rs` 专属限流与更新测试断言）
 - [ ] 阶段 8：实现 `libretro` 免 Key 复古 ROM 刮削插件与离线单测
 - [ ] 阶段 9：实现 `nintendo-switch` 免 Key 多语言 Switch 刮削插件与离线单测
 - [ ] 阶段 10：实现 `hasheous` 免 Key ROM 哈希识别插件与离线单测
@@ -69,3 +69,7 @@
   - **Switch 官方目录 / TitleDB**：`blawar/titledb` 的 `HK.zh.json` 高达 `57.5 MB`（超宿主 4 MiB 限制），`tinfoil.media` 为 SPA 空壳页；改用轻量实测可用的三大免 Key 端点：`www.nintendo.com/hk/data/json/switch_software.json`（`521 KB`）、`raw.githubusercontent.com/blawar/titledb/master/CN.zh.json`（`264 KB`）、`search.nintendo.jp/nintendo_soft/search.json`（官方实时搜索 API，含简介与 `img-eshop.cdn.nintendo.net` 封面）。
   - **Hasheous**：`/api/v1/MetadataProxy/IGDB/*` 需 Key（`401`），`/api/v1/Lookup/ByHash/crc/{crc}?returnAllSources=true` 与 `/api/v1/Healthcheck` 完全免 Key（实测 `D445F698` 返回 HTTP `200`，含 `name`、`AIDescription` 与 `Logo` 图片 ID）。
 - 已完成 [design.md](design.md)、本进度文档与 [docs/features/README.md](../README.md) 更新；**本轮未修改任何业务代码**，等待用户确认后再开始阶段 7~11 施工。
+- **阶段 7 完成（Codex 会话 `01a2c292-f91f-7710-a1eb-7c1a132ecfae`）**：
+  - 删除 `plugins/igdb/` 与 `plugins/screenscraper/`；清理 `core/src/plugin/outbound.rs` 中 `api.screenscraper.fr` 专属限流与单测（保留阶段 1 通用能力）。
+  - 更新 `core/src/plugin/mod.rs`（移除 5 项离线单测，断言 6 个内置插件）与 `core/tests/http.rs`（断言 6 个内置插件）。
+  - 验证：`cargo test --lib plugin::` 88 项通过、`scraper_settings_redact_credentials_and_survive_reload` 通过、`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过。

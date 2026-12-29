@@ -983,16 +983,7 @@ async fn scraper_settings_redact_credentials_and_survive_reload() {
             .iter()
             .map(|plugin| plugin["manifest"]["id"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        [
-            "bangumi",
-            "dlsite",
-            "getchu",
-            "gog",
-            "igdb",
-            "screenscraper",
-            "steam",
-            "vndb",
-        ]
+        ["bangumi", "dlsite", "getchu", "gog", "steam", "vndb"]
     );
     assert_eq!(initial["errors"], json!([]));
     assert_eq!(initial["network"]["request_timeout_secs"], 15);

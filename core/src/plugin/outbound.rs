@@ -17,7 +17,6 @@ impl OutboundLimits {
             .or_insert_with(|| {
                 let (capacity, window, in_flight) = match url.host_str() {
                     Some("api.vndb.org") => (200, Duration::from_secs(300), 2),
-                    Some("api.screenscraper.fr") => (1, Duration::from_secs(1), 1),
                     _ => (4, Duration::from_secs(1), 4),
                 };
                 Arc::new(OriginLimit {
@@ -168,15 +167,6 @@ mod tests {
                 .is_none()
         );
         drop(all_permits);
-    }
-
-    #[test]
-    fn screenscraper_allows_one_request_per_second_and_one_in_flight() {
-        let limits = OutboundLimits::default();
-        let origin = limits.for_url(&Url::parse("https://api.screenscraper.fr/api2").unwrap());
-        assert_eq!(origin.capacity, 1);
-        assert_eq!(origin.window, Duration::from_secs(1));
-        assert_eq!(origin.available_permits(), 1);
     }
 
     #[test]
