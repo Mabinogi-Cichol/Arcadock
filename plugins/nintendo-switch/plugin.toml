@@ -1,0 +1,23 @@
+api_version = 1
+id = "nintendo-switch"
+name = "Switch (eShop / TitleDB)"
+version = "1.0.0"
+description = "100% 免 Key 的 Nintendo Switch 多语言刮削源，组合国行简中 TitleDB、港台繁中官方目录与日区官方实时搜索 API，支持 NSUID 与 TitleID 精确直达。"
+author = "Arcadock"
+capabilities = ["metadata", "artwork"]
+supported_platforms = ["switch"]
+external_id_key = "nintendo_switch"
+id_patterns = [{ prefix = "nsuid", separators = [":", "="] }]
+allowed_hosts = ["www.nintendo.com", "raw.githubusercontent.com", "search.nintendo.jp", "img-eshop.cdn.nintendo.net"]
+
+[[settings]]
+key = "region"
+label = "首选区域"
+type = "select"
+default = "auto"
+options = [
+  { value = "auto", label = "随库语言自动选择" },
+  { value = "cn", label = "国行简中优先" },
+  { value = "hk", label = "港台繁中优先" },
+  { value = "jp", label = "日区官方优先" },
+]
