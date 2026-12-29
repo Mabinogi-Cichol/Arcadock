@@ -2,7 +2,7 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import type { Library } from '../api'
 import { isAdmin } from '../state/auth'
-import { activeScrapeJobs, activeTaskCount, cancelScrapeJob, jobPercent, scanPercent, scanStatusText, tasks } from '../state/tasks'
+import { activeScrapeJobs, activeTaskCount, cancelLibraryScan, cancelScrapeJob, isScanCancelling, jobPercent, scanPercent, scanStatusText, tasks } from '../state/tasks'
 import { catalog } from '../state/catalog'
 import { libraryPath } from '../utils/slug'
 import FluentIcon from './FluentIcon.vue'
@@ -74,7 +74,12 @@ function toggle() {
             <button v-if="isAdmin" type="button" class="text-button" @click="selectedLibrary = library">明细</button>
           </div>
           <template v-if="library.scanning">
-            <span class="muted small">{{ scanStatusText(library) }}</span>
+            <div class="task-progress-row small">
+              <span class="muted">{{ scanStatusText(library) }}</span>
+              <button v-if="isAdmin" type="button" class="text-button" :disabled="isScanCancelling(library)" @click="cancelLibraryScan(library)">
+                {{ isScanCancelling(library) ? '取消中…' : '取消' }}
+              </button>
+            </div>
             <TaskProgressBar
               :value="scanPercent(library) !== undefined ? library.scan_progress?.processed : undefined"
               :max="scanPercent(library) !== undefined ? library.scan_progress?.total : undefined"

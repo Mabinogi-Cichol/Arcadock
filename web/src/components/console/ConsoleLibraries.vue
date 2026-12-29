@@ -22,6 +22,10 @@ const { coverUpdated: updateCover } = useLibraryActions()
 const error = ref('')
 const busy = ref(false)
 const libraries = ref<AdminLibrary[]>([])
+const loaded = ref(false)
+const displayLibraries = computed<AdminLibrary[]>(() => loaded.value ? libraries.value : catalog.libraries.map(lib => ({
+  ...lib, paths: [], scraper: { enabled: false, providers: [], default_mode: 'fill_missing' },
+})))
 const scrapingLibrary = ref<AdminLibrary | null>(null)
 const jobLibrary = ref<AdminLibrary | null>(null)
 const editor = ref(false)
@@ -32,13 +36,29 @@ const canWriteConfig = computed(() => Boolean(catalog.overview?.config_writable)
 
 let loading: Promise<void> | undefined
 let mutationRevision = 0
+let healthRevision = 0
 const active = ref(false)
+
+function loadHealth() {
+  const revision = ++healthRevision
+  const mutation = mutationRevision
+  void api.adminLibrariesHealth().then(data => {
+    if (revision !== healthRevision || mutation !== mutationRevision) return
+    const paths = new Map(data.libraries.map(lib => [lib.id, lib.paths]))
+    libraries.value = libraries.value.map(lib => ({ ...lib, paths: paths.get(lib.id) ?? lib.paths }))
+  }).catch(() => {})
+}
 
 function loadLibraries() {
   if (loading) return loading
+  healthRevision++
   const revision = mutationRevision
   loading = api.adminLibraries().then(data => {
-    if (revision === mutationRevision) libraries.value = data.libraries
+    if (revision === mutationRevision) {
+      libraries.value = data.libraries
+      loaded.value = true
+      loadHealth()
+    }
   }).catch(e => {
     if (revision === mutationRevision) error.value = errorMessage(e)
   }).finally(() => {
@@ -104,6 +124,8 @@ function coverUpdated(url: string | null) {
 async function changed(result: LibraryMutationResponse) {
   mutationRevision++
   libraries.value = result.libraries
+  loaded.value = true
+  loadHealth()
   editor.value = false
   deleting.value = null
   error.value = ''
@@ -140,8 +162,11 @@ async function removeLibrary() {
     当前以 --repo-dir 单目录模式运行，游戏库配置为只读；仍可在此触发单库扫描与修改封面图。改用 arcadock.toml 启动后即可增删游戏库与目录。
   </div>
 
+  <p v-if="!loaded && !displayLibraries.length && !error" class="muted" role="status">正在加载游戏库…</p>
   <ConsoleLibraryCards
-    :libraries="libraries"
+    v-else
+    :libraries="displayLibraries"
+    :loaded="loaded"
     :can-write-config="canWriteConfig"
     @scan="scrapingLibrary = $event"
     @job="jobLibrary = $event"

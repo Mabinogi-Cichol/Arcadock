@@ -6,7 +6,7 @@ import { loadServiceMeta, platforms, serviceMeta } from '../state/meta'
 import { useLibraryActions } from '../composables/useLibraryActions'
 import { toast } from '../state/toast'
 import { errorMessage } from '../utils/validation'
-import { isPathOnline } from '../utils/libraryPath'
+import { isPathOnline, pathHealth } from '../utils/libraryPath'
 import { groupPlatforms, platformName } from '../utils/platform'
 import DirPickerDialog from './DirPickerDialog.vue'
 import FluentIcon from './FluentIcon.vue'
@@ -428,14 +428,14 @@ async function save(event: SubmitEvent) {
           </div>
           <div v-if="pathStatus(value)" class="editor-path-status">
             <span
-              class="status-dot"
+              v-if="pathHealth(pathStatus(value)!) !== 'unknown'" class="status-dot"
               :class="isPathOnline(pathStatus(value)!) ? 'is-online' : 'is-offline'"
             ></span>
             <span
               class="small"
-              :class="isPathOnline(pathStatus(value)!) ? 'success' : 'error'"
+              :class="pathHealth(pathStatus(value)!) === 'unknown' ? 'muted' : isPathOnline(pathStatus(value)!) ? 'success' : 'error'"
             >
-              {{ isPathOnline(pathStatus(value)!) ? '在线' : '离线' }}
+              {{ pathHealth(pathStatus(value)!) === 'unknown' ? '检测中' : isPathOnline(pathStatus(value)!) ? '在线' : '离线' }}
             </span>
             <span class="muted small editor-path-resolved">{{ pathStatus(value)!.resolved }}</span>
           </div>

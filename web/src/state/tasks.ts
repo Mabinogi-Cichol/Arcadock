@@ -8,6 +8,7 @@ import { toast } from './toast'
 export const tasks = reactive({
   scrapeJobs: [] as ScrapeJob[],
   cancellingJobs: [] as string[],
+  cancellingScans: [] as string[],
   taskError: '',
 })
 
@@ -21,6 +22,7 @@ export function clearTasks() {
   scansAcceptedDuringRead.clear()
   tasks.scrapeJobs = []
   tasks.cancellingJobs = []
+  tasks.cancellingScans = []
   tasks.taskError = ''
 }
 
@@ -42,14 +44,20 @@ export function jobPercent(job: ScrapeJob) {
   return job.total ? Math.min(100, Math.round(job.processed / job.total * 100)) : 0
 }
 
-export function scanPercent(library: Pick<Library, 'scanning' | 'scan_progress'>) {
+export function isScanCancelling(library: Pick<Library, 'id' | 'scan_progress'>) {
+  return tasks.cancellingScans.includes(library.id) || Boolean(library.scan_progress?.cancelling)
+}
+
+export function scanPercent(library: Pick<Library, 'id' | 'scanning' | 'scan_progress'>) {
   const progress = library.scan_progress
-  if (!library.scanning || !progress || progress.total <= 0) return undefined
+  if (!library.scanning || !progress || progress.phase === 'discovering' || isScanCancelling(library) || progress.total <= 0) return undefined
   return Math.min(100, Math.round(progress.processed / progress.total * 100))
 }
 
-export function scanStatusText(library: Pick<Library, 'scanning' | 'scan_progress'>) {
+export function scanStatusText(library: Pick<Library, 'id' | 'scanning' | 'scan_progress'>) {
   const progress = library.scan_progress
+  if (isScanCancelling(library)) return '正在取消扫描…'
+  if (progress?.phase === 'discovering') return `正在发现游戏目录 · 已扫描 ${progress.scanned_dirs ?? 0} 个目录，发现 ${progress.discovered_games ?? 0} 款游戏`
   const percent = scanPercent(library)
   if (progress && percent !== undefined) {
     return `正在扫描本地目录 · ${progress.processed} / ${progress.total} (${percent}%)`
@@ -91,6 +99,7 @@ export function refreshTaskState(): Promise<boolean> {
     catalog.libraries = libraries
     tasks.scrapeJobs = jobs
     tasks.cancellingJobs = tasks.cancellingJobs.filter(id => activeJobIds.has(id))
+    tasks.cancellingScans = tasks.cancellingScans.filter(id => scanningIds.has(id))
     tasks.taskError = ''
     return scanFinished || jobFinished
   })().finally(() => {
@@ -99,17 +108,42 @@ export function refreshTaskState(): Promise<boolean> {
   return pendingTasks
 }
 
+async function refreshAfterCancellation(currentSession: number) {
+  if (pendingTasks) await pendingTasks.catch(() => false)
+  if (currentSession === session) await refreshTaskState()
+}
+
 export async function cancelScrapeJob(job: ScrapeJob) {
   if (!isAdmin.value || !isActiveJob(job) || tasks.cancellingJobs.includes(job.id)) return
   const currentSession = session
   tasks.cancellingJobs.push(job.id)
   try {
     await api.cancelScrapeJob(job.id)
-    if (currentSession === session) toast('已请求取消刮削任务')
+    if (currentSession === session) {
+      toast('已请求取消刮削任务')
+      void refreshAfterCancellation(currentSession).catch(error => { if (currentSession === session) tasks.taskError = `任务状态刷新失败：${errorMessage(error)}` })
+    }
   } catch (error) {
     if (currentSession !== session) return
     tasks.cancellingJobs = tasks.cancellingJobs.filter(id => id !== job.id)
     toast(`取消刮削任务失败：${errorMessage(error)}`)
+  }
+}
+
+export async function cancelLibraryScan(library: Library) {
+  if (!isAdmin.value || !library.scanning || isScanCancelling(library)) return
+  const currentSession = session
+  tasks.cancellingScans.push(library.id)
+  try {
+    await api.cancelLibraryScan(library.id)
+    if (currentSession === session) {
+      toast('已请求取消扫描')
+      void refreshAfterCancellation(currentSession).catch(error => { if (currentSession === session) tasks.taskError = `任务状态刷新失败：${errorMessage(error)}` })
+    }
+  } catch (error) {
+    if (currentSession !== session) return
+    tasks.cancellingScans = tasks.cancellingScans.filter(id => id !== library.id)
+    toast(`取消扫描失败：${errorMessage(error)}`)
   }
 }
 

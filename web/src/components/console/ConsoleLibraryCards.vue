@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onDeactivated, reactive } from 'vue'
 import type { AdminLibrary } from '../../api'
-import { isPathOnline } from '../../utils/libraryPath'
+import { isPathOnline, pathHealth } from '../../utils/libraryPath'
 import { useContextMenu } from '../../composables/useContextMenu'
 import { catalog } from '../../state/catalog'
 import { activeScrapeJobs, jobPercent, scanPercent } from '../../state/tasks'
@@ -10,7 +10,7 @@ import FluentIcon from '../FluentIcon.vue'
 import LibraryCover from '../LibraryCover.vue'
 import ProgressRing from '../ProgressRing.vue'
 
-const props = defineProps<{ libraries: AdminLibrary[]; canWriteConfig: boolean }>()
+const props = defineProps<{ libraries: AdminLibrary[]; canWriteConfig: boolean; loaded: boolean }>()
 type LibraryAction = 'browse' | 'job' | 'scan' | 'edit' | 'image' | 'delete'
 const emit = defineEmits<{ (event: LibraryAction, library: AdminLibrary): void; (event: 'create'): void }>()
 
@@ -55,10 +55,11 @@ function onlinePathCount(lib: AdminLibrary) {
 }
 
 function offlinePathCount(lib: AdminLibrary) {
-  return lib.paths.length - onlinePathCount(lib)
+  return lib.paths.filter(path => pathHealth(path) === 'offline').length
 }
 
-function healthStatus(lib: AdminLibrary): { label: string; kind: 'ok' | 'warn' } {
+function healthStatus(lib: AdminLibrary): { label: string; kind: 'ok' | 'warn' | 'unknown' } {
+  if (!props.loaded || lib.paths.some(path => pathHealth(path) === 'unknown')) return { label: '检测中…', kind: 'unknown' }
   const offline = offlinePathCount(lib)
   if (offline > 0) {
     return { label: `${offline} 离线`, kind: 'warn' }
@@ -108,9 +109,9 @@ function togglePaths(id: string) {
 
         <span
           class="health-pill"
-          :class="healthStatus(lib).kind === 'warn' ? 'is-warn' : 'is-ok'"
+          :class="`is-${healthStatus(lib).kind}`"
         >
-          <span class="status-dot" :class="healthStatus(lib).kind === 'warn' ? 'is-offline' : 'is-online'"></span>
+          <span v-if="healthStatus(lib).kind !== 'unknown'" class="status-dot" :class="healthStatus(lib).kind === 'warn' ? 'is-offline' : 'is-online'"></span>
           {{ healthStatus(lib).label }}
         </span>
 
@@ -157,7 +158,7 @@ function togglePaths(id: string) {
                 type="button"
                 class="dropdown-item"
                 role="menuitem"
-                :disabled="!canWriteConfig"
+                :disabled="!canWriteConfig || !loaded"
                 @click="act('edit', lib)"
               >
                 <span class="dropdown-item-label">
@@ -170,6 +171,7 @@ function togglePaths(id: string) {
                 type="button"
                 class="dropdown-item"
                 role="menuitem"
+                :disabled="!loaded"
                 @click="act('image', lib)"
               >
                 <span class="dropdown-item-label">
@@ -196,7 +198,7 @@ function togglePaths(id: string) {
                   type="button"
                   class="dropdown-item dropdown-item-danger"
                   role="menuitem"
-                  :disabled="libraries.length === 1"
+                  :disabled="!loaded || libraries.length === 1"
                   :title="libraries.length === 1 ? '至少需保留一个游戏库，无法删除最后一个游戏库' : undefined"
                   @click="act('delete', lib)"
                 >
@@ -231,7 +233,7 @@ function togglePaths(id: string) {
           <span>{{ formatSize(lib.total_size_bytes) }}</span>
           <span>·</span>
           <span :class="{ error: offlinePathCount(lib) > 0 }">
-            {{ onlinePathCount(lib) }}/{{ lib.paths.length }} 在线
+            {{ healthStatus(lib).kind === 'unknown' ? '检测中…' : `${onlinePathCount(lib)}/${lib.paths.length} 在线` }}
           </span>
         </p>
 
@@ -243,13 +245,13 @@ function togglePaths(id: string) {
               class="library-path-row"
             >
               <span
-                class="status-dot"
+                v-if="pathHealth(path) !== 'unknown'" class="status-dot"
                 :class="isPathOnline(path) ? 'is-online' : 'is-offline'"
               ></span>
               <div class="library-path-text">
                 <div class="path-raw">
-                  <span :class="isPathOnline(path) ? 'success' : 'error'">
-                    {{ isPathOnline(path) ? '在线' : '离线' }}
+                  <span :class="pathHealth(path) === 'unknown' ? 'muted' : isPathOnline(path) ? 'success' : 'error'">
+                    {{ pathHealth(path) === 'unknown' ? '检测中' : isPathOnline(path) ? '在线' : '离线' }}
                   </span>
                   {{ path.raw }}
                 </div>

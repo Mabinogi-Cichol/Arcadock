@@ -2,7 +2,7 @@
 import BaseModal from './BaseModal.vue'
 import { computed, ref, watch } from 'vue'
 import { api, type ScrapeItemStatus, type ScrapeJob, type ScrapeJobDetail } from '../api'
-import { cancelScrapeJob, isActiveJob, latestLibraryJob, scanPercent, scanStatusText, tasks } from '../state/tasks'
+import { cancelLibraryScan, cancelScrapeJob, isActiveJob, isScanCancelling, latestLibraryJob, scanPercent, scanStatusText, tasks } from '../state/tasks'
 import { catalog } from '../state/catalog'
 import { errorMessage } from '../utils/validation'
 import { formatTime } from '../utils/format'
@@ -57,7 +57,6 @@ watch(
 )
 
 function close() {
-  if (job.value && tasks.cancellingJobs.includes(job.value.id)) return
   emit('close')
 }
 </script>
@@ -81,7 +80,12 @@ function close() {
       </div>
 
       <template v-if="scanningLibrary">
-        <p class="library-job-status-text" role="status">{{ scanStatusText(scanningLibrary) }}</p>
+        <div class="task-progress-row">
+          <p class="library-job-status-text" role="status">{{ scanStatusText(scanningLibrary) }}</p>
+          <button type="button" :disabled="isScanCancelling(scanningLibrary)" @click="cancelLibraryScan(scanningLibrary)">
+            {{ isScanCancelling(scanningLibrary) ? '取消中…' : '取消扫描' }}
+          </button>
+        </div>
         <TaskProgressBar
           :value="scanPercent(scanningLibrary) !== undefined ? scanningLibrary.scan_progress?.processed : undefined"
           :max="scanPercent(scanningLibrary) !== undefined ? scanningLibrary.scan_progress?.total : undefined"

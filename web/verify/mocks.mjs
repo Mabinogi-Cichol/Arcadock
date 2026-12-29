@@ -180,7 +180,7 @@ export async function installMocks(page, preset, baseUrl) {
       scraper: scraper ?? existing?.scraper ?? defaultScraper,
       content_type: content_type ?? existing?.content_type,
       platform: platform === undefined ? existing?.platform : platform,
-      paths: paths.map(raw => ({ raw, resolved: raw, exists: true, is_dir: true, readable: true })),
+      paths: paths.map(raw => ({ raw, resolved: raw, exists: false, is_dir: false, readable: false, checked: false, status: 'unknown' })),
       cover_url: existing?.cover_url ?? null,
     }
   }
@@ -371,6 +371,9 @@ export async function installMocks(page, preset, baseUrl) {
       }
       case 'POST /admin/rescan': return send(scanSummary())
       case 'GET /admin/libraries': return send(adminLibraries())
+      case 'GET /admin/libraries/health': return send({ libraries: [...libraries.values()].map(library => ({
+        id: library.id, paths: library.paths.map(path => ({ ...path, exists: true, is_dir: true, readable: true, checked: true, status: 'online' })),
+      })) })
       case 'POST /admin/libraries': {
         const payload = body()
         const id = payload.id || 'lib-' + nextLibrary++
@@ -504,6 +507,11 @@ export async function installMocks(page, preset, baseUrl) {
           job.status = 'running'
           job.processed = 1
           return send({ accepted: true, library_id: library.id, mode: body().mode, scanning: true, scrape_job_id: job.id }, 202)
+        }
+        if (method === 'POST' && action === '/scan/cancel') {
+          library.scanning = false
+          library.scan_progress = null
+          return send({ library_id: library.id, scanning: false, cancelling: false })
         }
         if (method === 'POST' && action === '/scrape') return send({ job: makeJob(library.id) })
         break

@@ -1,12 +1,25 @@
 # 游戏库管理加载优化、扫描提速与分阶段进度、任务即时取消修复 — 施工记录
 
-> 当前状态：进行中（阶段 1 已完成）
+> 当前状态：进行中（阶段 1、2 已完成）
 
 ## 阶段进度
 
 - [x] 阶段 1：后端解耦探活、增量扫描复用、并发提速、分阶段进度与全链路取消
-- [ ] 阶段 2：Web 前端管理页解耦加载、分阶段进度展示与取消交互
+- [x] 阶段 2：Web 前端管理页解耦加载、分阶段进度展示与取消交互
 - [ ] 阶段 3：端到端闭环自验与文档收口
+
+## 2026-12-30（阶段 2 完成）
+
+- 由 Codex（`gpt-6.1-terra`，会话 `01a2c31f-bf51-7d92-a42e-fff3431aa8d0`）完成前端与 Mock 夹具改动（9 个文件，+120/-30）：
+  - `web/src/api/libraries.ts`：扩展 `ScanProgress` / `AdminLibraryPath`，新增 `adminLibrariesHealth()` 与 `cancelLibraryScan()`。
+  - `web/src/utils/libraryPath.ts`、`ConsoleLibraries.vue`、`ConsoleLibraryCards.vue`、`LibraryEditorDialog.vue`：管理页复用 `catalog.libraries` 占位渲染与加载态，异步调用 `/health` 回填路径健康状态（探测完成前显示“检测中…”，绝不误判为离线）。
+  - `web/src/state/tasks.ts`、`LibraryJobDialog.vue`、`TaskFloatWidget.vue`：适配分阶段扫描进度文案与取消状态，新增扫描取消按钮，取消后主动刷新状态，移除 `LibraryJobDialog` 取消中禁止关闭弹窗的逻辑。
+  - `web/verify/mocks.mjs`：补充 `GET /api/v1/admin/libraries/health` 与 `POST /api/v1/admin/libraries/:id/scan/cancel` 夹具。
+- 验证通过：
+  - `pnpm --dir web typecheck && pnpm --dir web build`（通过，`vite build` 1.89s）
+  - `pnpm --dir web verify:ui -- --mode mock --preset default --routes "/,/console?tab=libraries" --themes "dark,light" --viewports "desktop,mobile"`（8 张截图，硬指标 `pageErrors/consoleErrors/failedRequests/horizontalOverflows` 全为 0，已 `read_file` 人工核对游戏库管理页桌面/移动明暗主题截图）
+  - `git diff --check`（通过）
+- 接下来进入阶段 3：端到端闭环自验与文档收口。
 
 ## 2026-12-30（阶段 1 完成）
 

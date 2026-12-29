@@ -2,6 +2,10 @@ import { request, sendJson } from './client'
 import type { ScraperConfig } from './plugins'
 
 export interface ScanProgress {
+  phase?: 'discovering' | 'scanning'
+  scanned_dirs?: number
+  discovered_games?: number
+  cancelling?: boolean
   processed: number
   total: number
   current_item?: string
@@ -83,6 +87,8 @@ export interface AdminOverview {
 }
 
 export interface AdminLibraryPath {
+  checked?: boolean
+  status?: 'online' | 'offline' | 'unknown'
   raw: string
   resolved: string
   exists: boolean
@@ -169,6 +175,8 @@ export const librariesApi = {
   libraries: () => request<{ libraries: Library[] }>('/libraries'),
   adminOverview: () => request<AdminOverview>('/admin/overview'),
   adminLibraries: () => request<AdminLibraries>('/admin/libraries'),
+  adminLibrariesHealth: () => request<{ libraries: Array<{ id: string; paths: AdminLibraryPath[] }> }>('/admin/libraries/health'),
+  cancelLibraryScan: (id: string) => request<{ library_id: string; scanning: boolean; cancelling: boolean }>(`/admin/libraries/${encodeURIComponent(id)}/scan/cancel`, { method: 'POST' }),
   scanPreview: (paths: string[], scan: ScanConfig, content?: LibraryContent) =>
     sendJson<ScanPreviewResult>('/admin/libraries/scan-preview', 'POST', { paths, scan, ...content } satisfies ScanPreviewRequest),
   createLibrary: (payload: LibraryPayload & { id?: string }) =>
