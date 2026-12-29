@@ -1,6 +1,6 @@
 # 第一梯队多语言刮削源（ScreenScraper / GOG / Bangumi / IGDB）与插件 API 引导施工记录
 
-> 状态：施工中（阶段 5 已完成）
+> 状态：已完成
 > 关联设计：[design.md](design.md)
 > 分支：`feature/scraper-tier1-multilang`
 
@@ -12,7 +12,7 @@
 - [x] 阶段 3：GOG 内置刮削插件实现与离线单测
 - [x] 阶段 4：IGDB 内置刮削插件实现与离线单测
 - [x] 阶段 5：ScreenScraper 内置刮削插件实现与离线单测 + `core/src/plugin/mod.rs` 内置插件断言更新
-- [ ] 阶段 6：全量验证门禁（`cargo fmt/clippy/test`、Web 构建、`web-ui-verify` 截图验收与真实联网 `inspect scrape` 冒烟）
+- [x] 阶段 6：全量验证门禁（`cargo fmt/clippy/test`、Web 构建、`web-ui-verify` 截图验收与真实联网 `inspect scrape` 冒烟）
 
 ## 进展日志
 
@@ -49,3 +49,10 @@
   - 新增 `plugins/screenscraper/{plugin.toml,main.lua}`，覆盖 30 个合法复古平台 ID（核对 `mastersystem`、`pcengine` 等正式 ID）、`ss:`/`ss=` 直达、基于 `ctx.rom_file` CRC32 与文件大小的精确直达 + 标题搜索回退、原生多语言 `noms`/`synopsis`/`genres` 与分区媒体映射、必填/可选凭据与申请引导外链及 `test(ctx)`（零泄漏校验）。
   - 更新 `core/src/plugin/mod.rs` 内置 8 插件列表断言并补充 3 项 `MockTransport` 离线单测。
   - 验证：`cargo test --lib plugin::` 94 项通过、`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过。
+- **阶段 6 完成（全量门禁、UI 多模态验收与联网冒烟）**：
+  - 修正 `core/tests/http.rs` 中旧的 4 插件列表断言与下标 `[2]` 取 `steam` 断言（改为完整 8 插件列表与按 ID 查找）；`web/src/views/PluginDetailView.vue` 为 `help_url` 外链补充 `.plugin-help-link` 强调色与下划线。
+  - 重建 `web/node_modules` 后验证：`pnpm --dir web typecheck && pnpm --dir web build` 通过。
+  - `cargo fmt --manifest-path core/Cargo.toml --all -- --check`、`cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings` 通过；独立 `CARGO_TARGET_DIR` 下 `core` 集成测试 `tests/http.rs` 74 项（首次 73/74，修正断言后重跑通过）及 `plugin::` 94 项单测通过。
+  - `web-ui-verify`（Mock 模式，覆盖 `/console/plugins/igdb` 与 `/console/plugins/bangumi`，`dark,light` × `desktop,mobile`）两轮硬指标全为 `0`（`pageErrors: 0`、`consoleErrors: 0`、`failedRequests: 0`、`horizontalOverflows: 0`），经 `read_file` 看图核验通过。
+  - 真实联网冒烟（`arcadock.exe inspect scrape --online`）：`plugin_load_errors: []`（8 个内置插件全加载）；`bangumi` 精确匹配 `塞尔达传说 缩小帽`（ID `718`，`score: 1.0`）并返回 `巫师2：国王刺客` 等中文候选；`gog` 返回 `巫师2：国王刺客加强版` 等中文候选；`igdb` 与 `screenscraper` 未配置凭据时均在 `0 ms` 零请求返回清晰中文引导提示。
+  - 后续可观测优化：`gog` 在用英文关键词查询返回中文译名时可进一步补充 `slug`/英文原名作为候选 `aliases` 以提升跨语言自动匹配命中率。

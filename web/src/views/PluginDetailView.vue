@@ -305,7 +305,7 @@ async function runTest() {
             </label>
             <p v-if="field.description" class="muted small plugin-field-desc">{{ field.description }}</p>
             <p v-if="field.help_url?.startsWith('https://')" class="small plugin-field-desc">
-              <a :href="field.help_url" target="_blank" rel="noopener noreferrer">{{ field.help_label || '获取 API 凭据' }}</a>
+              <a class="plugin-help-link" :href="field.help_url" target="_blank" rel="noopener noreferrer">{{ field.help_label || '获取 API 凭据' }} ↗</a>
             </p>
           </div>
           <div class="actions">
@@ -408,6 +408,14 @@ async function runTest() {
 }
 .plugin-field-chip {
   margin-inline-start: 4px;
+}
+.plugin-help-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.plugin-help-link:hover {
+  opacity: 0.85;
 }
 .plugin-switch {
   display: inline-flex;

@@ -983,7 +983,16 @@ async fn scraper_settings_redact_credentials_and_survive_reload() {
             .iter()
             .map(|plugin| plugin["manifest"]["id"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["dlsite", "getchu", "steam", "vndb"]
+        [
+            "bangumi",
+            "dlsite",
+            "getchu",
+            "gog",
+            "igdb",
+            "screenscraper",
+            "steam",
+            "vndb",
+        ]
     );
     assert_eq!(initial["errors"], json!([]));
     assert_eq!(initial["network"]["request_timeout_secs"], 15);
@@ -1023,7 +1032,13 @@ async fn scraper_settings_redact_credentials_and_survive_reload() {
     }
     assert_not_found(send("PUT", "/api/v1/admin/plugins/missing", "{}").await).await;
     let reloaded = ok(send("POST", "/api/v1/admin/plugins/reload", "").await).await;
-    assert_eq!(settings(&reloaded["plugins"][2]), json!({"has_value":true}));
+    let steam = reloaded["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|plugin| plugin["manifest"]["id"] == "steam")
+        .unwrap();
+    assert_eq!(settings(steam), json!({"has_value":true}));
     assert_eq!(reloaded["errors"], json!([]));
     assert!(!reloaded.to_string().contains("private-steam-key"));
     let listing = ok(send("GET", ADMIN_PLUGINS, "").await).await;
