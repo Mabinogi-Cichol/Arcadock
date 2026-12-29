@@ -1,0 +1,24 @@
+api_version = 1
+id = "gog"
+name = "GOG"
+version = "1.0.0"
+description = "开箱免 Key 获取 GOG PC 游戏多语言元数据、简介、封面与截图画廊。"
+author = "Arcadock"
+capabilities = ["metadata", "artwork"]
+supported_platforms = ["pc"]
+external_id_key = "gog"
+id_patterns = [{ prefix = "gog", separators = [":", "="] }]
+allowed_hosts = ["catalog.gog.com", "api.gog.com", "images.gog-statics.com", "*.gog-statics.com"]
+
+[[settings]]
+key = "country_code"
+label = "商店区域"
+type = "select"
+default = "CN"
+options = [
+  { value = "CN", label = "中国区 (CN)" },
+  { value = "HK", label = "港区 (HK)" },
+  { value = "US", label = "美区 (US)" },
+  { value = "JP", label = "日区 (JP)" },
+  { value = "GB", label = "英区 (GB)" },
+]
