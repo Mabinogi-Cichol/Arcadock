@@ -1,192 +1,133 @@
-# 第一梯队多语言刮削源（ScreenScraper / GOG / Bangumi / IGDB）与插件 API 引导设计方案
+# 多语言免 Key 刮削源（Bangumi / GOG / Libretro / Switch / Hasheous）与插件 API 引导设计方案
 
-> 状态：待实现（设计评审中）
+> 状态：设计评审中（方案调整：移除需 Key 的 `igdb` / `screenscraper`，改接 3 个 100% 免 Key ROM 源）
 > 基线分支：`main`，功能分支：`feature/scraper-tier1-multilang`
 
 ## 1. 背景与目标
 
-Arcadock 现有内置刮削源为 `steam`、`vndb`、`dlsite`、`getchu`。结合已落地的多平台 ROM 托管能力与“优先支持多语言”的目标，本功能一次立项补完**第一梯队 4 个核心多语言刮削源**，并同步建设插件 API 凭据配置与获取引导能力：
+本分支在前期已完成阶段 0 ~ 阶段 6（宿主通用能力、`bangumi`、`gog`、`igdb`、`screenscraper`）。结合用户最新确认——**希望全部内置源开箱免 Key 可用，不强制要求用户申请 API 凭据**——本轮在当前未合并分支上调整方案：
 
-1. **Bangumi 内置刮削插件（`bangumi`）**：免 Key 开箱即用（可选填 Access Token 解锁 NSFW/R18 条目），全平台覆盖（PC + 主机/掌机 ROM），提供高质量简体中文译名、简介与社区标签。
-2. **GOG 内置刮削插件（`gog`）**：免 API Key，聚焦 PC 免安装 / DRM-Free / 老 PC 游戏，支持多 `locale` 原生标题、简介、标签与官方封面/截图画廊。
-3. **IGDB 内置刮削插件（`igdb`）**：行业最全结构化全平台游戏总库，支持 Twitch OAuth2 自动换 Token、多语言本地化标题/分区封面与全平台映射，适合作为跨平台兜底骨架。
-4. **ScreenScraper 内置刮削插件（`screenscraper`）**：复古主机/掌机/街机 ROM 首选主力，原生多语言标题/简介/分区封面，支持卡带类单文件 ROM 哈希（CRC32 + 文件大小）精确直达。
-5. **插件 API 配置项与获取引导（通用宿主 + Web 端）**：扩展 `plugin.toml` 的 `[[settings]]` Schema，在插件详情页清晰展示必填/可选徽标、未配置提醒与官方申请链接引导，并配合「保存并测试连接」闭环验证。
+1. **保留已完成的通用能力与免 Key 源**：
+   - 阶段 1 的通用宿主与插件页 API 引导能力（`required`/`help_url`/`help_label`、`arcadock.cache`、`PluginContext.rom_file` CRC32）全部保留（仅移除 `outbound.rs` 中不再使用的 `api.screenscraper.fr` 专属限流）；
+   - 阶段 2 `bangumi`（免 Key + 可选 `access_token`）与阶段 3 `gog`（免 Key）全部保留。
+2. **移除 2 个强制要求 API Key 的源**：
+   - 移除 `plugins/igdb/` 与 `plugins/screenscraper/` 及对应离线单测，实现 **全部内置刮削源 0 个强制要求 API Key**。
+3. **新增 3 个 100% 免 Key 的 ROM 刮削源（均经阶段 0/调整前实时接口探测与 4 MiB 宿主限制核实）**：
+   - **`libretro`**（Libretro Thumbnails）：免 Key、无限流，覆盖全复古主机/掌机/街机盒装封面与实机截图；
+   - **`nintendo-switch`**（Switch 官方目录与 TitleDB）：免 Key，组合港台繁中官方目录、国行简中 TitleDB 与日区官方实时搜索 API，支持原生简繁日多语言与 TitleID 直达；
+   - **`hasheous`**（Hasheous ROM 哈希精确识别源）：免 Key，复用 `ctx.rom_file.crc32` 或 `crc:` 直达，补齐复古 ROM 哈希精确识别、简介与封面。
 
 ## 2. 范围边界与 Non-Goals
 
-- **不改变既有默认刮削源列表**：维持默认行为稳定，由管理员在控制台按游戏库显式勾选启用与排序。
-- **不破坏现有插件契约**：`plugin.toml` 与 `PluginContext` 新增字段均为可选且向后兼容（`api_version` 保持 `1`），现有 `steam`、`vndb`、`dlsite`、`getchu` 插件无需改动即可继续运行。
-- **不改 SQLite 表结构**：继续沿用现有 `plugin_settings` 持久化与 `<data_dir>/meta/` 存储结构；ROM 文件指纹在刮削阶段按需计算，不改动扫描器与数据库 Schema。
+- **全部内置源零强制 Key**：移除后内置 9 个插件（`bangumi`、`dlsite`、`getchu`、`gog`、`hasheous`、`libretro`、`nintendo-switch`、`steam`、`vndb`）全部可开箱使用（仅 `steam`、`bangumi` 保留可选增强凭据）。
+- **不改变既有默认刮削源列表**：由管理员在控制台按游戏库显式勾选启用与排序。
+- **不改宿主 4 MiB HTTP 响应上限与 32 MiB Lua 内存上限**：所有新增免 Key 源均严格筛选在宿主限制内的轻量接口。
+- **不改 SQLite 表结构**：沿用既有 `plugin_settings` 与 `<data_dir>/meta/` 存储结构。
 - **Non-Goals**：
-  - 本期不拆分独立 `SteamGridDB` 插件，也不接入第二/第三梯队数据源（`Switch TitleDB`、`Epic Games Store`、`TheGamesDB`、`MobyGames` 等另行立项）；
-  - 不在宿主中实现 OAuth2 交互式浏览器登录授权流或代办第三方账号注册；
-  - 不引入全局多语言翻译引擎或第三方机翻服务。
+  - 不接入需要 Client API Key 的 Hasheous `/api/v1/MetadataProxy/IGDB/*` 端点（实测返回 `401 Unauthorized`）；
+  - 不直接拉取 `blawar/titledb` 57.5 MB 的 `HK.zh.json`（超出宿主 4 MiB 响应与 Lua 内存限制）；
+  - 不抓取 `tinfoil.media`（实测为 SPA 空壳页）。
 
 ## 3. Jellyfin 对照与刻意差异
 
 参照 [docs/positioning.md](../../positioning.md)「Jellyfin 功能对照参考」：
 
 - **对齐点**：
-  - **Dashboard > Plugins**：4 个新源通过内置插件自动发现机制出现在插件列表与独立详情页，配置项由 `plugin.toml` 的 `[[settings]]` 数据驱动渲染。
-  - **Library > Metadata / Image Providers**：保持按游戏库勾选与优先级排序，支持多源互补编排（例如 PC 库 `Steam → GOG → Bangumi → IGDB`，ROM 库 `ScreenScraper → Bangumi → IGDB`）。
+  - **Dashboard > Plugins**：所有免 Key 新源通过内置插件自动发现机制呈现，配置项由 `plugin.toml` 的 `[[settings]]` 数据驱动渲染。
+  - **Library > Metadata / Image Providers**：按游戏库勾选与优先级排序，支持多源互补编排（例如复古 ROM 库：`Hasheous` → `Bangumi` → `Libretro`，Switch 库：`Switch 官方目录与 TitleDB` → `Bangumi`）。
   - **Item > Identify / Refresh Metadata**：复用统一匹配引擎、`FillMissing` / `ReplaceAll` 语义及手动识别抽屉。
 - **刻意差异与理由**：
-  - Jellyfin 插件说明多为自由文本，缺乏结构化的必填标识与申请引导链接；Arcadock 在 `PluginSettingSchema` 上增加 `required`、`help_url`、`help_label`，在插件详情页提供未配置警示、安全外链与测试连接闭环。
-  - 针对 ScreenScraper 严格限流与 IGDB 的 OAuth2 Token 复用需求，宿主提供最小化的按域名保守限流与进程内 TTL 缓存（`arcadock.cache`）。
-  - 针对 ROM 哈希精确匹配场景，仅在刮削阶段对 ≤ 64 MiB 的单文件 ROM 按需计算 `crc32`，避免全库扫描拖慢或侵入数据库。
-  - 视觉延续 Fluent Design 2，保持单二进制轻量交付。
+  - 保留通用 `required` / `help_url` / `help_label` API 引导能力，便于 `steam`/`bangumi` 的可选增强凭据及未来第三方外置插件复用。
+  - 针对 ROM 哈希精确识别，仅在刮削阶段对 ≤ 64 MiB 单文件 ROM 按需计算 `crc32` 传入 `PluginContext.rom_file`，零侵入扫描器与数据库。
 
 ## 4. 详细技术方案
 
-### 4.1 插件 API 配置项与获取引导（通用宿主 + Web 端）
+### 4.1 移除 `igdb` 与 `screenscraper`（清理强制 Key 源）
 
-**涉及文件**：`core/src/plugin/manifest.rs`、`web/src/api/plugins.ts`、`web/src/views/PluginDetailView.vue`。
+- 删除 `plugins/igdb/{plugin.toml,main.lua}` 与 `plugins/screenscraper/{plugin.toml,main.lua}`。
+- 清理 `core/src/plugin/outbound.rs` 中针对 `api.screenscraper.fr` 的专属限流分支与对应单测，保留通用 `OutboundLimits` 逻辑不变。
+- 更新 `core/src/plugin/mod.rs` 与 `core/tests/http.rs` 中的内置插件列表断言及对应单测。
 
-1. **Manifest Schema 扩展（向后兼容）**：
-   - 在 `PluginSettingSchema` 新增三个可选字段：
-     - `required: bool`（默认 `false`）；
-     - `help_url: Option<String>`（在 `PluginManifest::parse` 中严格校验必须为合法的 `https://` URL，拒绝 `http://`、`javascript:` 等不安全协议）；
-     - `help_label: Option<String>`（外链文案，缺省时前端使用默认文案）。
-2. **Web 插件详情页渲染（`PluginDetailView.vue`）**：
-   - `web/src/api/plugins.ts` 的 `PluginSettingSchema` 同步新增 `required?: boolean`、`help_url?: string | null`、`help_label?: string | null`。
-   - 对配置项展示「必填」/「可选」徽标。
-   - 当存在未填写的必填 `string` 或 `secret` 配置项时，展示醒目的配置引导提示，说明填写完成后可点击「保存并测试连接」验证。
-   - 当配置项存在 `help_url` 时，在说明区渲染安全新标签页外链（`target="_blank" rel="noopener noreferrer"`），配合 `description` 中的分步申请说明引导用户获取凭据。
+### 4.2 Libretro Thumbnails 免 Key 复古 ROM 插件（`plugins/libretro/`）
 
-### 4.2 面向第一梯队源的最小通用宿主能力
+1. **Manifest（`plugins/libretro/plugin.toml`）**：
+   - `api_version = 1`、`id = "libretro"`、`name = "Libretro Thumbnails"`；
+   - `capabilities = ["metadata", "artwork"]`、`external_id_key = "libretro"`；
+   - `allowed_hosts = ["thumbnails.libretro.com"]`；
+   - `supported_platforms`：覆盖内置复古主机/掌机/街机平台（映射到 Libretro 官方系统目录名，如 `gba` → `"Nintendo - Game Boy Advance"`、`nes` → `"Nintendo - Nintendo Entertainment System"`、`snes` → `"Nintendo - Super Nintendo Entertainment System"`、`psx` → `"Sony - PlayStation"` 等，施工时逐一核对 `core/src/catalog/platform.rs` 正式平台 ID）。
+   - 配置项：可选区域偏好 `region_priority`（默认随库语言自动选择）。
+2. **核心实现（实测约束）**：
+   - 实测 `https://thumbnails.libretro.com/Nintendo%20-%20Game%20Boy%20Advance/Named_Boxarts/` 返回 HTTP `200`，HTML 索引约 `1.07 MB`（安全小于宿主 `4 MiB` 限制）。
+   - `M.search(ctx, query)`：根据 `ctx.platform` 定位系统目录，拉取 `Named_Boxarts/` 目录索引 HTML，解析 `<a href="*.png">`，执行关键词匹配并按语言偏好区域排序（如中文库优先 `(China)` / `(Taiwan)` / `(Hong Kong)` / `(Japan)` / `(USA)` / `(World)` / `(Europe)`）；返回最多 10 条候选（`id` 为 `系统名/文件名不含.png` 或完整文件名，`thumb_url` 指向对应 `Named_Boxarts` PNG）。
+   - `M.fetch(ctx, req)`：按 `req.want_artwork` 与 `req.slots` 映射：
+     - `cover_p` → `Named_Boxarts/<name>.png`
+     - `screenshots` → `Named_Snaps/<name>.png`、`Named_Titles/<name>.png`
+     - 并返回清洗后的规范化 `title`（剥离尾部区域括号块）。
+   - `M.test(ctx)`：对默认系统 `Named_Boxarts/` 发起轻量化检查验证连通性。
 
-**涉及文件**：`core/src/plugin/runtime.rs`、`core/src/plugin/http.rs`、`core/src/plugin/registry.rs`、`core/src/plugin/outbound.rs`、`core/src/plugin/scrape.rs`。
+### 4.3 Switch 官方目录与 TitleDB 免 Key 插件（`plugins/nintendo-switch/`）
 
-1. **进程内插件临时缓存（`arcadock.cache`）**：
-   - 提供按插件 ID 隔离的轻量进程内存 TTL 缓存：`arcadock.cache.get(key)`、`arcadock.cache.set(key, value, ttl_secs)`（可选 `delete(key)`）。
-   - 不落盘、限制单插件条目数与值大小上限，主要用于 IGDB 缓存 Twitch OAuth2 Bearer Token，避免批量刮削重复换取 Token 触发限流。
-2. **按域名保守限流（`outbound.rs`）**：
-   - 在 `OutboundLimits::for_url` 中为 `api.screenscraper.fr` 配置保守限流（如 `1 req/s`、`in_flight = 1`），防止免费账号并发超限返回 `429`/`430`。
-   - IGDB 沿用既有默认 `4 req/s`，与官方限额一致。
-3. **ROM 文件指纹提示（`PluginContext.rom_file`，按需计算）**：
-   - 在 `PluginContext` 新增可选字段 `rom_file: Option<RomFileHint>`（包含 `file_name`、`file_size`、`crc32`）。
-   - 仅当目标游戏为单文件 ROM（非目录/非多碟聚合）且文件大小不超过阈值（默认 ≤ `64 MiB`）时，在刮削调用前按需流式计算 `crc32` 传入；超过阈值的光盘镜像（如 PS2/Switch 等）跳过哈希，自动走名称 + 平台搜索。
-   - 不改动扫描器与 SQLite 表结构，保持实现克制。
+1. **Manifest（`plugins/nintendo-switch/plugin.toml`）**：
+   - `api_version = 1`、`id = "nintendo-switch"`、`name = "Switch (eShop / TitleDB)"`；
+   - `capabilities = ["metadata", "artwork"]`、`supported_platforms = ["switch"]`；
+   - `external_id_key = "nintendo_switch"`；
+   - `id_patterns = [{ prefix = "nsuid", separators = [":", "="] }]`；
+   - `allowed_hosts = ["www.nintendo.com", "raw.githubusercontent.com", "search.nintendo.jp", "img-eshop.cdn.nintendo.net", "assets.nintendo.com"]`（阶段 9 施工前核实港台目录图片域名并最终收敛）。
+2. **多源轻量组合（实测结论）**：
+   - `https://www.nintendo.com/hk/data/json/switch_software.json`（HTTP `200`，约 `521 KB`，港台繁中官方软件目录）；
+   - `https://raw.githubusercontent.com/blawar/titledb/master/CN.zh.json`（HTTP `200`，约 `264 KB`，国行简中 TitleDB，含 16 位 TitleID 精确直达、简介、图标、Banner 与截图）；
+   - `https://search.nintendo.jp/nintendo_soft/search.json?q=...&limit=10&opt_hard=1_HAC`（HTTP `200`，日区官方实时搜索 API，实测返回 `id`、`title`、`maker`、`pdate`、`genre`、`text` 完整简介、`iurl` 封面哈希 `https://img-eshop.cdn.nintendo.net/i/{iurl}.jpg`）。
+   - 配合 `arcadock.cache` 避免单次批量刮削重复拉取 HK/CN 静态 JSON（受 16 KiB 单值限制，仅按需缓存命中摘要或直接依赖轻量请求）。
+3. **多语言策略**：
+   - 中文库（`zh-Hans` / `zh-Hant`）优先匹配国行简中 `CN.zh.json` 与港台繁中 `switch_software.json`，未命中时回退日区 `search.nintendo.jp` 实时搜索；日文库优先 `search.nintendo.jp`。
+   - 支持 `nsuid:<id>` / `nsuid=<id>` 或 16 位 TitleID 精确直达。
+   - `M.test(ctx)`：探测日区搜索 API（`limit=1`）连通性。
 
-### 4.3 Bangumi 内置刮削插件
+### 4.4 Hasheous 免 Key ROM 哈希精确识别插件（`plugins/hasheous/`）
 
-**新增文件**：`plugins/bangumi/plugin.toml`、`plugins/bangumi/main.lua`。
-
-1. **Manifest（`plugins/bangumi/plugin.toml`）**：
-   - `api_version = 1`、`id = "bangumi"`、`name = "Bangumi"`、`external_id_key = "bangumi"`；
-   - `capabilities = ["metadata", "artwork"]`；
-   - `supported_platforms = []`（全平台 PC + 主机/掌机 ROM）；
-   - `id_patterns = [{ prefix = "bgm", separators = [":", "="] }]`；
-   - `allowed_hosts = ["api.bgm.tv", "lain.bgm.tv"]`。
-2. **多语言策略**：
-   - 调用 Bangumi OpenAPI v0（`POST /v0/search/subjects` 限定 `filter.type = [4]` 游戏分类，`GET /v0/subjects/{id}`），携带规范 `User-Agent`。
-   - 中文库优先 `name_cn`（回退 `name`）；日文库优先 `name`；始终保留 `original_title`。
-   - 解析 `summary`、`date` → `release_date`、`meta_tags`/`tags` → `tags`、`infobox`（开发商/发行商/别名）及 `images.large`/`common` → `cover_p`。
-3. **配置与引导**：
-   - 基础查询**免 Key 开箱即用**。
-   - `access_token`（`secret`, `required = false`, `help_url = "https://next.bgm.tv/demo/access-token"`, `help_label = "前往 Bangumi 生成访问令牌"`）解锁 NSFW/R18 条目。
-   - `include_nsfw`（`boolean`, 默认 `false`）。
-   - 实现 `test(ctx)` 验证基础连通性，若已填 `access_token` 则同步验证令牌有效性。
-
-### 4.4 GOG 内置刮削插件
-
-**新增文件**：`plugins/gog/plugin.toml`、`plugins/gog/main.lua`。
-
-1. **Manifest（`plugins/gog/plugin.toml`）**：
-   - `api_version = 1`、`id = "gog"`、`name = "GOG"`、`external_id_key = "gog"`；
-   - `capabilities = ["metadata", "artwork"]`；
-   - `supported_platforms = ["pc"]`；
-   - `id_patterns = [{ prefix = "gog", separators = [":", "="] }]`；
-   - `allowed_hosts` 在阶段 0 实测收敛（候选：`catalog.gog.com`、`api.gog.com`、`*.gog-statics.com`）。
-2. **多语言策略**：
-   - **免 API Key**；通过公开 Catalog 搜索与 Product 详情接口按 `ctx.language`（映射 `zh-Hans`/`zh-Hant`/`ja-JP`/`en-US` 等）请求原生多语言标题、HTML 清洗后简介、开发商/发行商、发售日与标签；缺失字段按 `ctx.fallback_language` 回退。
-   - 图片映射：`coverVertical` → `cover_p`、`coverHorizontal` → `cover_wide`、`backgroundImage` → `hero`、`logo` → `logo`、`screenshots` → `screenshots`（复用现有独立截图画廊）。
-3. **配置项与探活**：
-   - `country_code`（`select`, 默认 `CN`, 选项 `CN`/`HK`/`US`/`JP`/`GB`）与 `test(ctx)` 连通性检查。
-
-### 4.5 IGDB 内置刮削插件
-
-**新增文件**：`plugins/igdb/plugin.toml`、`plugins/igdb/main.lua`。
-
-1. **Manifest（`plugins/igdb/plugin.toml`）**：
-   - `api_version = 1`、`id = "igdb"`、`name = "IGDB"`、`external_id_key = "igdb"`；
-   - `capabilities = ["metadata", "artwork"]`；
-   - `supported_platforms = []`（全平台覆盖 PC 与 32 个内置主机/掌机平台映射）；
-   - `id_patterns = [{ prefix = "igdb", separators = [":", "="] }]`；
-   - `allowed_hosts = ["id.twitch.tv", "api.igdb.com", "images.igdb.com"]`。
-2. **认证与多语言策略**：
-   - 使用 `client_id` + `client_secret` 通过 `POST https://id.twitch.tv/oauth2/token`（`grant_type=client_credentials`）自动换取 Bearer Token，并写入 `arcadock.cache` 缓存复用。
-   - 通过 Apicalypse 查询 `games`、`game_localizations`（优先匹配库语言对应地区如中国/台湾/香港/日本/全球的本地化标题与本地化封面）、`alternative_names`（提取多语言别名供搜索匹配与 `original_title`）、`involved_companies`（区分 developer/publisher）、`genres`/`themes`、`cover`/`artworks`/`screenshots`（`t_cover_big` / `t_1080p` / `t_screenshot_big`）。
-   - 在说明中明确标注简介（`summary`）以英文为主，推荐与 Bangumi / GOG 编排互补。
-3. **配置与引导**：
-   - `client_id`（`string`, `required = true`, `help_url = "https://dev.twitch.tv/console/apps"`, `help_label = "前往 Twitch 开发者控制台创建应用"`）。
-   - `client_secret`（`secret`, `required = true`）。
-   - 在描述中附带分步申请说明；实现 `test(ctx)` 校验凭据有效性（未配置时返回明确引导错误，不发无效请求）。
-
-### 4.6 ScreenScraper 内置刮削插件
-
-**新增文件**：`plugins/screenscraper/plugin.toml`、`plugins/screenscraper/main.lua`。
-
-1. **Manifest（`plugins/screenscraper/plugin.toml`）**：
-   - `api_version = 1`、`id = "screenscraper"`、`name = "ScreenScraper"`、`external_id_key = "screenscraper"`；
-   - `capabilities = ["metadata", "artwork"]`；
-   - `supported_platforms` 覆盖内置复古主机/掌机/街机平台（映射到 ScreenScraper `systemeid`）；
-   - `id_patterns = [{ prefix = "ss", separators = [":", "="] }]`；
-   - `allowed_hosts = ["api.screenscraper.fr", "neoclone.screenscraper.fr", "media.screenscraper.fr"]`（阶段 0 实测收敛）。
-2. **匹配与多语言策略**：
-   - 存在 `ctx.rom_file`（CRC32 + 文件大小）时优先调用 `jeuInfos.php` 哈希精确直达；否则（或未命中时）调用 `jeuRecherche.php` 按标题 + `systemeid` 搜索。
-   - **原生多语言**：按库语言优先级回退提取标题（`noms`）、简介（`synopsis`，支持 `zh`/`ja`/`en` 等）、分类（`genres`）、开发商/发行商、发售日。
-   - 分区媒体映射：`box-2D` → `cover_p`、`fanart` → `hero`、`wheel`/`wheel-hd` → `logo`、`ss`/`sstitle` → `screenshots`。
-3. **配置与引导**：
-   - 提供 `dev_id`（`string`, `required = true`）、`dev_password`（`secret`, `required = true`）、`user_id`（`string`, `required = false`）、`user_password`（`secret`, `required = false`）配置项（具体必填边界在阶段 0 实测确认）。
-   - 附带 `https://www.screenscraper.fr/membreinscription.php` 注册与开发者凭据申请引导外链及说明。
-   - 实现 `test(ctx)` 凭据/配额校验（未填必填凭据时返回清晰引导错误，不发无效请求）。
+1. **Manifest（`plugins/hasheous/plugin.toml`）**：
+   - `api_version = 1`、`id = "hasheous"`、`name = "Hasheous"`；
+   - `capabilities = ["metadata", "artwork"]`、`external_id_key = "hasheous"`；
+   - `id_patterns = [{ prefix = "crc", separators = [":", "="] }]`；
+   - `allowed_hosts = ["hasheous.org"]`；
+   - `supported_platforms`：复古单文件 ROM 平台（排除 `pc`）。
+2. **核心实现（实测结论）**：
+   - 实测 `GET /api/v1/Lookup/ByHash/crc/D445F698?returnAllSources=true` **完全免 Key 返回 HTTP `200`**，包含 `id`、`name`、`publisher`、`platform`、`attributes`（含 `AIDescription` 游戏简介、`Logo` 图片 ID `518097...` 对应 `/api/v1/images/<id>`）；而 `/api/v1/MetadataProxy/IGDB/*` 需 Key（401），明确不使用。
+   - `M.search(ctx, query)`：
+     - 优先使用 `crc:<8位hex>` / `crc=<8位hex>` 或 `ctx.rom_file.crc32` 调用 `GET https://hasheous.org/api/v1/Lookup/ByHash/crc/{crc}?returnAllSources=true`；
+     - 命中即返回 `{ id = crc, title = data.name, thumb_url = logo_url, confidence = 1 }`；
+     - 无 `crc32` 时平滑返回空列表 `{}`（不报错、不发无效请求）。
+   - `M.fetch(ctx, req)`：按 CRC32 查询并返回 `name`、`summary`（`attributes` 中 `AIDescription`）、`publishers` 及 `cover_p`（`Logo` 图片 URL）。
+   - `M.test(ctx)`：调用 `GET https://hasheous.org/api/v1/Healthcheck` 校验连通性。
 
 ## 5. 分阶段实施计划
 
-- **阶段 0：四大源实时接口与 CDN 探测、认证/多语言字段核实与脱敏夹具留存**
-  - **范围**：联网实测 Bangumi、GOG、IGDB、ScreenScraper 接口文档/公开端点与 CDN 域名、认证字段边界与限流响应。
-  - **产出**：确认最终 `allowed_hosts`、多语言参数与脱敏夹具，记录结论至 `progress.md`。
-  - **验证标准**：4 个源的请求路径、响应结构与必填凭据边界均已核实。
+> 阶段 0 ~ 阶段 6 已完成并提交；以下延续编号执行方案调整与免 Key 新源落地：
 
-- **阶段 1：宿主与插件页通用能力补强**
-  - **范围**：`core/src/plugin/{manifest,runtime,http,registry,outbound,scrape}.rs`、`web/src/api/plugins.ts`、`web/src/views/PluginDetailView.vue`。
-  - **核心改动**：Manifest 引导字段与 `https://` 校验；`arcadock.cache` 内存 TTL 缓存；`api.screenscraper.fr` 保守限流；按需计算的 `PluginContext.rom_file` 指纹提示；Web 插件详情页必填/可选徽标、未配置提示与安全外链渲染。
-  - **验证标准**：对应 Rust 单测（Manifest URL 校验、TTL 缓存、限流策略、ROM 指纹阈值）与 `web/` 类型检查通过。
+- **阶段 7：移除 `igdb` 与 `screenscraper`（含清理 `outbound.rs` 专属限流与更新测试断言）**
+  - **范围**：删除 `plugins/igdb/`、`plugins/screenscraper/`；修改 `core/src/plugin/{outbound,mod}.rs`、`core/tests/http.rs`。
+  - **验证标准**：`cargo test --manifest-path core/Cargo.toml --lib plugin::`、`cargo test --test http scraper_settings_redact_credentials_and_survive_reload` 通过。
 
-- **阶段 2：Bangumi 内置刮削插件实现与离线单测**
-  - **范围**：`plugins/bangumi/{plugin.toml,main.lua}` 及离线单测。
-  - **核心改动**：实现搜索、`bgm:`/`bgm=` ID 直达、多语言标题与 `infobox` 解析、可选 `access_token` 与 `test(ctx)`。
-  - **验证标准**：离线单测覆盖中文/日文优先、原名保留、NSFW 过滤、封面映射与无 Key/有 Key 探活。
+- **阶段 8：实现 `libretro` 免 Key 复古 ROM 刮削插件与离线单测**
+  - **范围**：新建 `plugins/libretro/{plugin.toml,main.lua}`；修改 `core/src/plugin/mod.rs`。
+  - **验证标准**：离线单测覆盖 HTML 索引解析、区域偏好排序、剥离括号标题及 `cover_p` / `screenshots` 映射。
 
-- **阶段 3：GOG 内置刮削插件实现与离线单测**
-  - **范围**：`plugins/gog/{plugin.toml,main.lua}` 及离线单测。
-  - **核心改动**：实现多 `locale` 搜索与详情、语言回退、HTML 清洗、`gog:`/`gog=` ID 直达、五槽及 `screenshots` 映射与 `test(ctx)`。
-  - **验证标准**：离线单测覆盖多语言回退、封面与截图画廊映射及错误状态处理。
+- **阶段 9：实现 `nintendo-switch` 免 Key 多语言 Switch 刮削插件与离线单测**
+  - **范围**：先实测确认港台目录 JSON 字段与图片域名，再新建 `plugins/nintendo-switch/{plugin.toml,main.lua}`；修改 `core/src/plugin/mod.rs`。
+  - **验证标准**：离线单测覆盖国行 `CN.zh.json`、港台 `switch_software.json`、日区 `search.nintendo.jp`、`nsuid:` 直达与封面/简介映射。
 
-- **阶段 4：IGDB 内置刮削插件实现与离线单测**
-  - **范围**：`plugins/igdb/{plugin.toml,main.lua}` 及离线单测。
-  - **核心改动**：实现 Twitch OAuth2 Token 换取与 `arcadock.cache` 缓存、Apicalypse 查询、`game_localizations` 与 `alternative_names` 多语言提取、全平台映射与未配置凭据引导。
-  - **验证标准**：离线单测覆盖 Token 缓存复用、本地化标题/封面优先、别名提取与未填凭据引导报错。
+- **阶段 10：实现 `hasheous` 免 Key ROM 哈希识别插件与离线单测**
+  - **范围**：新建 `plugins/hasheous/{plugin.toml,main.lua}`；修改 `core/src/plugin/mod.rs`（更新最终 9 个免 Key 内置插件断言）。
+  - **验证标准**：离线单测覆盖 `ctx.rom_file.crc32` 精确直达、`crc:` 查询、无 CRC 平滑返回空、`AIDescription`/`Logo` 映射及 `/api/v1/Healthcheck` 探活。
 
-- **阶段 5：ScreenScraper 内置刮削插件实现与离线单测 + 内置插件断言更新**
-  - **范围**：`plugins/screenscraper/{plugin.toml,main.lua}`、`core/src/plugin/mod.rs`。
-  - **核心改动**：实现 `rom_file` CRC32 哈希直达与名称搜索回退、平台 `systemeid` 映射、多语言 `noms`/`synopsis` 与分区媒体映射、凭据引导与 `test(ctx)`，更新 `core/src/plugin/mod.rs` 内置插件列表断言。
-  - **验证标准**：离线单测覆盖哈希直达、无哈希搜索、多语言回退、分区媒体映射与未填凭据引导报错。
-
-- **阶段 6：全量验证门禁与端到端闭环自验**
-  - **范围**：全仓库检查、Web UI 多模态截图验收与真实联网冒烟。
+- **阶段 11：全量验证门禁与真实联网冒烟归档**
+  - **范围**：全量 `cargo fmt`、`cargo clippy`、`cargo test`、更新 `progress.md` / `README.md` 与 Git 提交。
   - **验证标准**：
-    - `core/`：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全部通过；
-    - `web/`：TypeScript 类型检查与生产构建通过；
-    - **Web UI 验收**：按 `.agents/skills/web-ui-verify/SKILL.md` 核验插件详情页的必填/可选徽标、未配置引导提示、安全外链与免 Key 插件渲染；
-    - **端到端闭环自验**：对免 Key 的 Bangumi 与 GOG 执行真实联网 `inspect scrape` 冒烟；对 IGDB 与 ScreenScraper 验证未填凭据时的友好引导报错（若环境提供凭据则补充联网冒烟）。
+    - `core/`：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全绿；
+    - 真实联网 `arcadock.exe inspect scrape --online` 冒烟：确认 9 个内置插件零错误加载，`bangumi`、`gog`、`libretro`、`nintendo-switch`、`hasheous` 均可免 Key 正常探活与查询。
 
 ## 6. 验收标准
 
-1. **内置插件就绪**：控制台插件列表自动发现 `bangumi`、`gog`、`igdb`、`screenscraper` 四个新插件，既有 `steam`、`vndb`、`dlsite`、`getchu` 保持正常。
-2. **多语言能力达标**：Bangumi 支持中文译名/简介优先与原名保留；GOG 支持多 `locale` 请求与回退；IGDB 支持 `game_localizations`/`alternative_names` 多语言标题与分区封面；ScreenScraper 支持原生多语言 `noms`/`synopsis`/分区媒体。
-3. **API 配置与引导闭环**：需要 API 凭据的配置项清晰标注必填/可选，未填必填凭据时给出醒目引导提示，附带 `https://` 安全申请外链与「保存并测试连接」验证。
-4. **宿主能力克制且可靠**：`arcadock.cache` 有效复用 OAuth2 Token；`api.screenscraper.fr` 限流生效；ROM 文件仅在 ≤ 64 MiB 单文件时按需计算 CRC32。
-5. **验证门禁全绿**：`cargo fmt`、`cargo clippy`、`cargo test`、`web` 类型检查与构建、`web-ui-verify` 及冒烟验证全部通过并记入 `progress.md`。
+1. **零强制 API Key**：内置 9 个刮削插件（`bangumi`、`dlsite`、`getchu`、`gog`、`hasheous`、`libretro`、`nintendo-switch`、`steam`、`vndb`）无任何强制要求 API Key 的源，`igdb` 与 `screenscraper` 已彻底移除。
+2. **多语言与 ROM 覆盖**：`bangumi`（全平台中文）、`gog`（PC 多语言）、`nintendo-switch`（简繁日官方/TitleDB）、`libretro`（全复古封面/截图）、`hasheous`（CRC32 精确识别）均通过离线单测与联网冒烟。
+3. **验证门禁全绿**：`cargo fmt`、`cargo clippy`、`cargo test` 与真实联网冒烟全部通过并记录至 `progress.md`。

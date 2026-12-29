@@ -1,6 +1,6 @@
 # 第一梯队多语言刮削源（ScreenScraper / GOG / Bangumi / IGDB）与插件 API 引导施工记录
 
-> 状态：已完成
+> 状态：设计评审中（方案调整：移除需 Key 的 `igdb` / `screenscraper`，改接 3 个免 Key ROM 源）
 > 关联设计：[design.md](design.md)
 > 分支：`feature/scraper-tier1-multilang`
 
@@ -13,6 +13,11 @@
 - [x] 阶段 4：IGDB 内置刮削插件实现与离线单测
 - [x] 阶段 5：ScreenScraper 内置刮削插件实现与离线单测 + `core/src/plugin/mod.rs` 内置插件断言更新
 - [x] 阶段 6：全量验证门禁（`cargo fmt/clippy/test`、Web 构建、`web-ui-verify` 截图验收与真实联网 `inspect scrape` 冒烟）
+- [ ] 阶段 7：移除 `igdb` 与 `screenscraper`（含清理 `outbound.rs` 专属限流与更新测试断言）
+- [ ] 阶段 8：实现 `libretro` 免 Key 复古 ROM 刮削插件与离线单测
+- [ ] 阶段 9：实现 `nintendo-switch` 免 Key 多语言 Switch 刮削插件与离线单测
+- [ ] 阶段 10：实现 `hasheous` 免 Key ROM 哈希识别插件与离线单测
+- [ ] 阶段 11：全量验证门禁（`cargo fmt/clippy/test`、9 个免 Key 内置插件断言、真实联网 `inspect scrape` 冒烟与归档）
 
 ## 进展日志
 
@@ -56,3 +61,11 @@
   - `web-ui-verify`（Mock 模式，覆盖 `/console/plugins/igdb` 与 `/console/plugins/bangumi`，`dark,light` × `desktop,mobile`）两轮硬指标全为 `0`（`pageErrors: 0`、`consoleErrors: 0`、`failedRequests: 0`、`horizontalOverflows: 0`），经 `read_file` 看图核验通过。
   - 真实联网冒烟（`arcadock.exe inspect scrape --online`）：`plugin_load_errors: []`（8 个内置插件全加载）；`bangumi` 精确匹配 `塞尔达传说 缩小帽`（ID `718`，`score: 1.0`）并返回 `巫师2：国王刺客` 等中文候选；`gog` 返回 `巫师2：国王刺客加强版` 等中文候选；`igdb` 与 `screenscraper` 未配置凭据时均在 `0 ms` 零请求返回清晰中文引导提示。
   - 后续可观测优化：`gog` 在用英文关键词查询返回中文译名时可进一步补充 `slug`/英文原名作为候选 `aliases` 以提升跨语言自动匹配命中率。
+
+### 2026-12-30（方案调整评审）
+- 用户要求：删除 2 个需要 API Key 的源（`igdb`、`screenscraper`），并实现免 Key ROM 源插件（`Libretro Thumbnails`、`Switch TitleDB/官方目录`、`Hasheous`）。
+- 前置只读实测结论：
+  - **Libretro Thumbnails**：`thumbnails.libretro.com` 的 GBA `Named_Boxarts/` 索引返回 HTTP `200`（约 `1.07 MB`，小于 4 MiB 限制），可解析 HTML 索引按区域匹配并直接构造 PNG URL。
+  - **Switch 官方目录 / TitleDB**：`blawar/titledb` 的 `HK.zh.json` 高达 `57.5 MB`（超宿主 4 MiB 限制），`tinfoil.media` 为 SPA 空壳页；改用轻量实测可用的三大免 Key 端点：`www.nintendo.com/hk/data/json/switch_software.json`（`521 KB`）、`raw.githubusercontent.com/blawar/titledb/master/CN.zh.json`（`264 KB`）、`search.nintendo.jp/nintendo_soft/search.json`（官方实时搜索 API，含简介与 `img-eshop.cdn.nintendo.net` 封面）。
+  - **Hasheous**：`/api/v1/MetadataProxy/IGDB/*` 需 Key（`401`），`/api/v1/Lookup/ByHash/crc/{crc}?returnAllSources=true` 与 `/api/v1/Healthcheck` 完全免 Key（实测 `D445F698` 返回 HTTP `200`，含 `name`、`AIDescription` 与 `Logo` 图片 ID）。
+- 已完成 [design.md](design.md)、本进度文档与 [docs/features/README.md](../README.md) 更新；**本轮未修改任何业务代码**，等待用户确认后再开始阶段 7~11 施工。

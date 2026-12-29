@@ -25,6 +25,6 @@
 | Web 人机交互简便性与反直觉摩擦专项优化 | 已完成 | [design.md](web-ux-ergonomics/design.md) | [progress.md](web-ux-ergonomics/progress.md) |
 | 多平台游戏 ROM 托管（平台架构、多碟/多轨镜像聚合、Range 直传与刮削适配） | 已完成 | [design.md](multi-platform-rom-hosting/design.md) | [progress.md](multi-platform-rom-hosting/progress.md) |
 | 游戏详情页排版与信息架构优化（全宽图集、宽屏双栏与下载/入库入口收口） | 已完成 | [design.md](game-detail-layout-polish/design.md) | [progress.md](game-detail-layout-polish/progress.md) |
-| 第一梯队多语言刮削源（ScreenScraper / GOG / Bangumi / IGDB）与插件 API 引导 | 已完成 | [design.md](scraper-tier1-multilang/design.md) | [progress.md](scraper-tier1-multilang/progress.md) |
+| 多语言免 Key 刮削源（Bangumi / GOG / Libretro / Switch / Hasheous）与插件 API 引导 | 方案评审中 | [design.md](scraper-tier1-multilang/design.md) | [progress.md](scraper-tier1-multilang/progress.md) |
 
 功能目录位于 `docs/features/<feature-name>/`（kebab-case），至少包含 `design.md` 和 `progress.md`，额外的调研、修复计划及验收材料也放在所属功能目录内。新增功能时同步更新本索引，具体完成范围与验证证据以各功能的施工记录为准。
