@@ -1,0 +1,29 @@
+api_version = 1
+id = "igdb"
+name = "IGDB"
+version = "1.0.0"
+description = "全平台游戏数据库（PC + 主机/掌机 ROM），通过 Twitch OAuth2 鉴权，支持多语言本地化标题与封面；简介主要为英文，推荐与 Bangumi/GOG 编排互补。"
+author = "Arcadock"
+capabilities = ["metadata", "artwork"]
+supported_platforms = []
+external_id_key = "igdb"
+id_patterns = [{ prefix = "igdb", separators = [":", "="] }]
+allowed_hosts = ["id.twitch.tv", "api.igdb.com", "images.igdb.com"]
+
+[[settings]]
+key = "client_id"
+label = "Twitch Client ID"
+type = "string"
+default = ""
+required = true
+help_url = "https://dev.twitch.tv/console/apps"
+help_label = "前往 Twitch 开发者控制台创建应用"
+description = "必填。登录上方控制台并注册新应用（OAuth Redirect URL 可填 http://localhost，Category 选 Application Integration），创建后在管理页复制 Client ID 填入此处。"
+
+[[settings]]
+key = "client_secret"
+label = "Twitch Client Secret"
+type = "secret"
+default = ""
+required = true
+description = "必填。在同一应用管理页点击「New Secret」生成 Client Secret 并填入；插件会自动通过 OAuth2 换取并缓存临时 Access Token。"

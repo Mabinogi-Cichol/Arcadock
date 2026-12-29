@@ -1136,7 +1136,7 @@ mod tests {
                 .iter()
                 .map(|plugin| plugin.manifest.id.as_str())
                 .collect::<Vec<_>>(),
-            ["bangumi", "dlsite", "getchu", "gog", "steam", "vndb"]
+            ["bangumi", "dlsite", "getchu", "gog", "igdb", "steam", "vndb"]
         );
         assert!(builtin
             .iter()
@@ -1673,6 +1673,194 @@ mod tests {
         let status = runtime.call_test(&ctx).await.unwrap();
         assert!(!status.ok);
         assert_eq!(status.message, "GOG Catalog HTTP 503");
+    }
+
+    #[tokio::test]
+    async fn igdb_test_requires_both_credentials_without_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ScraperManager::load(dir.path().into(), manager_catalog())
+            .await
+            .unwrap();
+        let registry = manager.registry();
+        let (mut runtime, mut ctx) = manager
+            .invocation(
+                &registry,
+                registry.plugin("igdb").unwrap(),
+                &ScraperConfig::default(),
+                BTreeMap::new(),
+                true,
+            )
+            .unwrap();
+        runtime.http.mock = Some(|_, _, _| panic!("unexpected IGDB HTTP request"));
+        for (client_id, client_secret) in [("", ""), ("  ", "fixture"), ("fixture", " \t")] {
+            ctx.settings.insert("client_id".into(), json!(client_id));
+            ctx.settings
+                .insert("client_secret".into(), json!(client_secret));
+            let status = runtime.call_test(&ctx).await.unwrap();
+            assert!(!status.ok);
+            assert_eq!(
+                status.message,
+                "未配置 Twitch Client ID 或 Client Secret，请填写后重试。"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn igdb_reuses_oauth_token_and_maps_localized_games() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static TOKEN_CALLS: AtomicUsize = AtomicUsize::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ScraperManager::load(dir.path().into(), manager_catalog())
+            .await
+            .unwrap();
+        let registry = manager.registry();
+        let (mut runtime, mut ctx) = manager
+            .invocation(
+                &registry,
+                registry.plugin("igdb").unwrap(),
+                &ScraperConfig::default(),
+                BTreeMap::new(),
+                true,
+            )
+            .unwrap();
+        runtime.http.mock = Some(|method, url, options| {
+            assert_eq!(method, "POST");
+            let body = options.body.as_deref().unwrap();
+            match url {
+                "https://id.twitch.tv/oauth2/token" => {
+                    TOKEN_CALLS.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(
+                        options.headers["Content-Type"],
+                        "application/x-www-form-urlencoded"
+                    );
+                    assert!(options.query.is_empty());
+                    let params: BTreeMap<_, _> =
+                        url::form_urlencoded::parse(body.as_bytes()).collect();
+                    assert_eq!(params["client_id"], "fixture-app");
+                    assert_eq!(params["grant_type"], "client_credentials");
+                    if params["client_secret"] == "rejected-secret" {
+                        return Ok(HttpResponse {
+                            status: 401,
+                            ..response(json!({"message": "rejected-secret fixture-token"}))
+                        });
+                    }
+                    assert_eq!(params["client_secret"], "fixture&secret");
+                    Ok(response(
+                        json!({"access_token": "fixture-token", "expires_in": 3600}),
+                    ))
+                }
+                "https://api.igdb.com/v4/games" => {
+                    assert_eq!(options.headers["Client-ID"], "fixture-app");
+                    assert_eq!(options.headers["Authorization"], "Bearer fixture-token");
+                    assert_eq!(options.headers["Content-Type"], "text/plain");
+                    if body == "fields id; limit 1;" {
+                        return Ok(response(json!([{"id": 42}])));
+                    }
+                    assert!(body.contains("game_localizations.cover.image_id"));
+                    if body.ends_with("limit 1;") {
+                        assert!(body.ends_with("where id = 42; limit 1;"));
+                        assert!(body.contains("artworks.image_id, screenshots.image_id"));
+                    } else if body.contains("search ") {
+                        assert!(body.ends_with(
+                            r#"search "Game \"42\" \\ test"; where platforms = (64); limit 10;"#
+                        ));
+                    } else {
+                        assert!(body.ends_with("where id = 42; limit 10;"));
+                    }
+                    Ok(response(json!([{
+                        "id": 42, "name": "Original", "storyline": "Story",
+                        "first_release_date": 951868799,
+                        "cover": {"image_id": "main"},
+                        "alternative_names": [{"name": "Alias"}, {"name": "Original"}, {"name": "Alias"}],
+                        "game_localizations": [
+                            {"region": 7, "name": "亞洲標題", "cover": {"image_id": "asia"}},
+                            {"region": 6, "name": "简体中文标题", "cover": {"image_id": "cn"}}
+                        ],
+                        "involved_companies": [
+                            {"company": {"name": "Studio"}, "developer": true, "publisher": false},
+                            {"company": {"name": "Label"}, "developer": false, "publisher": true},
+                            {"company": {"name": "Studio"}, "developer": true}
+                        ],
+                        "genres": [{"name": "Adventure"}],
+                        "themes": [{"name": "Adventure"}, {"name": "Mystery"}],
+                        "artworks": [{"image_id": "hero"}],
+                        "screenshots": (0..18).map(|i| json!({"image_id": format!("shot{i}")})).collect::<Vec<_>>()
+                    }])))
+                }
+                _ => panic!("unexpected IGDB endpoint"),
+            }
+        });
+        ctx.language = "zh-Hans".into();
+        ctx.platform = Some("mastersystem".into());
+        ctx.settings
+            .insert("client_id".into(), json!(" fixture-app "));
+        ctx.settings
+            .insert("client_secret".into(), json!(" fixture&secret "));
+
+        let results = runtime
+            .call_search(&ctx, r#"Game "42" \ test"#)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        let game = &results[0];
+        let images = "https://images.igdb.com/igdb/image/upload";
+        let cover = format!("{images}/t_cover_big/cn.jpg");
+        assert_eq!(game.id, "42");
+        assert_eq!(game.title, "简体中文标题");
+        assert_eq!(game.aliases, ["Original", "Alias"]);
+        assert_eq!(game.year.as_deref(), Some("2000"));
+        assert_eq!(game.thumb_url.as_deref(), Some(cover.as_str()));
+
+        let mut request = all_artwork(&game.id);
+        request.slots.push("screenshots".into());
+        let payload = runtime.call_fetch(&ctx, &request).await.unwrap();
+        assert_eq!(TOKEN_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(payload.external_id, "42");
+        assert_eq!(payload.metadata.title.as_deref(), Some("简体中文标题"));
+        assert_eq!(
+            payload.metadata.details.original_title.as_deref(),
+            Some("Original")
+        );
+        assert_eq!(
+            payload.metadata.details.release_date.as_deref(),
+            Some("2000-02-29")
+        );
+        assert_eq!(payload.metadata.summary.as_deref(), Some("Story"));
+        assert_eq!(payload.metadata.details.developers, ["Studio"]);
+        assert_eq!(payload.metadata.details.publishers, ["Label"]);
+        assert_eq!(payload.metadata.tags, ["Adventure", "Mystery"]);
+        assert_eq!(payload.assets.len(), 3);
+        assert_eq!(urls(&payload, "cover_p"), [cover]);
+        assert_eq!(
+            urls(&payload, "hero"),
+            [format!("{images}/t_1080p/hero.jpg")]
+        );
+        assert_eq!(
+            urls(&payload, "screenshots"),
+            (0..16)
+                .map(|i| format!("{images}/t_screenshot_big/shot{i}.jpg"))
+                .collect::<Vec<_>>()
+        );
+
+        ctx.language = "zh-Hant".into();
+        for query in ["igdb:42", "igdb=42", "Game"] {
+            if query == "Game" {
+                ctx.external_ids.insert("igdb".into(), game.id.clone());
+            }
+            let direct = runtime.call_search(&ctx, query).await.unwrap();
+            assert_eq!(direct[0].title, "亞洲標題");
+            assert_eq!(direct[0].confidence, Some(1.0));
+        }
+
+        let status = runtime.call_test(&ctx).await.unwrap();
+        assert!(status.ok);
+        assert_eq!(status.message, "IGDB 连接与 Twitch 凭据校验正常");
+        ctx.settings
+            .insert("client_secret".into(), json!("rejected-secret"));
+        let status = runtime.call_test(&ctx).await.unwrap();
+        assert!(!status.ok);
+        assert_eq!(status.message, "Twitch OAuth2 HTTP 401");
     }
 
     fn steam_mock(
