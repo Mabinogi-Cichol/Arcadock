@@ -1,0 +1,9 @@
+mod auth;
+mod catalog_read;
+mod common;
+mod downloads;
+mod libraries;
+mod library_rescan;
+mod metadata;
+mod scraper;
+mod sources_rom;
