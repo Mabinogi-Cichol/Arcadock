@@ -1,6 +1,6 @@
 # 第一梯队多语言刮削源（ScreenScraper / GOG / Bangumi / IGDB）与插件 API 引导施工记录
 
-> 状态：施工中（阶段 1 已完成）
+> 状态：施工中（阶段 2 已完成）
 > 关联设计：[design.md](design.md)
 > 分支：`feature/scraper-tier1-multilang`
 
@@ -8,7 +8,7 @@
 
 - [x] 阶段 0：四大源实时接口与 CDN 探测、认证/多语言字段核实与脱敏夹具留存
 - [x] 阶段 1：宿主与插件页通用能力补强（Manifest 引导字段、`arcadock.cache` 内存 TTL 缓存、ScreenScraper 限流、ROM 文件指纹提示、Web 插件详情页引导渲染）
-- [ ] 阶段 2：Bangumi 内置刮削插件实现与离线单测
+- [x] 阶段 2：Bangumi 内置刮削插件实现与离线单测
 - [ ] 阶段 3：GOG 内置刮削插件实现与离线单测
 - [ ] 阶段 4：IGDB 内置刮削插件实现与离线单测
 - [ ] 阶段 5：ScreenScraper 内置刮削插件实现与离线单测 + `core/src/plugin/mod.rs` 内置插件断言更新
@@ -33,3 +33,7 @@
   - `runtime.rs` / `scrape.rs`：新增可选 `PluginContext.rom_file` 指纹提示（仅对 ≤64 MiB 的单文件 `SourceKind::Rom` 流式计算 `crc32`，同次刮削跨 provider 复用）。
   - `web/src/api/plugins.ts` / `PluginDetailView.vue`：同步字段并渲染必填/可选徽标、未填必填凭据提示与安全 HTTPS 外链。
   - 验证：`cargo test --lib plugin::` 87 项通过、`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过；`web/` 当前 `node_modules/.pnpm/vite@6.4.6` 入口缺失，留待阶段 6 修复依赖后统一执行构建与截图验收。
+- **阶段 2 完成（Codex 会话 `01a2c252-a343-7311-ab64-a882b6061a00`）**：
+  - 新增 `plugins/bangumi/{plugin.toml,main.lua}`，支持免 Key 查询全年龄游戏、中文库优先 `name_cn` 并保留 `original_title`、`bgm:`/`bgm=` ID 直达、`infobox` 开发/发行商解析、标签去重、`cover_p` 映射、可选 `access_token`（带生成引导链接）与 `include_nsfw` 开关及 `test(ctx)`。
+  - 更新 `core/src/plugin/mod.rs` 内置插件断言并补充 `MockTransport` 离线单测。
+  - 验证：`cargo test --lib plugin::` 88 项通过、`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过。

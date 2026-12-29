@@ -1,0 +1,28 @@
+api_version = 1
+id = "bangumi"
+name = "Bangumi"
+version = "1.0.0"
+description = "开箱免 Key 获取 Bangumi 游戏条目中文译名、简介、标签与封面，覆盖 PC 与主机/掌机 ROM；可选填 Access Token 解锁 R18/NSFW 条目。"
+author = "Arcadock"
+capabilities = ["metadata", "artwork"]
+supported_platforms = []
+external_id_key = "bangumi"
+id_patterns = [{ prefix = "bgm", separators = [":", "="] }]
+allowed_hosts = ["api.bgm.tv", "lain.bgm.tv"]
+
+[[settings]]
+key = "access_token"
+label = "Access Token"
+type = "secret"
+default = ""
+required = false
+help_url = "https://next.bgm.tv/demo/access-token"
+help_label = "前往 Bangumi 生成访问令牌"
+description = "可选。留空即可免 Key 查询全年龄游戏条目；如需解锁 R18/NSFW 条目或提高访问权限，可在上方链接生成个人访问令牌并填入。"
+
+[[settings]]
+key = "include_nsfw"
+label = "包含 NSFW 条目"
+type = "boolean"
+default = false
+description = "开启后在搜索结果中允许返回 NSFW/R18 游戏条目（需同时配置有效的 Access Token 才能在 Bangumi 接口中看到）。"
