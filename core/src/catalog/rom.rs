@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::classification::{directory_name, extension, is_payload, same_game_name};
 use super::platform::{infer_platform_from_dir, infer_platform_from_ext};
@@ -200,10 +201,16 @@ fn disc_marker(name: &str) -> Option<(&str, u64)> {
     None
 }
 
-pub(super) fn group_files(paths: Vec<PathBuf>) -> (Vec<RomGroup>, bool) {
+pub(super) fn group_files(
+    paths: Vec<PathBuf>,
+    cancelled: &AtomicBool,
+) -> Option<(Vec<RomGroup>, bool)> {
     // Preserve exact filesystem names and resolve case-insensitive references deterministically.
     let mut files = BTreeMap::new();
     for path in &paths {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         files
             .entry(directory_name(path).to_lowercase())
             .or_insert_with(|| path.clone());
@@ -211,6 +218,9 @@ pub(super) fn group_files(paths: Vec<PathBuf>) -> (Vec<RomGroup>, bool) {
     let mut units = BTreeMap::new();
     let mut absorbed = BTreeSet::new();
     for path in &paths {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         let name = directory_name(path).to_lowercase();
         let ext = extension(&name);
         if descriptor(ext) {
@@ -225,6 +235,9 @@ pub(super) fn group_files(paths: Vec<PathBuf>) -> (Vec<RomGroup>, bool) {
     let mut playlists = Vec::new();
     let mut other_payload = false;
     for path in paths {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         let name = directory_name(&path).to_lowercase();
         let ext = extension(&name);
         if absorbed.contains(&path)
@@ -258,6 +271,9 @@ pub(super) fn group_files(paths: Vec<PathBuf>) -> (Vec<RomGroup>, bool) {
             .or_insert_with(|| path.clone());
     }
     for path in playlists {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         let mut group = single(path, "playlist", "rom_multidisc");
         let mut seen = BTreeSet::new();
         if let Some(text) = small_text(&group.files[0].0) {
@@ -299,6 +315,9 @@ pub(super) fn group_files(paths: Vec<PathBuf>) -> (Vec<RomGroup>, bool) {
 
     let mut sets = BTreeMap::<_, Vec<_>>::new();
     for (path, group) in units {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
         if let Some((prefix, number)) = disc_marker(&group.name) {
             let key = prefix
                 .split_whitespace()
@@ -328,7 +347,7 @@ pub(super) fn group_files(paths: Vec<PathBuf>) -> (Vec<RomGroup>, bool) {
         groups.push(group);
     }
     groups.sort_unstable_by(|a, b| a.files[0].0.cmp(&b.files[0].0));
-    (groups, other_payload)
+    Some((groups, other_payload))
 }
 
 fn single(path: PathBuf, kind: &'static str, reason: &'static str) -> RomGroup {

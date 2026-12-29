@@ -11,6 +11,7 @@ mod storage;
 
 pub(crate) use self::classification::archive_name;
 pub(crate) use self::paths::hash_name;
+pub(crate) use self::scanner::{scan_single_library_with_options, ReusableMeasurement};
 pub use self::{
     index::Catalog,
     meta_io::{read_game_meta, read_library_cover},

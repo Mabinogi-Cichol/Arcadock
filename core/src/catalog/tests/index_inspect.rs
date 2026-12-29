@@ -343,7 +343,7 @@ fn library_cover_read_and_single_library_replace_update_etag() {
 }
 
 #[test]
-fn scan_single_library_with_progress_reports_start_and_each_item() {
+fn scan_single_library_with_progress_reports_discovery_and_measurement() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("lib");
     let data = tmp.path().join("data");
@@ -358,19 +358,89 @@ fn scan_single_library_with_progress_reports_start_and_each_item() {
             updates.push(progress);
         });
     assert_eq!(snap.game_count, 2);
-    assert_eq!(updates.len(), 3);
+    assert_eq!(updates[0], ScanProgress::default());
+    let scanning = updates
+        .iter()
+        .position(|progress| progress.phase == ScanPhase::Scanning)
+        .unwrap();
+    assert_eq!(updates[scanning - 1].scanned_dirs, 3);
+    assert_eq!(updates[scanning - 1].discovered_games, 2);
     assert_eq!(
-        updates[0],
+        serde_json::to_value(updates[0].phase).unwrap(),
+        "discovering"
+    );
+    assert_eq!(
+        serde_json::to_value(updates[scanning].phase).unwrap(),
+        "scanning"
+    );
+    assert_eq!(
+        updates[scanning],
         ScanProgress {
-            processed: 0,
+            phase: ScanPhase::Scanning,
+            scanned_dirs: 3,
+            discovered_games: 2,
             total: 2,
-            current_item: None,
+            ..ScanProgress::default()
         }
     );
-    assert_eq!(updates[1].processed, 1);
-    assert_eq!(updates[1].total, 2);
-    assert!(updates[1].current_item.is_some());
-    assert_eq!(updates[2].processed, 2);
-    assert_eq!(updates[2].total, 2);
-    assert!(updates[2].current_item.is_some());
+    assert!(updates[scanning..]
+        .windows(2)
+        .all(|pair| pair[0].processed < pair[1].processed));
+    let finished = updates.last().unwrap();
+    assert_eq!(finished.processed, finished.total);
+    assert_eq!(finished.total, 2);
+    assert!(finished.current_item.is_some());
+}
+
+#[test]
+fn unchanged_root_reuses_measurement_and_reloads_game_metadata() {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicBool;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    let game = mkdir(&root, "Game");
+    let payload = mkdir(&game, "payload").join("game.exe");
+    fs::write(&payload, b"old").unwrap();
+    let data = temp.path().join("data");
+    let library = library("pc", &[&root]);
+    let (_, games, errors) = scan_single_library(&library, &data);
+    assert!(errors.is_empty());
+    let first = &games[0];
+    let mut previous = HashMap::from([(
+        first.id.clone(),
+        ReusableMeasurement::from_game(first).unwrap(),
+    )]);
+    fs::write(&payload, b"larger payload").unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&game).unwrap().modified().ok(),
+        first.root_mtime
+    );
+    let meta = meta_dir(&data, &library.id, &game);
+    fs::write(
+        meta.join("meta.json"),
+        r#"{"schema_version":1,"title":"Updated title"}"#,
+    )
+    .unwrap();
+
+    let scan = |previous: &HashMap<String, ReusableMeasurement>| {
+        scan_single_library_with_options(&library, &data, &AtomicBool::new(false), previous, |_| {})
+            .unwrap()
+            .1
+            .remove(0)
+    };
+    let reused = scan(&previous);
+    assert_eq!(reused.size_bytes, first.size_bytes);
+    assert_eq!(reused.components, first.components);
+    assert_eq!(reused.title, "Updated title");
+    let mut outdated = first.clone();
+    outdated.root_mtime = outdated
+        .root_mtime
+        .map(|mtime| mtime - Duration::from_secs(1));
+    previous.insert(
+        first.id.clone(),
+        ReusableMeasurement::from_game(&outdated).unwrap(),
+    );
+    assert_eq!(scan(&previous).size_bytes, 14);
+    assert_eq!(scan(&HashMap::new()).size_bytes, 14);
 }

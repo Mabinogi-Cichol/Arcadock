@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +98,7 @@ pub struct GameRecord {
     pub category_path: Vec<String>,
     pub components: Vec<GameComponent>,
     pub root_path: PathBuf,
+    pub root_mtime: Option<SystemTime>,
     pub source_kind: SourceKind,
     pub inferred_platform: Option<String>,
     pub platform_override: Option<String>,
@@ -286,8 +288,20 @@ impl GameRecord {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanPhase {
+    #[default]
+    Discovering,
+    Scanning,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ScanProgress {
+    pub phase: ScanPhase,
+    pub scanned_dirs: usize,
+    pub discovered_games: usize,
+    pub cancelling: bool,
     pub processed: usize,
     pub total: usize,
     #[serde(skip_serializing_if = "Option::is_none")]

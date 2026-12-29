@@ -6,9 +6,10 @@ use super::{
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::PoisonError;
-use std::time::SystemTime;
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
@@ -114,6 +115,141 @@ pub(super) async fn scan_preview(
     Ok(json_response(body))
 }
 
+const HEALTH_TTL: Duration = Duration::from_secs(15);
+const HEALTH_WORKERS: usize = 8;
+
+type CachedPaths = Arc<Mutex<BTreeMap<PathBuf, PathHealth>>>;
+
+#[derive(Default)]
+pub(super) struct LibraryPathHealth {
+    libraries: Mutex<BTreeMap<String, CachedPaths>>,
+    probe: Arc<tokio::sync::Mutex<()>>,
+}
+
+struct PathHealth {
+    checked_at: Instant,
+    exists: bool,
+    is_dir: bool,
+    readable: bool,
+}
+
+impl PathHealth {
+    fn probe(path: &FsPath) -> Self {
+        let metadata = fs::metadata(path);
+        let is_dir = metadata.as_ref().is_ok_and(fs::Metadata::is_dir);
+        let readable = is_dir && fs::read_dir(path).is_ok();
+        Self {
+            checked_at: Instant::now(),
+            exists: metadata.is_ok(),
+            is_dir,
+            readable,
+        }
+    }
+}
+
+fn path_row(path: &FsPath, health: Option<&PathHealth>) -> Value {
+    let status = match health {
+        Some(health) if health.exists && health.is_dir && health.readable => "online",
+        Some(_) => "offline",
+        None => "unknown",
+    };
+    json!({
+        "raw": path.to_string_lossy(),
+        "resolved": path.to_string_lossy(),
+        "checked": health.is_some(),
+        "status": status,
+        "exists": health.is_some_and(|health| health.exists),
+        "is_dir": health.is_some_and(|health| health.is_dir),
+        "readable": health.is_some_and(|health| health.readable),
+    })
+}
+
+fn path_rows(paths: &[PathBuf], cache: Option<&CachedPaths>) -> Vec<Value> {
+    let cache = cache.map(|cache| cache.lock().unwrap_or_else(PoisonError::into_inner));
+    paths
+        .iter()
+        .map(|path| {
+            let health = cache
+                .as_ref()
+                .and_then(|cache| cache.get(path))
+                .filter(|health| health.checked_at.elapsed() < HEALTH_TTL);
+            path_row(path, health)
+        })
+        .collect()
+}
+
+pub(super) async fn admin_library_health(
+    State(state): State<AppState>,
+) -> Result<Response, ApiError> {
+    let probe = state.path_health.probe.clone().lock_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let _probe = probe;
+        let libraries: Vec<_> = {
+            let mut cache = state
+                .path_health
+                .libraries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state
+                .db
+                .list_libraries()?
+                .into_iter()
+                .map(|library| {
+                    let config = library.config;
+                    let paths = cache.entry(config.id.clone()).or_default().clone();
+                    (config, paths)
+                })
+                .collect()
+        };
+        let paths: Vec<_> = libraries
+            .iter()
+            .flat_map(|(library, _)| library.paths.iter().map(PathBuf::as_path))
+            .collect();
+        let mut results = probe_paths(&paths, PathHealth::probe).into_iter();
+        let rows: Vec<_> = libraries
+            .iter()
+            .map(|(library, cached_paths)| {
+                // An edit removes this cache instance without waiting for the old probe.
+                let mut cache = cached_paths.lock().unwrap_or_else(PoisonError::into_inner);
+                let paths: Vec<_> = library
+                    .paths
+                    .iter()
+                    .zip(results.by_ref())
+                    .map(|(path, health)| {
+                        let row = path_row(path, Some(&health));
+                        cache.insert(path.clone(), health);
+                        row
+                    })
+                    .collect();
+                json!({"id": library.id, "paths": paths})
+            })
+            .collect();
+        Ok(json_response(json!({"libraries": rows})))
+    })
+    .await
+    .map_err(|_| ApiError::Internal)?
+}
+
+fn probe_paths(paths: &[&FsPath], probe: impl Fn(&FsPath) -> PathHealth + Sync) -> Vec<PathHealth> {
+    let next = &AtomicUsize::new(0);
+    let results: Vec<_> = paths.iter().map(|_| OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..paths.len().min(HEALTH_WORKERS) {
+            let results = &results;
+            let probe = &probe;
+            scope.spawn(move || loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = paths.get(index) else { break };
+                results[index].get_or_init(|| probe(path));
+            });
+        }
+    });
+    results
+        .into_iter()
+        .map(|result| result.into_inner().expect("path was probed"))
+        .collect()
+}
+
 fn library_rows(
     state: &AppState,
     libraries: &[LibraryConfig],
@@ -124,21 +260,14 @@ fn library_rows(
         .iter()
         .map(|library| {
             let snapshot = snapshots.get(&library.id);
-            let paths: Vec<_> = library
-                .paths
-                .iter()
-                .map(|path| {
-                    let metadata = fs::metadata(path);
-                    let is_dir = metadata.as_ref().is_ok_and(fs::Metadata::is_dir);
-                    json!({
-                        "raw": path.to_string_lossy(),
-                        "resolved": path.to_string_lossy(),
-                        "exists": metadata.is_ok(),
-                        "is_dir": is_dir,
-                        "readable": is_dir && fs::read_dir(path).is_ok(),
-                    })
-                })
-                .collect();
+            let cache = state
+                .path_health
+                .libraries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&library.id)
+                .cloned();
+            let paths = path_rows(&library.paths, cache.as_ref());
             let mut obj = json!({
                 "id": library.id,
                 "slug": library.slug(),
@@ -212,6 +341,9 @@ pub(super) async fn create_library(
             Some(explicit) => explicit.to_owned(),
             None => generate_library_id(libraries),
         };
+        if id == super::LIBRARY_HEALTH_SLUG {
+            return Err(ApiError::InvalidLibrary);
+        }
         if libraries.iter().any(|lib| lib.matches_key(&id)) {
             return Err(ApiError::LibraryExists);
         }
@@ -335,17 +467,26 @@ async fn change_libraries(
                     .find(|library| library.id == *id)
                     .expect("library to save");
                 let now = format_utc(SystemTime::now());
-                let needs_scan = if let Some(previous) = state.db.get_library(id)? {
-                    let needs_scan = previous.config.paths != target.paths
+                let previous = state.db.get_library(id)?;
+                let needs_scan = previous.as_ref().is_none_or(|previous| {
+                    previous.config.paths != target.paths
                         || previous.config.scan != target.scan
                         || previous.config.content_type != target.content_type
-                        || previous.config.platform != target.platform;
-                    state.db.update_library_config(target, needs_scan, &now)?;
-                    needs_scan
-                } else {
-                    state.db.insert_library(target, &now)?;
-                    true
-                };
+                        || previous.config.platform != target.platform
+                });
+                {
+                    let mut cache = state
+                        .path_health
+                        .libraries
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if previous.is_some() {
+                        state.db.update_library_config(target, needs_scan, &now)?;
+                    } else {
+                        state.db.insert_library(target, &now)?;
+                    }
+                    cache.remove(id);
+                }
                 let snapshot = LibrarySnapshot::new(target, &config.data_dir);
                 state
                     .catalog
@@ -355,7 +496,15 @@ async fn change_libraries(
                 needs_scan
             }
             LibraryChangeOp::Remove(ref id) => {
-                state.db.delete_library(id)?;
+                {
+                    let mut cache = state
+                        .path_health
+                        .libraries
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.db.delete_library(id)?;
+                    cache.remove(id);
+                }
                 state
                     .catalog
                     .write()
@@ -397,5 +546,68 @@ pub(super) fn library_save_error(error: ConfigError) -> ApiError {
             tracing::warn!(%error, "library configuration save failed");
             ApiError::ConfigSaveFailed
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_probe_runs_eight_paths_concurrently_and_preserves_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..17)
+            .map(|index| {
+                let path = temp.path().join(index.to_string());
+                if index % 2 == 0 {
+                    fs::create_dir(&path).unwrap();
+                }
+                path
+            })
+            .collect();
+        let paths: Vec<_> = paths.iter().map(PathBuf::as_path).collect();
+        let entered = Mutex::new(0);
+        let ready = std::sync::Condvar::new();
+        let results = probe_paths(&paths, |path| {
+            let mut count = entered.lock().unwrap();
+            *count += 1;
+            if *count == HEALTH_WORKERS {
+                ready.notify_all();
+            }
+            let (count, wait) = ready
+                .wait_timeout_while(count, Duration::from_secs(5), |count| {
+                    *count < HEALTH_WORKERS
+                })
+                .unwrap();
+            assert!(!wait.timed_out());
+            drop(count);
+            PathHealth::probe(path)
+        });
+        for (index, health) in results.iter().enumerate() {
+            assert_eq!(health.exists, index % 2 == 0);
+            assert_eq!(health.readable, index % 2 == 0);
+        }
+    }
+
+    #[test]
+    fn expired_cache_rows_are_unknown_even_for_online_paths() {
+        let path = PathBuf::from("repo");
+        let cache = Arc::new(Mutex::new(BTreeMap::from([(
+            path.clone(),
+            PathHealth {
+                checked_at: Instant::now() - HEALTH_TTL,
+                exists: true,
+                is_dir: true,
+                readable: true,
+            },
+        )])));
+        let rows = path_rows(&[path], Some(&cache));
+        assert_eq!(
+            rows[0],
+            json!({
+                "raw": "repo", "resolved": "repo", "checked": false, "status": "unknown",
+                "exists": false, "is_dir": false, "readable": false,
+            })
+        );
     }
 }

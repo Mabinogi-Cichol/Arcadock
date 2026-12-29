@@ -31,6 +31,7 @@ pub fn from_storage(
                     })
                     .collect(),
                 root_path: stored.root_path,
+                root_mtime: None,
                 source_kind: stored.source_kind,
                 platform: stored
                     .metadata

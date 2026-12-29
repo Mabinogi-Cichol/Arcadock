@@ -1,9 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::thread;
+use std::time::{Instant, SystemTime};
 
 use crate::config::{LibraryConfig, LibraryContentType, ScanConfig};
 
@@ -63,7 +66,9 @@ pub fn inspect_scan(library: &LibraryConfig, limit: usize) -> serde_json::Value 
                 .or_insert(0) += 1;
         };
         if items.len() < limit {
-            let (_, file_count, components) = measure_game(&found, library, &mut errors);
+            let (_, file_count, components) =
+                measure_game(&found, library, &AtomicBool::new(false), &mut errors)
+                    .expect("inspection cannot be cancelled");
             if item.source_kind == SourceKind::Directory {
                 for component in &components {
                     count_component(component.kind.as_deref());
@@ -137,58 +142,182 @@ pub fn scan_single_library(
 pub fn scan_single_library_with_progress<F: FnMut(ScanProgress)>(
     library: &LibraryConfig,
     data_dir: &Path,
-    mut on_progress: F,
+    on_progress: F,
 ) -> (LibrarySnapshot, Vec<GameRecord>, Vec<ScanError>) {
-    let mut games = Vec::new();
-    let mut scan_errors = Vec::new();
-    let mut total_size_bytes = 0u64;
-    let library_id = &library.id;
+    scan_single_library_with_options(
+        library,
+        data_dir,
+        &AtomicBool::new(false),
+        &HashMap::new(),
+        on_progress,
+    )
+    .expect("scan has no cancellation source")
+}
+
+pub(crate) struct ReusableMeasurement {
+    root_path: PathBuf,
+    source_kind: SourceKind,
+    root_mtime: SystemTime,
+    size_bytes: u64,
+    file_count: u64,
+    components: Vec<GameComponent>,
+}
+
+impl ReusableMeasurement {
+    pub(crate) fn from_game(game: &GameRecord) -> Option<Self> {
+        Some(Self {
+            root_path: game.root_path.clone(),
+            source_kind: game.source_kind,
+            root_mtime: game.root_mtime?,
+            size_bytes: game.size_bytes,
+            file_count: game.file_count,
+            components: game.components.clone(),
+        })
+    }
+}
+
+pub(crate) fn scan_single_library_with_options(
+    library: &LibraryConfig,
+    data_dir: &Path,
+    cancelled: &AtomicBool,
+    previous: &HashMap<String, ReusableMeasurement>,
+    mut on_progress: impl FnMut(ScanProgress),
+) -> Option<(LibrarySnapshot, Vec<GameRecord>, Vec<ScanError>)> {
+    const MEASUREMENT_WORKERS: usize = 4;
+    let started = Instant::now();
     let mut discovered = Vec::new();
-    let discovery = discover_games(
+    let discovery = discover_games_with_options(
         &library.paths,
         &library.scan,
-        library_id,
-        library.content_type,
-        library.platform.as_deref(),
-        |found| {
-            discovered.push(found);
-        },
-    );
+        (
+            &library.id,
+            library.content_type,
+            library.platform.as_deref(),
+        ),
+        cancelled,
+        &mut on_progress,
+        |found| discovered.push(found),
+    )?;
+    let discovery_time = started.elapsed();
+    let measurement_started = Instant::now();
+    let mut scan_errors = discovery.errors;
     let total = discovered.len();
-    on_progress(ScanProgress {
-        processed: 0,
+    let mut progress = ScanProgress {
+        phase: ScanPhase::Scanning,
+        scanned_dirs: discovery.scanned_dirs,
+        discovered_games: total,
         total,
-        current_item: None,
-    });
-    for (idx, found) in discovered.into_iter().enumerate() {
-        let current_item = found.item.folder_name.clone();
-        let game = scan_game(library, found, data_dir, &mut scan_errors);
-        total_size_bytes = total_size_bytes.saturating_add(game.size_bytes);
-        games.push(game);
-        on_progress(ScanProgress {
-            processed: idx + 1,
-            total,
-            current_item: Some(current_item),
-        });
+        ..ScanProgress::default()
+    };
+    on_progress(progress.clone());
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
     }
-    scan_errors.extend(discovery.errors);
+    let mut games = Vec::with_capacity(total);
+    let mut reuse_hits = 0;
+    let mut total_size_bytes = 0u64;
+    let pending = &Mutex::new(discovered.into_iter());
+    let completed = &AtomicUsize::new(0);
+    thread::scope(|scope| {
+        let (send, receive) = mpsc::sync_channel(MEASUREMENT_WORKERS);
+        for _ in 0..total.min(MEASUREMENT_WORKERS) {
+            let send = send.clone();
+            scope.spawn(move || {
+                while !cancelled.load(Ordering::Relaxed) {
+                    let found = pending.lock().unwrap().next();
+                    let Some(found) = found else { break };
+                    let mut errors = Vec::new();
+                    let Some((game, reused)) =
+                        scan_game(library, found, data_dir, cancelled, previous, &mut errors)
+                    else {
+                        break;
+                    };
+                    completed.fetch_add(1, Ordering::Relaxed);
+                    if send.send((game, reused, errors)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(send);
+        for (game, reused, errors) in receive {
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            reuse_hits += usize::from(reused);
+            total_size_bytes = total_size_bytes.saturating_add(game.size_bytes);
+            scan_errors.extend(errors);
+            let processed = completed.load(Ordering::Relaxed);
+            if processed > progress.processed {
+                progress.processed = processed;
+                progress.current_item = Some(game.folder_name.clone());
+                on_progress(progress.clone());
+            }
+            games.push(game);
+        }
+    });
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
     sort_games(&mut games);
     scan_errors.sort_unstable();
     let mut snapshot = LibrarySnapshot::new(library, data_dir);
     snapshot.game_count = games.len();
     snapshot.error_count = scan_errors.len();
     snapshot.total_size_bytes = total_size_bytes;
-    snapshot.preview_covers = compute_preview_covers(&games, library_id);
-    (snapshot, games, scan_errors)
+    snapshot.preview_covers = compute_preview_covers(&games, &library.id);
+    tracing::info!(
+        library_id = %library.id,
+        discovery_ms = discovery_time.as_millis(),
+        measurement_ms = measurement_started.elapsed().as_millis(),
+        reuse_hits,
+        full_measurements = total - reuse_hits,
+        "library scan measurements"
+    );
+    Some((snapshot, games, scan_errors))
 }
 
 fn scan_game(
     library: &LibraryConfig,
     found: DiscoveredGame,
     data_dir: &Path,
+    cancelled: &AtomicBool,
+    previous: &HashMap<String, ReusableMeasurement>,
     scan_errors: &mut Vec<ScanError>,
-) -> GameRecord {
-    let (size_bytes, file_count, components) = measure_game(&found, library, scan_errors);
+) -> Option<(GameRecord, bool)> {
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut root_mtime = if found.item.source_kind == SourceKind::Directory {
+        fs::symlink_metadata(&found.item.root_path)
+            .ok()
+            .filter(fs::Metadata::is_dir)
+            .and_then(|metadata| metadata.modified().ok())
+    } else {
+        None
+    };
+    let cached = previous.get(&found.id).filter(|cached| {
+        cached.root_path == found.item.root_path
+            && cached.source_kind == found.item.source_kind
+            && Some(cached.root_mtime) == root_mtime
+    });
+    let (size_bytes, file_count, components) = if let Some(cached) = cached {
+        (
+            cached.size_bytes,
+            cached.file_count,
+            cached.components.clone(),
+        )
+    } else {
+        let measurement = measure_game(&found, library, cancelled, scan_errors)?;
+        if !scan_errors.is_empty() {
+            // A partial measurement cannot be reused.
+            root_mtime = None;
+        }
+        measurement
+    };
+    if cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
     let DiscoveredGame { id, item, .. } = found;
     let root_path = item.root_path;
     let inferred_platform = item.platform;
@@ -199,6 +328,7 @@ fn scan_game(
         category_path: item.category_path,
         components,
         root_path,
+        root_mtime,
         source_kind: item.source_kind,
         platform: inferred_platform.clone(),
         inferred_platform,
@@ -220,7 +350,7 @@ fn scan_game(
         asset_digest: [0; 32],
     };
     read_game_meta(&mut game, data_dir, scan_errors);
-    game
+    Some((game, cached.is_some()))
 }
 
 pub(super) fn scan_error(
@@ -256,8 +386,9 @@ pub(super) fn read_entries(
 fn measure_game(
     found: &DiscoveredGame,
     library: &LibraryConfig,
+    cancelled: &AtomicBool,
     errors: &mut Vec<ScanError>,
-) -> (u64, u64, Vec<GameComponent>) {
+) -> Option<(u64, u64, Vec<GameComponent>)> {
     let root = &found.item.root_path;
     let mut size = 0u64;
     let mut count = 0;
@@ -281,6 +412,9 @@ fn measure_game(
     };
     if found.item.source_kind == SourceKind::Rom {
         for (path, kind) in &found.rom_files {
+            if cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
             measure(
                 path,
                 (found.rom_files.len() > 1 || path != root).then_some(*kind),
@@ -288,6 +422,9 @@ fn measure_game(
         }
     } else if let Some(archive) = &found.archive {
         for path in &archive.files {
+            if cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
             measure(
                 path,
                 if archive.is_volume {
@@ -300,17 +437,18 @@ fn measure_game(
             );
         }
     } else {
-        return measure_directory(root, library, &found.id, errors);
+        return measure_directory(root, library, &found.id, cancelled, errors);
     }
-    (size, count, components)
+    Some((size, count, components))
 }
 
 fn measure_directory(
     root: &Path,
     library: &LibraryConfig,
     id: &str,
+    cancelled: &AtomicBool,
     errors: &mut Vec<ScanError>,
-) -> (u64, u64, Vec<GameComponent>) {
+) -> Option<(u64, u64, Vec<GameComponent>)> {
     let library_id = &library.id;
     let mut directories = vec![(root.to_path_buf(), None)];
     let mut components: Vec<GameComponent> = Vec::new();
@@ -319,7 +457,13 @@ fn measure_directory(
     let mut size = 0u64;
     let mut count = 0;
     while let Some((directory, component_index)) = directories.pop() {
-        for entry in read_entries(&directory, library_id, Some(id), errors) {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        for (index, entry) in read_entries(&directory, library_id, Some(id), errors).enumerate() {
+            if index % 256 == 0 && cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -375,5 +519,5 @@ fn measure_directory(
         }
     }
     components.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    (size, count, components)
+    Some((size, count, components))
 }

@@ -60,7 +60,7 @@ async fn console_routes_require_admin_and_report_config_mode() {
 }
 
 #[tokio::test]
-async fn admin_libraries_combines_scan_counts_and_live_path_health() {
+async fn admin_library_health_is_probed_separately_and_cached_until_an_edit() {
     let fixture = AdminFixture::new();
     fs::write(fixture.root.join("game.exe"), []).unwrap();
     fs::write(fixture.temp.path().join("file"), "fixture").unwrap();
@@ -69,11 +69,10 @@ async fn admin_libraries_combines_scan_counts_and_live_path_health() {
         "[[libraries]]\nid = 'local'\nname = 'Games'\npaths = ['repo', 'offline', 'file']",
     )
     .unwrap();
-    let response = Client::new(&fixture.router(true, false))
-        .admin()
-        .get(ADMIN_LIBRARIES)
-        .await;
-    let body = ok(response).await;
+    let state = fixture.state(true, false);
+    let router = build_app(state.clone());
+    let admin = Client::new(&router).admin();
+    let body = admin.read(ADMIN_LIBRARIES).await;
     assert_eq!(body["config_mode"], "file");
     assert_eq!(body["config_writable"], true);
     let library = &body["libraries"][0];
@@ -81,22 +80,74 @@ async fn admin_libraries_combines_scan_counts_and_live_path_health() {
     assert_eq!(library["name"], "Games");
     assert_eq!(library["game_count"], 1);
     assert_eq!(library["error_count"], 2);
+    let detail = format!("{ADMIN_LIBRARIES}/local");
+    let health = format!("{ADMIN_LIBRARIES}/health");
+    let unknown = |raw: &str| {
+        json!({
+            "raw": fixture.temp.path().join(raw).to_string_lossy(),
+            "resolved": fixture.temp.path().join(raw).to_string_lossy(),
+            "checked": false,
+            "status": "unknown",
+            "exists": false,
+            "is_dir": false,
+            "readable": false,
+        })
+    };
+    assert_eq!(
+        library["paths"],
+        json!(["repo", "offline", "file"].map(unknown))
+    );
+    assert_eq!(
+        admin.read(&detail).await["library"]["paths"],
+        library["paths"]
+    );
+
+    let probed = admin.read(&health).await;
+    assert_eq!(probed["libraries"][0]["id"], "local");
     for (index, raw, exists, is_dir) in [
         (0, "repo", true, true),
         (1, "offline", false, false),
         (2, "file", true, false),
     ] {
-        assert_eq!(
-            library["paths"][index],
-            json!({
-                "raw": fixture.temp.path().join(raw).to_string_lossy(),
-                "resolved": fixture.temp.path().join(raw).to_string_lossy(),
-                "exists": exists,
-                "is_dir": is_dir,
-                "readable": is_dir,
-            })
-        );
+        let mut expected = unknown(raw);
+        expected["checked"] = json!(true);
+        expected["status"] = json!(if is_dir { "online" } else { "offline" });
+        expected["exists"] = json!(exists);
+        expected["is_dir"] = json!(is_dir);
+        expected["readable"] = json!(is_dir);
+        assert_eq!(probed["libraries"][0]["paths"][index], expected);
     }
+    fs::remove_file(fixture.temp.path().join("file")).unwrap();
+    let cached = admin.read(&detail).await;
+    assert_eq!(cached["library"]["paths"], probed["libraries"][0]["paths"]);
+    assert_eq!(
+        admin.read(ADMIN_LIBRARIES).await["libraries"][0]["paths"],
+        cached["library"]["paths"]
+    );
+
+    let updated = ok(admin
+        .send(
+            "PUT",
+            &detail,
+            r#"{"name":"Renamed","paths":["repo","offline","file"]}"#,
+        )
+        .await)
+    .await;
+    assert_eq!(updated["libraries"][0]["paths"], library["paths"]);
+    let extra = r#"{"id":"extra","name":"Health","paths":["repo"]}"#;
+    let created = json_body(admin.post(ADMIN_LIBRARIES, extra).await, Status::CREATED).await;
+    assert_eq!(created["libraries"][1]["slug"], "health-2");
+    assert_eq!(created["libraries"][1]["paths"][0], unknown("repo"));
+    wait_for_library_scan(&state, "extra").await;
+    let refreshed = admin.read(&health).await;
+    assert_eq!(refreshed["libraries"][0]["paths"][2]["exists"], false);
+    assert_eq!(refreshed["libraries"][1]["paths"][0]["status"], "online");
+    let extra_url = format!("{ADMIN_LIBRARIES}/extra");
+    let deleted = ok(admin.send("DELETE", &extra_url, "").await).await;
+    assert_eq!(deleted["libraries"].as_array().unwrap().len(), 1);
+    let recreated = json_body(admin.post(ADMIN_LIBRARIES, extra).await, Status::CREATED).await;
+    assert_eq!(recreated["libraries"][1]["paths"][0], unknown("repo"));
+    wait_for_library_scan(&state, "extra").await;
 }
 
 #[tokio::test]

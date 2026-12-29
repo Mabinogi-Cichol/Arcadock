@@ -49,6 +49,9 @@ where
     let slot = worker.slots.acquire().await.expect("scraper worker open");
     let (send, receive) = oneshot::channel();
     let start: LocalOperation = Box::new(move || {
+        if send.is_closed() {
+            return;
+        }
         let task = tokio::task::spawn_local(async move {
             let _slot = slot;
             operation().await

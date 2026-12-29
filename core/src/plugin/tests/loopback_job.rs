@@ -292,3 +292,108 @@ async fn stage_three_loopback_job_preserves_files_and_isolates_batch_failures() 
         }
     }
 }
+
+#[tokio::test]
+async fn cancelling_a_scrape_job_drops_an_in_flight_http_request() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, BufReader};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    let root = repo.join("Example Game");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("game.exe"), b"game").unwrap();
+    let mut library = crate::config::single_library(&repo);
+    library.scraper.providers = vec!["steam".into()];
+
+    let data = fixture.path().join("data");
+    let catalog = crate::catalog::scan(std::slice::from_ref(&library), &data);
+    let item = catalog.games[0].id.clone();
+    let manager = Arc::new(
+        ScraperManager::load(data, Arc::new(RwLock::new(catalog)))
+            .await
+            .unwrap(),
+    );
+    manager.seed_test_library(&library);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (started, request_started) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        use tokio::io::AsyncBufReadExt;
+
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        loop {
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            line.clear();
+        }
+        started.send(()).unwrap();
+        // Hold the request open without a response. Cancelling must close the connection.
+        assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+    });
+
+    let old = manager.registry();
+    let steam = old.plugin("steam").unwrap();
+    let mut plugins = old.plugins.clone();
+    plugins.insert(
+        "steam".into(),
+        Arc::new(LoadedPlugin {
+            manifest: steam.manifest.clone(),
+            source: PluginSource::External,
+            script: Arc::new(PluginScript::new(
+                r#"
+            return {
+                search = function()
+                    arcadock.http.get("http://store.steampowered.com/slow")
+                    error("the fixture must never respond")
+                end
+            }
+        "#
+                .into(),
+            )),
+        }),
+    );
+    *manager.registry.write().unwrap() = Arc::new(PluginRegistry {
+        plugins,
+        settings: old.settings.clone(),
+        transport: Arc::new(http::HttpTransport::new(NetworkSettings {
+            proxy_url: format!("http://{address}"),
+            ..Default::default()
+        })),
+        errors: Vec::new(),
+    });
+    let db = manager.db.clone();
+    let jobs = Arc::new(jobs::ScrapeJobManager::load(db.clone()).unwrap());
+    let id = jobs
+        .start_library_job(manager, library.id, vec![item], library.scraper, None)
+        .unwrap()
+        .summary
+        .id;
+    tokio::time::timeout(Duration::from_secs(5), request_started)
+        .await
+        .unwrap()
+        .unwrap();
+
+    jobs.cancel_job(&id).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let snapshot = jobs.get_job(&id).unwrap();
+            if matches!(snapshot.summary.status, jobs::ScrapeJobStatus::Cancelled) {
+                assert_eq!(snapshot.summary.processed, 0);
+                assert!(snapshot.items.is_empty());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        server.await.unwrap();
+    })
+    .await
+    .expect("job persisted cancellation and released its HTTP request");
+    let stored = db.get_job(&id).unwrap().unwrap();
+    assert_eq!(stored.status, "cancelled");
+    assert!(stored.finished_at.is_some());
+}

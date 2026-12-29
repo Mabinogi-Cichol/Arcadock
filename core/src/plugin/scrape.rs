@@ -425,7 +425,7 @@ impl ScraperManager {
         plugin_id: Option<&str>,
         mode: Option<ScrapeMode>,
     ) -> Result<AutoScrapeResult, ScrapeError> {
-        self.auto_scrape_with_batch(item_id, config, plugin_id, mode, &[])
+        self.auto_scrape_with_batch(item_id, config, plugin_id, mode, &[], None)
             .await
     }
 
@@ -436,6 +436,7 @@ impl ScraperManager {
         plugin_id: Option<&str>,
         mode: Option<ScrapeMode>,
         batches: &[ProviderBatch],
+        cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<AutoScrapeResult, ScrapeError> {
         let started = std::time::Instant::now();
         let _guard = self.lock_item(item_id).await;
@@ -471,6 +472,9 @@ impl ScraperManager {
         let mut failed = false;
         let rom_file = OnceCell::new();
         for id in providers {
+            if cancelled.is_some_and(|signal| *signal.borrow()) {
+                break;
+            }
             if queries.is_empty() && explicit.is_none() && game.external_ids.is_empty() {
                 break;
             }

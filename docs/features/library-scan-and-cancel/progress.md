@@ -1,12 +1,25 @@
 # 游戏库管理加载优化、扫描提速与分阶段进度、任务即时取消修复 — 施工记录
 
-> 当前状态：待实现（方案待确认）
+> 当前状态：进行中（阶段 1 已完成）
 
 ## 阶段进度
 
-- [ ] 阶段 1：后端扫描并发提速、分阶段进度与扫描/刮削即时取消
-- [ ] 阶段 2：Web 前端管理页加载优化、分阶段进度展示与取消交互
+- [x] 阶段 1：后端解耦探活、增量扫描复用、并发提速、分阶段进度与全链路取消
+- [ ] 阶段 2：Web 前端管理页解耦加载、分阶段进度展示与取消交互
 - [ ] 阶段 3：端到端闭环自验与文档收口
+
+## 2026-12-30（阶段 1 完成）
+
+- 由 Codex（`gpt-6.2-sol`，会话 `01a2c311-c5ba-7bf0-9f4e-37fa2c26ea62`）完成后端全部改动及测试：
+  - 解耦库列表与路径磁盘探活：主接口 `GET /api/v1/admin/libraries`、`admin_get_library` 与增删改响应仅读 15 秒内存缓存（零外部盘 I/O）；新增独立 `GET /api/v1/admin/libraries/health`（上限 8 并发探活）并在配置变更时失效对应缓存。
+  - 扫描分阶段进度、增量复用与并发提速：扩展 `ScanPhase` / `ScanProgress` 与内存 `root_mtime`；发现与测量各最多 4 线程并发且保持原有分类与确定性排序；增量/补齐扫描按 `mtime` 复用未变目录统计，仅重读 `meta.json`，`ReplaceAll` 强制重测。
+  - 扫描与刮削全链路即时取消：每次扫描分配独立取消令牌，提交前取消跳过 DB 写入、Catalog 发布与自动刮削；刮削侧在排队与在途 `LocalSet` 中监听取消并释放悬挂 HTTP 请求，`persist_results` 取消后立即收尾为 `cancelled`。
+- 验证通过：
+  - `cargo fmt --all -- --check`（通过）
+  - `cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings`（通过）
+  - `cargo test --manifest-path core/Cargo.toml`（197 项单元测试 + 74 项 HTTP 集成测试全部通过）
+  - `git diff --check`（通过）
+- 接下来进入阶段 2：Web 前端管理页解耦加载、分阶段进度展示与取消交互。
 
 ## 2026-12-30
 

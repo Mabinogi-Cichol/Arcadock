@@ -17,7 +17,8 @@ use self::{
     admin_scan::*, admin_settings::*, admin_users::*, auth::*, catalog::*, middleware::*,
 };
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Instant, SystemTime};
 
@@ -34,7 +35,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use crate::auth::AuthStore;
 use crate::catalog::{self as game_catalog, Catalog};
 use crate::config::{AppConfig, LibraryConfig, ScrapeMode, ScraperConfig};
-use crate::db::{Db, DbError, LibraryScanStats};
+use crate::db::{Db, DbError, LibraryScanStats, StoredLibrary};
 use crate::plugin::{
     jobs::{JobStartError, ScrapeJobManager},
     settings::PluginSettings,
@@ -46,7 +47,22 @@ use crate::util::{format_utc, LibraryWriteLocks};
 #[derive(Clone, Debug, Default)]
 struct LibraryScanState {
     active_count: usize,
-    progress: Option<game_catalog::ScanProgress>,
+    progress: game_catalog::ScanProgress,
+    cancelled: Arc<AtomicBool>,
+    cancelling: bool,
+    publishing: bool,
+}
+
+struct ScanRun<'a> {
+    state: &'a AppState,
+    id: &'a str,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for ScanRun<'_> {
+    fn drop(&mut self) {
+        self.state.finish_scan(self.id);
+    }
 }
 
 #[derive(Clone)]
@@ -60,6 +76,7 @@ pub struct AppState {
     db: Db,
     library_write_locks: LibraryWriteLocks,
     scanning_libraries: Arc<RwLock<BTreeMap<String, LibraryScanState>>>,
+    path_health: Arc<LibraryPathHealth>,
     admin_digest: Option<[u8; 32]>,
 }
 
@@ -96,6 +113,7 @@ impl AppState {
             db,
             library_write_locks,
             scanning_libraries: Arc::default(),
+            path_health: Arc::default(),
             admin_digest,
         })
     }
@@ -113,13 +131,14 @@ impl AppState {
             .contains_key(id)
     }
 
-    fn update_scan_progress(&self, id: &str, progress: game_catalog::ScanProgress) {
+    fn update_scan_progress(&self, id: &str, mut progress: game_catalog::ScanProgress) {
         let mut scans = self
             .scanning_libraries
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(state) = scans.get_mut(id) {
-            state.progress = Some(progress);
+            progress.cancelling = state.cancelling;
+            state.progress = progress;
         }
     }
 
@@ -128,7 +147,7 @@ impl AppState {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(id)
-            .and_then(|state| state.progress.clone())
+            .map(|state| state.progress.clone())
     }
 
     fn library_id(&self, key: &str) -> Result<String, ApiError> {
@@ -159,7 +178,7 @@ impl AppState {
             id.to_owned(),
             LibraryScanState {
                 active_count: 1,
-                progress: None,
+                ..LibraryScanState::default()
             },
         );
         true
@@ -174,7 +193,41 @@ impl AppState {
         state.active_count -= 1;
         if state.active_count == 0 {
             scans.remove(id);
+        } else {
+            let active_count = state.active_count;
+            *state = LibraryScanState {
+                active_count,
+                ..LibraryScanState::default()
+            };
         }
+    }
+
+    fn scan_run<'a>(&'a self, id: &'a str) -> ScanRun<'a> {
+        let scans = self
+            .scanning_libraries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        ScanRun {
+            state: self,
+            id,
+            cancelled: scans[id].cancelled.clone(),
+        }
+    }
+
+    fn cancel_library_scan(&self, id: &str) -> (bool, bool) {
+        let mut scans = self
+            .scanning_libraries
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(scan) = scans.get_mut(id) else {
+            return (false, false);
+        };
+        if !scan.publishing {
+            scan.cancelled.store(true, Ordering::Relaxed);
+            scan.cancelling = true;
+            scan.progress.cancelling = true;
+        }
+        (true, scan.cancelling)
     }
 
     pub fn spawn_library_scans(&self, ids: Vec<String>) {
@@ -202,9 +255,10 @@ impl AppState {
                 let result = tokio::task::spawn_blocking(move || {
                     let lock = scan_state.library_write_lock(&scan_id);
                     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    let result = scan_state.scan_and_scrape(&scan_id, mode);
-                    scan_state.finish_scan(&scan_id);
-                    result
+                    let run = scan_state.scan_run(&scan_id);
+                    scan_state.scan_and_scrape(&run, mode, |progress| {
+                        scan_state.update_scan_progress(&scan_id, progress)
+                    })
                 })
                 .await;
                 match result {
@@ -213,7 +267,6 @@ impl AppState {
                         tracing::error!(library_id = %id, %error, "library scan failed")
                     }
                     Err(error) => {
-                        state.finish_scan(&id);
                         tracing::error!(library_id = %id, %error, "library scan task failed")
                     }
                 }
@@ -222,20 +275,32 @@ impl AppState {
     }
 
     // The caller holds the library write lock.
-    fn scan_and_scrape(&self, id: &str, mode: Option<LibraryScanMode>) -> Result<(), DbError> {
+    fn scan_and_scrape(
+        &self,
+        run: &ScanRun,
+        mode: Option<LibraryScanMode>,
+        on_progress: impl FnMut(game_catalog::ScanProgress),
+    ) -> Result<(), DbError> {
+        let id = run.id;
         let Some(library) = self.db.get_library(id)? else {
             return Ok(());
         };
         if mode.is_none() && library.scan.last_scanned_at.is_some() {
             return Ok(());
         }
-        self.scan_library(&library.config)?;
+        let mode = mode.unwrap_or_default();
+        if !self.scan_library_with_options(&library, run, mode, on_progress)? {
+            return Ok(());
+        }
         let scraper = self.resolve_scraper_config(library.config.scraper)?;
-        let (mode, missing_only) = match mode.unwrap_or_default() {
+        let (mode, missing_only) = match mode {
             LibraryScanMode::Incremental => (ScrapeMode::FillMissing, true),
             LibraryScanMode::FillMissing => (ScrapeMode::FillMissing, false),
             LibraryScanMode::ReplaceAll => (ScrapeMode::ReplaceAll, false),
         };
+        if run.cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         match self.scrape_jobs.start_library_scrape_with_mode(
             &self.scraper,
             id,
@@ -252,13 +317,62 @@ impl AppState {
     #[doc(hidden)]
     pub fn scan_library(&self, library: &LibraryConfig) -> Result<(), DbError> {
         let started = Instant::now();
-        let (snapshot, games, errors) = game_catalog::scan_single_library_with_progress(
+        let scan = game_catalog::scan_single_library_with_progress(
             library,
             &self.config.data_dir,
-            |progress| {
-                self.update_scan_progress(&library.id, progress);
-            },
+            |progress| self.update_scan_progress(&library.id, progress),
         );
+        self.publish_scan(library, started, scan, None).map(|_| ())
+    }
+
+    fn scan_library_with_options(
+        &self,
+        library: &StoredLibrary,
+        run: &ScanRun,
+        mode: LibraryScanMode,
+        on_progress: impl FnMut(game_catalog::ScanProgress),
+    ) -> Result<bool, DbError> {
+        let started = Instant::now();
+        let previous =
+            if mode != LibraryScanMode::ReplaceAll && library.scan.last_scanned_at.is_some() {
+                self.read_catalog()
+                    .games
+                    .iter()
+                    .filter(|game| game.library_id == run.id)
+                    .filter_map(|game| {
+                        Some((
+                            game.id.clone(),
+                            game_catalog::ReusableMeasurement::from_game(game)?,
+                        ))
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+        let library = &library.config;
+        let Some(scan) = game_catalog::scan_single_library_with_options(
+            library,
+            &self.config.data_dir,
+            &run.cancelled,
+            &previous,
+            on_progress,
+        ) else {
+            return Ok(false);
+        };
+        self.publish_scan(library, started, scan, Some(run))
+    }
+
+    fn publish_scan(
+        &self,
+        library: &LibraryConfig,
+        started: Instant,
+        (snapshot, games, errors): (
+            game_catalog::LibrarySnapshot,
+            Vec<game_catalog::GameRecord>,
+            Vec<game_catalog::ScanError>,
+        ),
+        run: Option<&ScanRun>,
+    ) -> Result<bool, DbError> {
         let scanned_at = format_utc(SystemTime::now());
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let stats = LibraryScanStats {
@@ -272,6 +386,18 @@ impl AppState {
             .iter()
             .map(|game| game.to_stored(&scanned_at))
             .collect();
+        if let Some(run) = run {
+            // This is the commit boundary shared with the cancel endpoint.
+            let mut scans = self
+                .scanning_libraries
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let active = scans.get_mut(run.id).expect("active library scan");
+            if run.cancelled.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            active.publishing = true;
+        }
         self.db
             .replace_library_scan(&library.id, &stats, &stored, &errors, &scanned_at)?;
         tracing::info!(library_id = %library.id, game_count = snapshot.game_count,
@@ -287,7 +413,7 @@ impl AppState {
                 scanned_at,
                 duration_ms,
             );
-        Ok(())
+        Ok(true)
     }
 
     #[doc(hidden)]
@@ -298,8 +424,10 @@ impl AppState {
 
 const SCAN_PREVIEW_SLUG: &str = "scan-preview";
 
+const LIBRARY_HEALTH_SLUG: &str = "health";
+
 pub(crate) fn reserved_library_slug(slug: &str) -> bool {
-    slug == SCAN_PREVIEW_SLUG
+    matches!(slug, SCAN_PREVIEW_SLUG | LIBRARY_HEALTH_SLUG)
 }
 
 pub fn api_router(state: AppState) -> Router {
@@ -347,12 +475,20 @@ pub fn api_router(state: AppState) -> Router {
             post(scan_preview),
         )
         .route(
+            &format!("/api/v1/admin/libraries/{LIBRARY_HEALTH_SLUG}"),
+            get(admin_library_health),
+        )
+        .route(
             "/api/v1/admin/libraries/{id}",
             get(admin_get_library)
                 .put(update_library)
                 .delete(delete_library),
         )
         .route("/api/v1/admin/libraries/{id}/rescan", post(rescan_library))
+        .route(
+            "/api/v1/admin/libraries/{id}/scan/cancel",
+            post(cancel_library_scan),
+        )
         .route(
             "/api/v1/admin/libraries/{id}/cover",
             put(put_library_cover)

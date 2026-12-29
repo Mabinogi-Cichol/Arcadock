@@ -619,8 +619,12 @@ async fn slow_progress_writes_allow_bounded_refill_before_acknowledgement() {
         matches!(job.summary.status, ScrapeJobStatus::Cancelled)
     })
     .await;
-    assert_eq!(cancelled.summary.processed, accepted);
-    assert_eq!(db.list_job_items(&id).unwrap().len(), accepted);
+    // Only a batch that started committing before cancellation may be persisted.
+    assert!(cancelled.summary.processed <= PROGRESS_BATCH_SIZE);
+    assert_eq!(
+        db.list_job_items(&id).unwrap().len(),
+        cancelled.summary.processed
+    );
     drop(held);
     assert_eq!(jobs.results.available_permits(), RESULT_CAPACITY);
 }

@@ -361,6 +361,9 @@ impl ScrapeJobManager {
                 let mut cancelled = cancelled.clone();
                 let mut batches: Arc<[ProviderBatch]> = Arc::default();
                 for (index, item_id) in item_ids.iter().cloned().enumerate() {
+                    if *cancelled.borrow() || *stopped.borrow() {
+                        break;
+                    }
                     if index % PROVIDER_BATCH_SIZE == 0 {
                         let end = (index + PROVIDER_BATCH_SIZE).min(item_ids.len());
                         let plans = scraper.plan_provider_batches(&config, &item_ids[index..end]);
@@ -375,7 +378,7 @@ impl ScrapeJobManager {
                             };
                             let mut batch_cancelled = cancelled.clone();
                             let mut batch_stopped = stopped.clone();
-                            let fetched = run_local(move || async move {
+                            let fetch = run_local(move || async move {
                                 let fetch = async {
                                     let mut batches = Vec::with_capacity(plans.len());
                                     for (batch, runtime, ctx) in plans {
@@ -389,8 +392,13 @@ impl ScrapeJobManager {
                                     _ = batch_stopped.wait_for(|failed| *failed) => Arc::default(),
                                     batches = fetch => batches,
                                 }
-                            })
-                            .await;
+                            });
+                            let fetched = tokio::select! {
+                                biased;
+                                _ = cancelled.wait_for(|requested| *requested) => break,
+                                _ = stopped.wait_for(|failed| *failed) => break,
+                                fetched = fetch => fetched,
+                            };
                             drop(worker);
                             fetched.unwrap_or_default()
                         };
@@ -420,14 +428,22 @@ impl ScrapeJobManager {
                     };
                     let scraper = scraper.clone();
                     let config = config.clone();
-                    let cancelled = cancelled.clone();
+                    let mut cancelled = cancelled.clone();
                     let send = send.clone();
                     let batches = batches.clone();
                     tokio::spawn(async move {
-                        let item = run_local(move || {
-                            scrape_item(scraper, item_id, config, mode, cancelled, batches)
-                        })
-                        .await;
+                        if *cancelled.borrow() {
+                            return;
+                        }
+                        let item_cancelled = cancelled.clone();
+                        let work = run_local(move || {
+                            scrape_item(scraper, item_id, config, mode, item_cancelled, batches)
+                        });
+                        let item = tokio::select! {
+                            biased;
+                            _ = cancelled.wait_for(|requested| *requested) => return,
+                            item = work => item,
+                        };
                         drop(worker);
                         let _ = send.send((reservation, item)).await;
                     });
@@ -483,7 +499,13 @@ impl ScrapeJobManager {
         let mut failed = false;
         let mut items = Vec::with_capacity(PROGRESS_BATCH_SIZE);
         let mut reservations = Vec::with_capacity(PROGRESS_BATCH_SIZE);
-        while let Some(first) = receive.recv().await {
+        loop {
+            let first = tokio::select! {
+                biased;
+                _ = cancelled.wait_for(|requested| *requested) => break,
+                next = receive.recv() => next,
+            };
+            let Some(first) = first else { break };
             let deadline = tokio::time::Instant::now() + PROGRESS_BATCH_WINDOW;
             let mut next = Some(first);
             while let Some((reservation, result)) = next {
@@ -515,6 +537,9 @@ impl ScrapeJobManager {
                     }
                     Err(_) => None,
                 };
+            }
+            if *cancelled.borrow() {
+                break;
             }
             if items.is_empty() {
                 continue;
@@ -577,7 +602,7 @@ async fn scrape_item(
     item_id: String,
     config: Arc<ScraperConfig>,
     mode: Option<ScrapeMode>,
-    cancelled: watch::Receiver<bool>,
+    mut cancelled: watch::Receiver<bool>,
     batches: Arc<[ProviderBatch]>,
 ) -> Option<ScrapeJobItem> {
     if *cancelled.borrow() {
@@ -591,10 +616,13 @@ async fn scrape_item(
             warnings: Vec::new(),
         });
     }
-    let (status, warnings) = match scraper
-        .auto_scrape_with_batch(&item_id, &config, None, mode, &batches)
-        .await
-    {
+    let signal = cancelled.clone();
+    let result = tokio::select! {
+        biased;
+        _ = cancelled.wait_for(|requested| *requested) => return None,
+        result = scraper.auto_scrape_with_batch(&item_id, &config, None, mode, &batches, Some(&signal)) => result,
+    };
+    let (status, warnings) = match result {
         Ok(result) => {
             let status = match result.status {
                 AutoScrapeStatus::Succeeded => ScrapeItemStatus::Succeeded,
