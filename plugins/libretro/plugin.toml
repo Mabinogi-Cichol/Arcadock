@@ -1,0 +1,27 @@
+api_version = 1
+id = "libretro"
+name = "Libretro Thumbnails"
+version = "1.0.0"
+description = "100% 免 Key、无限流的复古主机/掌机/街机封面与实机截图源，基于 Libretro 官方静态 CDN 按平台与地区偏好匹配。"
+author = "Arcadock"
+capabilities = ["metadata", "artwork"]
+external_id_key = "libretro"
+allowed_hosts = ["thumbnails.libretro.com"]
+supported_platforms = [
+  "wii", "gc", "3ds", "nds", "gba", "gbc", "gb", "n64", "snes", "nes",
+  "ps3", "ps2", "psx", "psp", "psvita", "dreamcast", "saturn", "megadrive",
+  "mastersystem", "gamegear", "pcengine", "neogeo", "atari2600", "wonderswan", "ngp", "arcade",
+]
+
+[[settings]]
+key = "region_priority"
+label = "区域偏好"
+type = "select"
+default = "auto"
+options = [
+  { value = "auto", label = "随库语言自动选择" },
+  { value = "zh", label = "中文区优先" },
+  { value = "jp", label = "日区优先" },
+  { value = "us", label = "美区优先" },
+  { value = "eu", label = "欧区优先" },
+]

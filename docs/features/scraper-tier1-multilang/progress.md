@@ -1,6 +1,6 @@
 # 第一梯队多语言刮削源（ScreenScraper / GOG / Bangumi / IGDB）与插件 API 引导施工记录
 
-> 状态：施工中（阶段 7 已完成）
+> 状态：施工中（阶段 8 已完成）
 > 关联设计：[design.md](design.md)
 > 分支：`feature/scraper-tier1-multilang`
 
@@ -14,7 +14,7 @@
 - [x] 阶段 5：ScreenScraper 内置刮削插件实现与离线单测 + `core/src/plugin/mod.rs` 内置插件断言更新
 - [x] 阶段 6：全量验证门禁（`cargo fmt/clippy/test`、Web 构建、`web-ui-verify` 截图验收与真实联网 `inspect scrape` 冒烟）
 - [x] 阶段 7：移除 `igdb` 与 `screenscraper`（含清理 `outbound.rs` 专属限流与更新测试断言）
-- [ ] 阶段 8：实现 `libretro` 免 Key 复古 ROM 刮削插件与离线单测
+- [x] 阶段 8：实现 `libretro` 免 Key 复古 ROM 刮削插件与离线单测
 - [ ] 阶段 9：实现 `nintendo-switch` 免 Key 多语言 Switch 刮削插件与离线单测
 - [ ] 阶段 10：实现 `hasheous` 免 Key ROM 哈希识别插件与离线单测
 - [ ] 阶段 11：全量验证门禁（`cargo fmt/clippy/test`、9 个免 Key 内置插件断言、真实联网 `inspect scrape` 冒烟与归档）
@@ -73,3 +73,7 @@
   - 删除 `plugins/igdb/` 与 `plugins/screenscraper/`；清理 `core/src/plugin/outbound.rs` 中 `api.screenscraper.fr` 专属限流与单测（保留阶段 1 通用能力）。
   - 更新 `core/src/plugin/mod.rs`（移除 5 项离线单测，断言 6 个内置插件）与 `core/tests/http.rs`（断言 6 个内置插件）。
   - 验证：`cargo test --lib plugin::` 88 项通过、`scraper_settings_redact_credentials_and_survive_reload` 通过、`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过。
+- **阶段 8 完成（Codex 会话 `01a2c296-7674-7c12-ba9e-cbb35ae87eb0`）**：
+  - 新增 `plugins/libretro/{plugin.toml,main.lua}`，覆盖 26 个已核实复古平台 ID，解析 `Named_Boxarts/` HTML 索引、按语言区域偏好排序、剥离括号清洗标题、映射 `cover_p`（`Named_Boxarts`）与 `screenshots`（`Named_Snaps`/`Named_Titles`）及 `test(ctx)`。
+  - 更新 `core/src/plugin/mod.rs`（断言 7 插件 + 2 项离线单测）与 `core/tests/http.rs`（断言 7 插件）。
+  - 验证：`cargo test --lib plugin::` 90 项通过、`scraper_settings_redact_credentials_and_survive_reload` 通过、`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过。
