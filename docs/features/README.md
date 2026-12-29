@@ -27,6 +27,6 @@
 | 游戏详情页排版与信息架构优化（全宽图集、宽屏双栏与下载/入库入口收口） | 已完成 | [design.md](game-detail-layout-polish/design.md) | [progress.md](game-detail-layout-polish/progress.md) |
 | 多语言免 Key 刮削源（Bangumi / GOG / Libretro / Switch / Hasheous）与插件 API 引导 | 已完成 | [design.md](scraper-tier1-multilang/design.md) | [progress.md](scraper-tier1-multilang/progress.md) |
 | 代码结构治理与超大文件模块化拆分 | 已完成 | [design.md](codebase-structure-modularization/design.md) | [progress.md](codebase-structure-modularization/progress.md) |
-| 游戏库管理加载优化、扫描提速与分阶段进度、任务即时取消修复 | 待实现 | [design.md](library-scan-and-cancel/design.md) | [progress.md](library-scan-and-cancel/progress.md) |
+| 游戏库管理加载优化、扫描提速与分阶段进度、任务即时取消修复 | 已完成 | [design.md](library-scan-and-cancel/design.md) | [progress.md](library-scan-and-cancel/progress.md) |
 
 功能目录位于 `docs/features/<feature-name>/`（kebab-case），至少包含 `design.md` 和 `progress.md`，额外的调研、修复计划及验收材料也放在所属功能目录内。新增功能时同步更新本索引，具体完成范围与验证证据以各功能的施工记录为准。
