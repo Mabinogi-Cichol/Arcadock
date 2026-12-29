@@ -1,6 +1,6 @@
 # 第一梯队多语言刮削源（ScreenScraper / GOG / Bangumi / IGDB）与插件 API 引导施工记录
 
-> 状态：施工中（阶段 4 已完成）
+> 状态：施工中（阶段 5 已完成）
 > 关联设计：[design.md](design.md)
 > 分支：`feature/scraper-tier1-multilang`
 
@@ -11,7 +11,7 @@
 - [x] 阶段 2：Bangumi 内置刮削插件实现与离线单测
 - [x] 阶段 3：GOG 内置刮削插件实现与离线单测
 - [x] 阶段 4：IGDB 内置刮削插件实现与离线单测
-- [ ] 阶段 5：ScreenScraper 内置刮削插件实现与离线单测 + `core/src/plugin/mod.rs` 内置插件断言更新
+- [x] 阶段 5：ScreenScraper 内置刮削插件实现与离线单测 + `core/src/plugin/mod.rs` 内置插件断言更新
 - [ ] 阶段 6：全量验证门禁（`cargo fmt/clippy/test`、Web 构建、`web-ui-verify` 截图验收与真实联网 `inspect scrape` 冒烟）
 
 ## 进展日志
@@ -45,3 +45,7 @@
   - 新增 `plugins/igdb/{plugin.toml,main.lua}`，支持 Twitch OAuth2 自动换取并缓存 Token（复用 `arcadock.cache`）、32 个内置平台映射、`igdb:`/`igdb=` 直达、`game_localizations` 中文地区标题与封面优先、`alternative_names` 别名去重、公司角色解析、`civil_from_days` 日期格式化、16 张截图上限、必填凭据引导外链及 `test(ctx)`。
   - 更新 `core/src/plugin/mod.rs` 内置插件断言并补充 2 项 `MockTransport` 离线单测。
   - 验证：`cargo test --lib plugin::` 91 项通过、`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过。
+- **阶段 5 完成（Codex 会话 `01a2c261-7989-70c0-bdb2-d9c493ada3da`）**：
+  - 新增 `plugins/screenscraper/{plugin.toml,main.lua}`，覆盖 30 个合法复古平台 ID（核对 `mastersystem`、`pcengine` 等正式 ID）、`ss:`/`ss=` 直达、基于 `ctx.rom_file` CRC32 与文件大小的精确直达 + 标题搜索回退、原生多语言 `noms`/`synopsis`/`genres` 与分区媒体映射、必填/可选凭据与申请引导外链及 `test(ctx)`（零泄漏校验）。
+  - 更新 `core/src/plugin/mod.rs` 内置 8 插件列表断言并补充 3 项 `MockTransport` 离线单测。
+  - 验证：`cargo test --lib plugin::` 94 项通过、`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过。

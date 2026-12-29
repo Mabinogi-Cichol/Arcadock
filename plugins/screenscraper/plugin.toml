@@ -1,0 +1,49 @@
+api_version = 1
+id = "screenscraper"
+name = "ScreenScraper"
+version = "1.0.0"
+description = "复古主机/掌机/街机 ROM 首选多语言刮削源，支持按 ROM CRC32 哈希精确直达、原生多语言标题/简介与分区封面。"
+author = "Arcadock"
+capabilities = ["metadata", "artwork"]
+supported_platforms = [
+  "switch", "wiiu", "wii", "gc", "3ds", "nds", "gba", "gbc", "gb", "n64", "snes", "nes",
+  "ps3", "ps2", "psx", "psp", "psvita", "dreamcast", "saturn", "megadrive", "mastersystem",
+  "gamegear", "pcengine", "neogeo", "xbox360", "xbox", "atari2600", "wonderswan", "ngp", "arcade",
+]
+external_id_key = "screenscraper"
+id_patterns = [{ prefix = "ss", separators = [":", "="] }]
+allowed_hosts = ["api.screenscraper.fr", "neoclone.screenscraper.fr", "media.screenscraper.fr"]
+
+[[settings]]
+key = "dev_id"
+label = "开发者 ID (devid)"
+type = "string"
+default = ""
+required = true
+help_url = "https://www.screenscraper.fr/membreinscription.php"
+help_label = "前往 ScreenScraper 注册并申请凭据"
+description = "必填。先在官网注册账号，再于论坛/个人资料申请开发者 API 凭据（devid 与 devpassword）并填入。"
+
+[[settings]]
+key = "dev_password"
+label = "开发者密码 (devpassword)"
+type = "secret"
+default = ""
+required = true
+description = "必填。与 devid 配对的开发者 API 密码；插件会自动通过 HTTPS 参数传入，不会在日志或报错中泄露。"
+
+[[settings]]
+key = "user_id"
+label = "个人用户名 (ssid)"
+type = "string"
+default = ""
+required = false
+description = "可选。填写个人 ScreenScraper 用户名可绑定个人每日配额与并发等级。"
+
+[[settings]]
+key = "user_password"
+label = "个人密码 (sspassword)"
+type = "secret"
+default = ""
+required = false
+description = "可选。与个人用户名配对的密码。"

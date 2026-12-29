@@ -1136,7 +1136,16 @@ mod tests {
                 .iter()
                 .map(|plugin| plugin.manifest.id.as_str())
                 .collect::<Vec<_>>(),
-            ["bangumi", "dlsite", "getchu", "gog", "igdb", "steam", "vndb"]
+            [
+                "bangumi",
+                "dlsite",
+                "getchu",
+                "gog",
+                "igdb",
+                "screenscraper",
+                "steam",
+                "vndb"
+            ]
         );
         assert!(builtin
             .iter()
@@ -1861,6 +1870,250 @@ mod tests {
         let status = runtime.call_test(&ctx).await.unwrap();
         assert!(!status.ok);
         assert_eq!(status.message, "Twitch OAuth2 HTTP 401");
+    }
+
+    #[tokio::test]
+    async fn screenscraper_test_requires_credentials_and_hides_http_error_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ScraperManager::load(dir.path().into(), manager_catalog())
+            .await
+            .unwrap();
+        let registry = manager.registry();
+        let (mut runtime, mut ctx) = manager
+            .invocation(
+                &registry,
+                registry.plugin("screenscraper").unwrap(),
+                &ScraperConfig::default(),
+                BTreeMap::new(),
+                true,
+            )
+            .unwrap();
+        runtime.http.mock = Some(|_, _, _| panic!("unexpected ScreenScraper HTTP request"));
+        for (id, password) in [("", ""), (" ", "developer-secret"), ("developer", "\t")] {
+            ctx.settings.insert("dev_id".into(), json!(id));
+            ctx.settings.insert("dev_password".into(), json!(password));
+            let status = runtime.call_test(&ctx).await.unwrap();
+            assert!(!status.ok);
+            assert_eq!(
+                status.message,
+                "未配置 ScreenScraper devid 或 devpassword，请填写后重试。"
+            );
+        }
+
+        ctx.settings
+            .insert("dev_password".into(), json!(" developer-secret "));
+        ctx.settings.insert("user_id".into(), json!(" player "));
+        ctx.settings
+            .insert("user_password".into(), json!(" player-secret "));
+        runtime.http.mock = Some(|method, url, options| {
+            assert_eq!(method, "GET");
+            assert_eq!(url, "https://api.screenscraper.fr/api2/ssuserInfos.php");
+            let query = options.query;
+            assert_eq!(query["devid"], "developer");
+            assert_eq!(query["devpassword"], "developer-secret");
+            assert_eq!(query["softname"], "Arcadock");
+            assert_eq!(query["output"], "json");
+            if query.contains_key("ssid") {
+                assert_eq!(query["ssid"], "player");
+                assert_eq!(query["sspassword"], "player-secret");
+                return Ok(HttpResponse {
+                    status: 401,
+                    ..response(json!({"message": "developer-secret player-secret"}))
+                });
+            }
+            assert!(!query.contains_key("sspassword"));
+            Ok(response(json!({})))
+        });
+        let status = runtime.call_test(&ctx).await.unwrap();
+        assert!(!status.ok);
+        assert_eq!(status.message, "ScreenScraper 连接或凭据校验失败，HTTP 401");
+        ctx.settings.remove("user_password");
+        let status = runtime.call_test(&ctx).await.unwrap();
+        assert!(status.ok);
+        assert_eq!(status.message, "ScreenScraper 连接与凭据校验正常");
+    }
+
+    #[tokio::test]
+    async fn screenscraper_search_uses_ids_and_rom_hash_before_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ScraperManager::load(dir.path().into(), manager_catalog())
+            .await
+            .unwrap();
+        let registry = manager.registry();
+        let (mut runtime, mut ctx) = manager
+            .invocation(
+                &registry,
+                registry.plugin("screenscraper").unwrap(),
+                &ScraperConfig::default(),
+                BTreeMap::new(),
+                true,
+            )
+            .unwrap();
+        ctx.settings.insert("dev_id".into(), json!("developer"));
+        ctx.settings
+            .insert("dev_password".into(), json!("developer-secret"));
+        ctx.platform = Some("mastersystem".into());
+        ctx.rom_file = Some(runtime::RomFileHint {
+            file_name: "Game A.sms".into(),
+            file_size: 9,
+            crc32: "CBF43926".into(),
+        });
+        const COVER: &str = "https://media.screenscraper.fr/cover.png";
+        runtime.http.mock = Some(|method, url, options| {
+            assert_eq!(method, "GET");
+            assert_eq!(url, "https://api.screenscraper.fr/api2/jeuInfos.php");
+            assert!(!options.query.contains_key("recherche"));
+            if let Some(id) = options.query.get("gameid") {
+                assert_eq!(id, "42");
+                assert!(!options.query.contains_key("crc"));
+            } else {
+                assert_eq!(options.query["crc"], "CBF43926");
+                assert_eq!(options.query["romtaille"], 9);
+                assert_eq!(options.query["romnom"], "Game A.sms");
+                assert_eq!(options.query["romtype"], "rom");
+                assert_eq!(options.query["systemeid"], 2);
+            }
+            Ok(response(json!({"response": {"jeu": {
+                "id": 42, "noms": [{"region": "wor", "text": "Game A"}],
+                "medias": [{"type": "box-2D", "region": "wor", "url": COVER}]
+            }}})))
+        });
+        for query in ["Game A", "ss:42", "SS=42", "Saved ID"] {
+            if query == "Saved ID" {
+                ctx.rom_file = None;
+                ctx.external_ids.insert("screenscraper".into(), "42".into());
+            }
+            let results = runtime.call_search(&ctx, query).await.unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].id, "42");
+            assert_eq!(results[0].title, "Game A");
+            assert_eq!(results[0].thumb_url.as_deref(), Some(COVER));
+            assert_eq!(results[0].confidence, Some(1.0));
+        }
+
+        ctx.external_ids.clear();
+        ctx.platform = Some("pcengine".into());
+        runtime.http.mock = Some(|method, url, options| {
+            assert_eq!(method, "GET");
+            assert_eq!(options.query["systemeid"], 31);
+            if url == "https://api.screenscraper.fr/api2/jeuInfos.php" {
+                assert_eq!(options.query["crc"], "CBF43926");
+                return Ok(HttpResponse {
+                    status: 404,
+                    ..response(json!({}))
+                });
+            }
+            assert_eq!(url, "https://api.screenscraper.fr/api2/jeuRecherche.php");
+            assert_eq!(options.query["recherche"], "Game B");
+            assert!(!options.query.contains_key("crc"));
+            let games: Vec<_> = (1..=12)
+                .map(|id| json!({"id": id, "noms": [{"region": "br", "text": "Game B"}]}))
+                .collect();
+            Ok(response(json!({"response": {"jeux": games}})))
+        });
+        for rom in [
+            None,
+            Some(runtime::RomFileHint {
+                file_name: "Game B.pce".into(),
+                file_size: 9,
+                crc32: "CBF43926".into(),
+            }),
+        ] {
+            ctx.rom_file = rom;
+            let results = runtime.call_search(&ctx, "Game B").await.unwrap();
+            assert_eq!(results.len(), 10);
+            assert_eq!(results[0].title, "Game B");
+            assert_eq!(results[0].confidence, None);
+            assert_eq!(results[9].id, "10");
+        }
+    }
+
+    #[tokio::test]
+    async fn screenscraper_fetch_maps_localized_metadata_and_requested_artwork() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ScraperManager::load(dir.path().into(), manager_catalog())
+            .await
+            .unwrap();
+        let registry = manager.registry();
+        let (mut runtime, mut ctx) = manager
+            .invocation(
+                &registry,
+                registry.plugin("screenscraper").unwrap(),
+                &ScraperConfig::default(),
+                BTreeMap::new(),
+                true,
+            )
+            .unwrap();
+        ctx.settings.insert("dev_id".into(), json!("developer"));
+        ctx.settings
+            .insert("dev_password".into(), json!("developer-secret"));
+        ctx.language = "zh-Hant".into();
+        const MEDIA: &str = "https://media.screenscraper.fr";
+        runtime.http.mock = Some(|method, url, options| {
+            assert_eq!(method, "GET");
+            assert_eq!(url, "https://api.screenscraper.fr/api2/jeuInfos.php");
+            assert_eq!(options.query["gameid"], "42");
+            let media = |kind, region, path| json!({"type": kind, "region": region, "url": format!("{MEDIA}/{path}.png")});
+            let mut medias = vec![
+                media("box-2D", "us", "cover-us"),
+                media("box-2D", "tw", "cover-tw"),
+                media("fanart", "", "hero"),
+                media("wheel", "tw", "logo-sd"),
+                media("wheel-hd", "wor", "logo-hd"),
+                media("ss", "wor", "shot-0"),
+                media("sstitle", "wor", "shot-0"),
+            ];
+            for i in 1..=16 {
+                medias.push(json!({"type": "sstitle", "url": format!("{MEDIA}/shot-{i}.png")}));
+            }
+            Ok(response(json!({"response": {"jeu": {
+                "id": "42",
+                "noms": [{"region": "us", "text": "English"}, {"region": "jp", "text": "原題"},
+                         {"region": "hk", "text": "香港譯名"}, {"region": "tw", "text": "台灣譯名"}],
+                "synopsis": [{"langue": "en", "text": "English story"}, {"langue": "zh", "text": " "},
+                             {"langue": "ja", "text": "物語"}],
+                "genres": [{"noms": [{"langue": "en", "text": "Action"}, {"langue": "zh", "text": "動作"}]},
+                           {"noms": [{"langue": "zh", "text": "動作"}]},
+                           {"noms": [{"langue": "en", "text": "Adventure"}]}],
+                "dates": [{"region": "br", "text": "1993-01-10"}],
+                "developpeur": {"text": "Studio"}, "editeur": {"text": "Label"}, "medias": medias
+            }}})))
+        });
+        let mut request = all_artwork("42");
+        request.slots.push("screenshots".into());
+        let payload = runtime.call_fetch(&ctx, &request).await.unwrap();
+        assert_eq!(payload.external_id, "42");
+        assert_eq!(payload.metadata.title.as_deref(), Some("台灣譯名"));
+        assert_eq!(
+            payload.metadata.details.original_title.as_deref(),
+            Some("原題")
+        );
+        assert_eq!(payload.metadata.summary.as_deref(), Some("物語"));
+        assert_eq!(
+            payload.metadata.details.release_date.as_deref(),
+            Some("1993-01-10")
+        );
+        assert_eq!(payload.metadata.details.developers, ["Studio"]);
+        assert_eq!(payload.metadata.details.publishers, ["Label"]);
+        assert_eq!(payload.metadata.tags, ["動作", "Adventure"]);
+        assert_eq!(payload.assets.len(), 4);
+        assert_eq!(urls(&payload, "cover_p"), [format!("{MEDIA}/cover-tw.png")]);
+        assert_eq!(urls(&payload, "hero"), [format!("{MEDIA}/hero.png")]);
+        assert_eq!(urls(&payload, "logo"), [format!("{MEDIA}/logo-hd.png")]);
+        assert_eq!(
+            urls(&payload, "screenshots"),
+            (0..16)
+                .map(|i| format!("{MEDIA}/shot-{i}.png"))
+                .collect::<Vec<_>>()
+        );
+
+        request.slots = vec!["logo".into()];
+        let payload = runtime.call_fetch(&ctx, &request).await.unwrap();
+        assert_eq!(payload.assets.len(), 1);
+        assert!(payload.assets.contains_key("logo"));
+        request.want_artwork = false;
+        let payload = runtime.call_fetch(&ctx, &request).await.unwrap();
+        assert!(payload.assets.is_empty());
     }
 
     fn steam_mock(
