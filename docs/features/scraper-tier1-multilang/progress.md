@@ -1,6 +1,6 @@
 # 第一梯队多语言刮削源（ScreenScraper / GOG / Bangumi / IGDB）与插件 API 引导施工记录
 
-> 状态：施工中（阶段 10 已完成）
+> 状态：已完成
 > 关联设计：[design.md](design.md)
 > 分支：`feature/scraper-tier1-multilang`
 
@@ -17,7 +17,7 @@
 - [x] 阶段 8：实现 `libretro` 免 Key 复古 ROM 刮削插件与离线单测
 - [x] 阶段 9：实现 `nintendo-switch` 免 Key 多语言 Switch 刮削插件与离线单测
 - [x] 阶段 10：实现 `hasheous` 免 Key ROM 哈希识别插件与离线单测
-- [ ] 阶段 11：全量验证门禁（`cargo fmt/clippy/test`、9 个免 Key 内置插件断言、真实联网 `inspect scrape` 冒烟与归档）
+- [x] 阶段 11：全量验证门禁（`cargo fmt/clippy/test`、9 个免 Key 内置插件断言、真实联网 `inspect scrape` 冒烟与归档）
 
 ## 进展日志
 
@@ -86,3 +86,10 @@
   - 新增 `plugins/hasheous/{plugin.toml,main.lua}`，覆盖 26 个已核实复古平台 ID，仅使用免 Key 公开端点 `/api/v1/Lookup/ByHash/crc/{crc}` 与 `/api/v1/Healthcheck`，按手动 `crc:` / `external_ids.hasheous` / `ctx.rom_file.crc32` 顺序精确识别（无 CRC 零请求返回空），映射 `AIDescription` 与 `Logo`。
   - 更新 `core/src/plugin/mod.rs`（断言全部 9 个免 Key 内置插件 + 离线单测）与 `core/tests/http.rs`（断言 9 插件）。
   - 验证：`cargo test --lib plugin::` 92 项通过、`scraper_settings_redact_credentials_and_survive_reload` 通过、`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过。
+- **阶段 11 完成（全量门禁与真实联网冒烟）**：
+  - 独立 `CARGO_TARGET_DIR` 下通过：`cargo fmt --manifest-path core/Cargo.toml --all -- --check`、`cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings`、`cargo test --manifest-path core/Cargo.toml`（含 `tests/http.rs` 74/74 全过与 `plugin::` 92 项单测）以及 `cargo build --bin arcadock`。
+  - 真实联网冒烟（`arcadock.exe inspect scrape --online`）：`plugin_load_errors: []`（9 个免 Key 内置插件全加载），`errors: []`：
+    - GBA 库（`hasheous` + `libretro` + `bangumi`）：`hasheous` 占位 ROM 平滑未命中；`libretro` 命中 `Legend of Zelda, The - The Minish Cap`（USA/Europe）；`bangumi` 命中 `718 塞尔达传说 缩小帽`。
+    - Switch 库（`nintendo-switch`）：同时命中港台繁中官方目录（`hk:70010000034768`、`hk:70010000009162`）与日区官方实时搜索 API（`jp:70010000084617`、`jp:70010000028021`）。
+    - PC 库（`bangumi` + `gog`）：均返回简体中文 `巫师2` 候选。
+  - 至此，Arcadock 内置 9 个刮削源（`bangumi`、`dlsite`、`getchu`、`gog`、`hasheous`、`libretro`、`nintendo-switch`、`steam`、`vndb`）实现 **0 个强制要求 API Key** 开箱即用。
