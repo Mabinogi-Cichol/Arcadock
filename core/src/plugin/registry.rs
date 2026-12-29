@@ -118,6 +118,7 @@ impl ScraperManager {
         let result = async {
             let (manifest, script) = files?;
             let manifest = PluginManifest::parse(&manifest, Some(&id))?;
+            // Each registered ID owns one script and shares its cache across hook sandboxes.
             let runtime = PluginRuntime::with_script(
                 &manifest,
                 Arc::new(PluginScript::new(script)),

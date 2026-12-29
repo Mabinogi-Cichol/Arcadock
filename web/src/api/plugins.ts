@@ -34,6 +34,9 @@ export interface PluginSettingSchema {
   type: 'string' | 'boolean' | 'select' | 'secret'
   default: PluginSettingValue | null
   description: string | null
+  required?: boolean
+  help_url?: string | null
+  help_label?: string | null
   options: { value: string; label: string }[]
 }
 export interface IdPattern {

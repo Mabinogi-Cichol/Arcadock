@@ -52,6 +52,12 @@ pub struct PluginSettingSchema {
     pub default: Option<Value>,
     pub description: Option<String>,
     #[serde(default)]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help_label: Option<String>,
+    #[serde(default)]
     pub options: Vec<PluginSelectOption>,
 }
 
@@ -140,6 +146,13 @@ impl PluginManifest {
                 .is_some_and(|value| !setting.accepts(value))
             {
                 return Err(format!("invalid default for setting {:?}", setting.key));
+            }
+            if setting.help_url.as_ref().is_some_and(|url| {
+                !url::Url::parse(url).is_ok_and(|url| {
+                    url.scheme() == "https" && url.host_str().is_some_and(|host| !host.is_empty())
+                })
+            }) {
+                return Err(format!("invalid help_url for setting {:?}", setting.key));
             }
         }
         Ok(manifest)
@@ -264,6 +277,38 @@ default = ""
                 .err()
                 .unwrap()
                 .contains("supported_platforms"));
+        }
+    }
+
+    #[test]
+    fn validates_setting_help_url() {
+        let legacy = PluginManifest::parse(MANIFEST, None).unwrap();
+        assert!(!legacy.settings[0].required);
+        assert!(legacy.settings[0].help_url.is_none());
+        assert!(legacy.settings[0].help_label.is_none());
+
+        let parse = |url| {
+            PluginManifest::parse(
+                &format!(
+                    "{MANIFEST}\nrequired = true\nhelp_url = \"{url}\"\nhelp_label = \"Get token\""
+                ),
+                None,
+            )
+        };
+        let url = "https://example.com/token";
+        let manifest = parse(url).unwrap();
+        let setting = &manifest.settings[0];
+        assert!(setting.required);
+        assert_eq!(setting.help_url.as_deref(), Some(url));
+        assert_eq!(setting.help_label.as_deref(), Some("Get token"));
+        for url in [
+            "http://example.com",
+            "javascript:alert(1)",
+            "",
+            "https://",
+            "https://[broken",
+        ] {
+            assert!(parse(url).err().unwrap().contains("help_url"), "{url:?}");
         }
     }
 

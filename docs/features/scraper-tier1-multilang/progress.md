@@ -1,13 +1,13 @@
 # 第一梯队多语言刮削源（ScreenScraper / GOG / Bangumi / IGDB）与插件 API 引导施工记录
 
-> 状态：施工中（阶段 0 已完成）
+> 状态：施工中（阶段 1 已完成）
 > 关联设计：[design.md](design.md)
 > 分支：`feature/scraper-tier1-multilang`
 
 ## 阶段检查表
 
 - [x] 阶段 0：四大源实时接口与 CDN 探测、认证/多语言字段核实与脱敏夹具留存
-- [ ] 阶段 1：宿主与插件页通用能力补强（Manifest 引导字段、`arcadock.cache` 内存 TTL 缓存、ScreenScraper 限流、ROM 文件指纹提示、Web 插件详情页引导渲染）
+- [x] 阶段 1：宿主与插件页通用能力补强（Manifest 引导字段、`arcadock.cache` 内存 TTL 缓存、ScreenScraper 限流、ROM 文件指纹提示、Web 插件详情页引导渲染）
 - [ ] 阶段 2：Bangumi 内置刮削插件实现与离线单测
 - [ ] 阶段 3：GOG 内置刮削插件实现与离线单测
 - [ ] 阶段 4：IGDB 内置刮削插件实现与离线单测
@@ -26,3 +26,10 @@
   - **GOG**（`catalog.gog.com`、`api.gog.com`、`images.gog-statics.com`、`*.gog-statics.com`）：`GET /v1/catalog?query=Witcher&productType=in:game,pack&locale=zh-Hans&countryCode=CN&limit=2` 正常返回简体中文 `title`、`releaseDate`（`YYYY.MM.DD`）、`developers`、`publishers`、`coverVertical`、`coverHorizontal`、`screenshots`；`GET /products/{id}?expand=description,screenshots&locale=zh-Hans` 返回 `description.{lead,full}`（HTML）、`images.{background,logo,logo2x,icon,sidebarIcon}`（协议相对 `//images-[1-4].gog-statics.com/...`）与 `screenshots[].formatted_images[].image_url`。
   - **IGDB**（`id.twitch.tv`、`api.igdb.com`、`images.igdb.com`）：`POST /oauth2/token` 返回 HTTP `400`（缺凭据，端点可达）；`POST /v4/games` 返回 HTTP `401`（未鉴权，端点可达）。
   - **ScreenScraper**（`api.screenscraper.fr`、`neoclone.screenscraper.fr`、`media.screenscraper.fr`）：`GET /api2/jeuInfos.php?output=json&romtype=rom&romnom=test.nes` 返回 HTTP `400`（`Champ systemeid obligatoire si aucun CRC`，端点可达）。
+- **阶段 1 完成（Codex 会话 `01a2c248-f21d-7b80-b65e-93037a4b2a9f`）**：
+  - `manifest.rs`：新增 `required`、`help_url`（校验 `https://` 与非空 host）、`help_label`。
+  - `runtime.rs` / `registry.rs`：提供按插件 ID 隔离的进程内 TTL 缓存 `arcadock.cache.{get,set,delete}`（64 条/插件、16 KiB/值上限）。
+  - `outbound.rs`：配置 `api.screenscraper.fr` 保守限流 `(1, 1s, 1)`。
+  - `runtime.rs` / `scrape.rs`：新增可选 `PluginContext.rom_file` 指纹提示（仅对 ≤64 MiB 的单文件 `SourceKind::Rom` 流式计算 `crc32`，同次刮削跨 provider 复用）。
+  - `web/src/api/plugins.ts` / `PluginDetailView.vue`：同步字段并渲染必填/可选徽标、未填必填凭据提示与安全 HTTPS 外链。
+  - 验证：`cargo test --lib plugin::` 87 项通过、`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过；`web/` 当前 `node_modules/.pnpm/vite@6.4.6` 入口缺失，留待阶段 6 修复依赖后统一执行构建与截图验收。

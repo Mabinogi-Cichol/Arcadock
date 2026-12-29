@@ -121,6 +121,7 @@ impl LoadedPlugin {
             external_ids,
             platform: None,
             source_kind: None,
+            rom_file: None,
         };
         Ok((runtime, ctx))
     }
@@ -687,7 +688,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         fs::create_dir(&repo).unwrap();
-        fs::write(repo.join("0045 - Game (Japan).nsp"), b"rom").unwrap();
+        fs::write(repo.join("0045 - Game (Japan).nsp"), b"123456789").unwrap();
         let data = dir.path().join("data");
         let external = data.join("plugins/fixture");
         fs::create_dir_all(&external).unwrap();
@@ -712,7 +713,7 @@ mod tests {
             end
             return {
                 test = function(ctx)
-                    assert(ctx.platform == nil and ctx.source_kind == nil)
+                    assert(ctx.platform == nil and ctx.source_kind == nil and ctx.rom_file == nil)
                     return {ok = true, message = "ok"}
                 end,
                 search = function(ctx, query)
@@ -725,6 +726,8 @@ mod tests {
                 end,
                 fetch = function(ctx, req)
                     assert_rom(ctx)
+                    assert(ctx.rom_file.file_name == "0045 - Game (Japan).nsp")
+                    assert(ctx.rom_file.file_size == 9 and ctx.rom_file.crc32 == "CBF43926")
                     assert(req.id == "2")
                     return {external_id = req.id, metadata = {title = "Game"}}
                 end,

@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use encoding_rs::Encoding;
@@ -22,6 +22,8 @@ use crate::catalog::GameMetadataFields;
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const HOOK_TIMEOUT: Duration = Duration::from_secs(45);
 const TIMEOUT_MESSAGE: &str = "plugin hook timed out";
+const CACHE_MAX_ENTRIES: usize = 64;
+const CACHE_MAX_VALUE_BYTES: usize = 16 * 1024;
 
 type LocalOperation = Box<dyn FnOnce() + Send>;
 
@@ -98,6 +100,15 @@ pub struct PluginContext {
     pub platform: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_kind: Option<crate::catalog::SourceKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rom_file: Option<RomFileHint>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct RomFileHint {
+    pub file_name: String,
+    pub file_size: u64,
+    pub crc32: String,
 }
 
 impl PluginContext {
@@ -210,6 +221,27 @@ pub struct PluginTestResult {
 pub(super) struct PluginScript {
     source: String,
     bytecode: OnceLock<Vec<u8>>,
+    cache: Mutex<VecDeque<CacheEntry>>,
+}
+
+struct CacheEntry {
+    key: Vec<u8>,
+    value: Vec<u8>,
+    written_at: Instant,
+    ttl: Duration,
+}
+
+impl CacheEntry {
+    fn is_live(&self, now: Instant) -> bool {
+        now - self.written_at < self.ttl
+    }
+}
+
+fn cache_string(value: Value) -> mlua::Result<mlua::String> {
+    match value {
+        Value::String(value) => Ok(value),
+        _ => Err(mlua::Error::runtime("cache key and value must be strings")),
+    }
 }
 
 impl PluginScript {
@@ -217,7 +249,70 @@ impl PluginScript {
         Self {
             source,
             bytecode: OnceLock::new(),
+            cache: Mutex::default(),
         }
+    }
+
+    fn cache_table(self: &Arc<Self>, lua: &Lua) -> mlua::Result<Table> {
+        let table = lua.create_table()?;
+        let script = self.clone();
+        table.raw_set(
+            "get",
+            lua.create_function(move |lua, key: Value| {
+                let key = cache_string(key)?;
+                let mut cache = script.cache.lock().expect("plugin cache poisoned");
+                let now = Instant::now();
+                cache.retain(|entry| entry.is_live(now));
+                cache
+                    .iter()
+                    .find(|entry| entry.key == key.as_bytes().as_ref())
+                    .map(|entry| lua.create_string(&entry.value))
+                    .transpose()
+            })?,
+        )?;
+        let script = self.clone();
+        table.raw_set(
+            "set",
+            lua.create_function(move |_, (key, value, ttl): (Value, Value, Value)| {
+                let key = cache_string(key)?;
+                let value = cache_string(value)?;
+                let value = value.as_bytes();
+                let Value::Integer(ttl) = ttl else {
+                    return Err(mlua::Error::runtime("cache TTL must be a positive integer"));
+                };
+                if ttl <= 0 {
+                    return Err(mlua::Error::runtime("cache TTL must be a positive integer"));
+                }
+                if value.len() > CACHE_MAX_VALUE_BYTES {
+                    return Err(mlua::Error::runtime("cache value exceeds 16 KiB"));
+                }
+                let mut cache = script.cache.lock().expect("plugin cache poisoned");
+                let now = Instant::now();
+                let key = key.as_bytes();
+                cache.retain(|entry| entry.is_live(now) && entry.key != key.as_ref());
+                if cache.len() == CACHE_MAX_ENTRIES {
+                    cache.pop_front();
+                }
+                cache.push_back(CacheEntry {
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                    written_at: now,
+                    ttl: Duration::from_secs(ttl as u64),
+                });
+                Ok(())
+            })?,
+        )?;
+        let script = self.clone();
+        table.raw_set(
+            "delete",
+            lua.create_function(move |_, key: Value| {
+                let key = cache_string(key)?;
+                let mut cache = script.cache.lock().expect("plugin cache poisoned");
+                cache.retain(|entry| entry.key != key.as_bytes().as_ref());
+                Ok(())
+            })?,
+        )?;
+        Ok(table)
     }
 
     fn load(&self, lua: &Lua) -> mlua::Result<Function> {
@@ -527,6 +622,7 @@ impl PluginRuntime {
             })?,
         )?;
         arcadock.raw_set("http", http)?;
+        arcadock.raw_set("cache", self.script.cache_table(&lua)?)?;
 
         let encoding = lua.create_table()?;
         encoding.raw_set(
@@ -896,6 +992,73 @@ mod tests {
         let manifest =
             PluginManifest::parse(super::super::manifest::tests::MANIFEST, None).unwrap();
         PluginRuntime::new(&manifest, script.into(), &NetworkSettings::default()).unwrap()
+    }
+
+    #[test]
+    fn cache_is_shared_across_sandboxes_and_isolated_by_plugin() {
+        let runtime = runtime("");
+        let lua = runtime.sandbox(Default::default(), &runtime.http).unwrap();
+        lua.load(r#"arcadock.cache.set("token", "value", 60)"#)
+            .exec()
+            .unwrap();
+        let next = runtime.sandbox(Default::default(), &runtime.http).unwrap();
+        let manifest = PluginManifest::parse(
+            &super::super::manifest::tests::MANIFEST.replace("steam", "vndb"),
+            None,
+        )
+        .unwrap();
+        let other =
+            PluginRuntime::new(&manifest, String::new(), &NetworkSettings::default()).unwrap();
+        let isolated = other.sandbox(Default::default(), &other.http).unwrap();
+        let get = r#"return arcadock.cache.get("token")"#;
+        assert_eq!(next.load(get).eval::<String>().unwrap(), "value");
+        assert!(isolated.load(get).eval::<Value>().unwrap().is_nil());
+
+        next.load(r#"arcadock.cache.delete("token")"#)
+            .exec()
+            .unwrap();
+        assert!(lua.load(get).eval::<Value>().unwrap().is_nil());
+
+        lua.load(r#"arcadock.cache.set("token", "value", 1)"#)
+            .exec()
+            .unwrap();
+        runtime.script.cache.lock().unwrap()[0].written_at -= Duration::from_secs(1);
+        assert!(next.load(get).eval::<Value>().unwrap().is_nil());
+        assert!(runtime.script.cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cache_enforces_lua_types_and_size_limits() {
+        let runtime = runtime("");
+        let lua = runtime.sandbox(Default::default(), &runtime.http).unwrap();
+        for args in [
+            r#"1, "value", 1"#,
+            r#""key", 1, 1"#,
+            r#""key", "value", "1""#,
+            r#""key", "value", 0"#,
+            r#""key", "value", -1"#,
+            r#""key", "value", 1.5"#,
+            r#""key", string.rep("a", 16385), 1"#,
+        ] {
+            assert!(
+                lua.load(format!("arcadock.cache.set({args})"))
+                    .exec()
+                    .is_err(),
+                "{args}"
+            );
+        }
+        lua.load(
+            r#"
+            local cache = arcadock.cache
+            for i = 1, 65 do cache.set(tostring(i), string.rep("a", 16384), 60) end
+            assert(cache.get("1") == nil)
+            assert(#cache.get("2") == 16384)
+            assert(#cache.get("65") == 16384)
+        "#,
+        )
+        .exec()
+        .unwrap();
+        assert_eq!(runtime.script.cache.lock().unwrap().len(), 64);
     }
 
     #[test]

@@ -50,6 +50,12 @@ function secretConfigured(key: string) {
   return typeof value === 'object' && value.has_value
 }
 
+const hasMissingRequiredCredentials = computed(() => plugin.value?.manifest.settings.some(field => {
+  if (!field.required) return false
+  if (field.type === 'secret') return !secretConfigured(field.key) && !values.value[field.key]
+  return field.type === 'string' && String(values.value[field.key] ?? '').trim() === ''
+}) ?? false)
+
 async function loadPlugin() {
   if (!pluginId.value) {
     plugin.value = null
@@ -244,15 +250,20 @@ async function runTest() {
 
       <section class="surface panel plugin-detail-card">
         <h2>参数设置</h2>
+        <p v-if="hasMissingRequiredCredentials" class="notice small" role="status">
+          请先补齐必填 API 凭据，再点击「保存并测试连接」验证配置。
+        </p>
         <p v-if="!plugin.manifest.settings.length" class="muted">该插件无需额外参数配置。</p>
         <form v-else class="plugin-settings-form" @submit.prevent="savePlugin()">
           <div v-for="field in plugin.manifest.settings" :key="field.key" class="plugin-field">
             <label v-if="field.type === 'boolean'" class="plugin-switch">
               <input v-model="values[field.key]" type="checkbox" :disabled="busy || loading">
               <span>{{ field.label }}</span>
+              <span v-if="field.required" class="chip plugin-field-chip">必填</span>
             </label>
             <label v-else-if="field.type === 'select'">
               {{ field.label }}
+              <span v-if="field.required" class="chip plugin-field-chip">必填</span>
               <select v-model="values[field.key]" :disabled="busy || loading">
                 <option disabled value="">请选择</option>
                 <option v-for="option in field.options" :key="option.value" :value="option.value">{{ option.label }}</option>
@@ -261,6 +272,7 @@ async function runTest() {
             <div v-else-if="field.type === 'secret'" class="plugin-secret-row">
               <label>
                 {{ field.label }}
+                <span class="chip plugin-field-chip">{{ field.required ? '必填' : '可选' }}</span>
                 <input
                   v-model="values[field.key]"
                   type="password"
@@ -288,9 +300,13 @@ async function runTest() {
             </div>
             <label v-else>
               {{ field.label }}
+              <span v-if="field.required" class="chip plugin-field-chip">必填</span>
               <input v-model="values[field.key]" type="text" :disabled="busy || loading">
             </label>
             <p v-if="field.description" class="muted small plugin-field-desc">{{ field.description }}</p>
+            <p v-if="field.help_url?.startsWith('https://')" class="small plugin-field-desc">
+              <a :href="field.help_url" target="_blank" rel="noopener noreferrer">{{ field.help_label || '获取 API 凭据' }}</a>
+            </p>
           </div>
           <div class="actions">
             <button type="submit" class="primary" :disabled="busy || loading">
@@ -389,6 +405,9 @@ async function runTest() {
 }
 .plugin-field-desc {
   line-height: 1.5;
+}
+.plugin-field-chip {
+  margin-inline-start: 4px;
 }
 .plugin-switch {
   display: inline-flex;

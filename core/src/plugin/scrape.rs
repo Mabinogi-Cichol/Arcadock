@@ -1,6 +1,57 @@
 use super::*;
+use crate::catalog::{GameComponent, SourceKind};
+use runtime::RomFileHint;
+use std::io::Read;
 
 pub(super) const VNDB_PAGE_SIZE: usize = 100;
+const ROM_HASH_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+async fn rom_file_hint(
+    source_kind: SourceKind,
+    path: &Path,
+    components: &[GameComponent],
+) -> Result<Option<RomFileHint>, String> {
+    if source_kind != SourceKind::Rom || !components.is_empty() {
+        return Ok(None);
+    }
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || hash_rom_file(&path))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| format!("cannot read ROM fingerprint: {error}"))
+}
+
+fn hash_rom_file(path: &Path) -> io::Result<Option<RomFileHint>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || metadata.len() > ROM_HASH_MAX_BYTES {
+        return Ok(None);
+    }
+    let file = fs::File::open(path)?;
+    let mut reader = file.take(ROM_HASH_MAX_BYTES + 1);
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut file_size = 0;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        file_size += read as u64;
+        if file_size > ROM_HASH_MAX_BYTES {
+            return Ok(None);
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(Some(RomFileHint {
+        file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+        file_size,
+        crc32: format!("{:08X}", hasher.finalize()),
+    }))
+}
 
 pub(super) struct VndbBatch {
     registry: Arc<PluginRegistry>,
@@ -182,7 +233,7 @@ impl ScraperManager {
             .map_or_else(|| interactive_query(&game, query), |matched| matched.query);
         let external_ids = interactive_external_ids(&game, &query);
         let (runtime, ctx) = self.invocation(&registry, plugin, config, external_ids, true)?;
-        let ctx = ctx.with_source(game.platform.clone(), game.source_kind);
+        let mut ctx = ctx.with_source(game.platform.clone(), game.source_kind);
         let candidates = if query.is_empty()
             && !ctx
                 .external_ids
@@ -190,6 +241,8 @@ impl ScraperManager {
         {
             Vec::new()
         } else {
+            ctx.rom_file =
+                rom_file_hint(game.source_kind, &game.root_path, &game.components).await?;
             runtime.call_search(&ctx, &query).await?
         };
         Ok(AggregatedSearchResult {
@@ -231,6 +284,11 @@ impl ScraperManager {
         let query =
             explicit.map_or_else(|| interactive_query(&game, query), |matched| matched.query);
         let external_ids = interactive_external_ids(&game, &query);
+        let rom_file = if plugins.is_empty() {
+            None
+        } else {
+            rom_file_hint(game.source_kind, &game.root_path, &game.components).await?
+        };
 
         let mut result = tokio::task::LocalSet::new()
             .run_until(async {
@@ -240,10 +298,10 @@ impl ScraperManager {
                         let invocation = self
                             .invocation(&registry, plugin, config, external_ids.clone(), true)
                             .map(|(runtime, ctx)| {
-                                (
-                                    runtime,
-                                    ctx.with_source(game.platform.clone(), game.source_kind),
-                                )
+                                let mut ctx =
+                                    ctx.with_source(game.platform.clone(), game.source_kind);
+                                ctx.rom_file = rom_file.clone();
+                                (runtime, ctx)
                             });
                         let query = query.clone();
                         let external_id_key = plugin.manifest.external_id_key.clone();
@@ -317,7 +375,8 @@ impl ScraperManager {
         let registry = self.registry();
         let plugin = registry.plugin(id)?;
         let (runtime, ctx) = self.invocation(&registry, plugin, config, game.external_ids, true)?;
-        let ctx = ctx.with_source(game.platform.clone(), game.source_kind);
+        let mut ctx = ctx.with_source(game.platform.clone(), game.source_kind);
+        ctx.rom_file = rom_file_hint(game.source_kind, &game.root_path, &game.components).await?;
         let payload = runtime.call_fetch(&ctx, request).await?;
         self.apply(item_id, plugin, &runtime, request, payload, mode)
             .await
@@ -399,6 +458,7 @@ impl ScraperManager {
         let queries = build_search_queries(&game.folder_name);
         let mut result = AutoScrapeResult::default();
         let mut failed = false;
+        let rom_file = OnceCell::new();
         for id in providers {
             if queries.is_empty() && explicit.is_none() && game.external_ids.is_empty() {
                 break;
@@ -422,7 +482,13 @@ impl ScraperManager {
                 }
                 let (mut runtime, ctx) =
                     self.invocation(&registry, plugin, config, external_ids, true)?;
-                let ctx = ctx.with_source(game.platform.clone(), game.source_kind);
+                let mut ctx = ctx.with_source(game.platform.clone(), game.source_kind);
+                ctx.rom_file = rom_file
+                    .get_or_init(|| {
+                        rom_file_hint(game.source_kind, &game.root_path, &game.components)
+                    })
+                    .await
+                    .clone()?;
                 if bound_id.is_none()
                     && matches!(plugin.source, PluginSource::Builtin)
                     && matches!(id, "steam" | "dlsite" | "getchu")
@@ -552,5 +618,39 @@ fn interactive_external_ids(game: &GameRecord, query: &str) -> BTreeMap<String, 
             .collect()
     } else {
         BTreeMap::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fingerprints_small_single_file_roms() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("game.gba");
+        fs::write(&path, b"123456789").unwrap();
+        let hint = rom_file_hint(SourceKind::Rom, &path, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hint.file_name, "game.gba");
+        assert_eq!(hint.file_size, 9);
+        assert_eq!(hint.crc32, "CBF43926");
+        assert!(rom_file_hint(SourceKind::Archive, &path, &[])
+            .await
+            .unwrap()
+            .is_none());
+        assert!(rom_file_hint(SourceKind::Rom, directory.path(), &[])
+            .await
+            .unwrap()
+            .is_none());
+
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(ROM_HASH_MAX_BYTES + 1).unwrap();
+        assert!(rom_file_hint(SourceKind::Rom, &path, &[])
+            .await
+            .unwrap()
+            .is_none());
     }
 }
