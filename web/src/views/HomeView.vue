@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { useContextMenu } from '../composables/useContextMenu'
 import { useLibraryActions } from '../composables/useLibraryActions'
+import { useGameActions } from '../composables/useGameActions'
 import { computed, nextTick, onActivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
-import { api, type AdminLibrary, type Detail, type Game, type Library } from '../api'
+import { api, type AdminLibrary, type Game, type Library } from '../api'
 import { isAdmin } from '../state/auth'
 import { activeScrapeJobs, jobPercent, scanPercent } from '../state/tasks'
 import { catalog } from '../state/catalog'
@@ -29,40 +30,13 @@ const route = useRoute()
 const router = useRouter()
 const libraryActions = useLibraryActions()
 const globalSearch = ref('')
-const gameEditor = ref<{ kind: 'scrape' | 'manage'; game: Detail }>()
-const assetStamps = ref<Record<string, number>>({})
-let loadingGameEditor = false
-
-async function openGameEditor(kind: 'scrape' | 'manage', game: Game) {
-  if (loadingGameEditor || !isAdmin.value) return
-  const path = route.path
-  loadingGameEditor = true
-  try {
-    const detail = await api.game(game.id)
-    if (route.path === path && isAdmin.value) gameEditor.value = { kind, game: detail }
-  } catch (e) {
-    toast(`读取游戏详情失败：${errorMessage(e)}`)
-  } finally {
-    loadingGameEditor = false
-  }
-}
-
-const openScrape = (game: Game) => openGameEditor('scrape', game)
-const openManage = (game: Game) => openGameEditor('manage', game)
-
-function onGameUpdated(game: Detail) {
-  if (gameEditor.value) gameEditor.value.game = game
-  assetStamps.value[game.id] = Date.now()
-  const index = games.value.findIndex(item => item.id === game.id)
-  if (index !== -1) games.value[index] = { ...game, tags: game.steam.tags }
-}
-
 function submitGlobalSearch() {
   const q = globalSearch.value.trim()
   if (q) void router.push({ name: 'all-games', query: { q } })
 }
 
 const games = ref<Game[]>([])
+const { gameEditor, assetStamps, openScrape, openManage, onGameUpdated } = useGameActions(games)
 const hasLoaded = ref(false)
 const error = ref('')
 const { openMenu: openMenuId, toggle: toggleCardMenu, close: closeCardMenu } =

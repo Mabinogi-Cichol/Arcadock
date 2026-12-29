@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { useLibraryActions } from '../composables/useLibraryActions'
+import { useGameActions } from '../composables/useGameActions'
 import { computed, nextTick, onActivated, onDeactivated, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
-import { api, type AdminLibrary, type Detail, type Game } from '../api'
-import { platforms } from '../state/meta'
-import { gamePlatform, platformName } from '../utils/platform'
+import { api, type AdminLibrary, type Game } from '../api'
+import { gamePlatform } from '../utils/platform'
 import { isAdmin } from '../state/auth'
 import { activeScrapeJobs, cancelScrapeJob, jobPercent, scanPercent, scanStatusText, tasks } from '../state/tasks'
 import { catalog, refreshCatalog } from '../state/catalog'
@@ -14,6 +14,7 @@ import { formatSize } from '../utils/format'
 import { libraryPath } from '../utils/slug'
 import FluentIcon from '../components/FluentIcon.vue'
 import GameCard from '../components/GameCard.vue'
+import LibraryFilterBar from '../components/LibraryFilterBar.vue'
 import GameManageDrawer from '../components/GameManageDrawer.vue'
 import GameScrapeDialog from '../components/GameScrapeDialog.vue'
 import LibraryCover from '../components/LibraryCover.vue'
@@ -330,10 +331,6 @@ const filtered = computed(() => {
   })
 })
 
-function toggleSortDir() {
-  sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc'
-}
-
 function setCategory(value: string) {
   return replaceFilters({ category: value || undefined })
 }
@@ -347,33 +344,7 @@ function libraryNameOf(id: string) {
   return catalog.libraries.find(l => l.id === id)?.name
 }
 
-const gameEditor = ref<{ kind: 'scrape' | 'manage'; game: Detail }>()
-const assetStamps = ref<Record<string, number>>({})
-let loadingGameEditor = false
-
-async function openGameEditor(kind: 'scrape' | 'manage', game: Game) {
-  if (loadingGameEditor || !isAdmin.value) return
-  const path = route.path
-  loadingGameEditor = true
-  try {
-    const detail = await api.game(game.id)
-    if (route.path === path && isAdmin.value) gameEditor.value = { kind, game: detail }
-  } catch (e) {
-    toast(`读取游戏详情失败：${errorMessage(e)}`)
-  } finally {
-    loadingGameEditor = false
-  }
-}
-
-const openScrape = (game: Game) => openGameEditor('scrape', game)
-const openManage = (game: Game) => openGameEditor('manage', game)
-
-function onGameUpdated(game: Detail) {
-  if (gameEditor.value) gameEditor.value.game = game
-  assetStamps.value[game.id] = Date.now()
-  const index = games.value.findIndex(item => item.id === game.id)
-  if (index !== -1) games.value[index] = { ...game, tags: game.steam.tags }
-}
+const { gameEditor, assetStamps, openScrape, openManage, onGameUpdated } = useGameActions(games)
 
 async function openManageLibrary() {
   if (!currentLibrary.value || loadingManage.value) return
@@ -514,185 +485,15 @@ const onCoverUpdated = (url: string | null) => libraryActions.coverUpdated(image
       </div>
     </header>
 
-    <div class="browse-toolbar">
-      <div class="search toolbar-search">
-        <FluentIcon name="search" />
-        <input v-model="search" aria-label="搜索游戏" placeholder="搜索标题、文件夹或标签">
-        <Transition name="fade-scale">
-          <button
-            v-if="search"
-            type="button"
-            class="icon-button"
-            aria-label="清空搜索"
-            @click="search = ''"
-          >
-            <FluentIcon name="close" />
-          </button>
-        </Transition>
-      </div>
-
-      <div class="toolbar-controls">
-        <select
-          v-if="categories.length"
-          :value="selectedCategory"
-          aria-label="目录分类"
-          class="sort-select category-select"
-          @change="setCategory(($event.target as HTMLSelectElement).value)"
-        >
-          <option value="">全部分类</option>
-          <option v-if="category && !categories.includes(selectedCategory)" :value="category">{{ category }}</option>
-          <option v-for="path in categories" :key="path" :value="path">{{ path.split('/').join(' / ') }}</option>
-        </select>
-
-        <div class="sort-control">
-          <select v-model="sortBy" aria-label="排序方式" class="sort-select">
-            <option value="title">标题</option>
-            <option value="size">体积</option>
-            <option value="folder">文件夹名</option>
-            <option value="metadata">元数据状态</option>
-          </select>
-          <button
-            type="button"
-            class="sort-dir-btn"
-            :aria-label="sortDir === 'asc' ? '当前升序，点击切换降序' : '当前降序，点击切换升序'"
-            :title="sortDir === 'asc' ? '升序' : '降序'"
-            @click="toggleSortDir"
-          >
-            <FluentIcon :name="sortDir === 'asc' ? 'sort-asc' : 'sort-desc'" />
-          </button>
-        </div>
-
-        <div class="segmented-control" role="group" aria-label="切换视图">
-          <button
-            type="button"
-            class="segmented-btn"
-            :class="{ active: viewMode === 'poster' }"
-            :aria-pressed="viewMode === 'poster'"
-            title="竖版海报"
-            aria-label="竖版海报视图"
-            @click="viewMode = 'poster'"
-          >
-            <FluentIcon name="poster-view" />
-          </button>
-          <button
-            type="button"
-            class="segmented-btn"
-            :class="{ active: viewMode === 'wide' }"
-            :aria-pressed="viewMode === 'wide'"
-            title="宽屏横版"
-            aria-label="宽屏横版视图"
-            @click="viewMode = 'wide'"
-          >
-            <FluentIcon name="wide-view" />
-          </button>
-          <button
-            type="button"
-            class="segmented-btn"
-            :class="{ active: viewMode === 'list' }"
-            :aria-pressed="viewMode === 'list'"
-            title="紧凑列表"
-            aria-label="紧凑列表视图"
-            @click="viewMode = 'list'"
-          >
-            <FluentIcon name="list-view" />
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <div class="filters library-filters">
-      <div class="filter-group">
-        <span class="muted small">状态</span>
-        <button
-          type="button"
-          class="chip"
-          :class="{ active: metaFilter === 'all' }"
-          @click="metaFilter = 'all'"
-        >
-          全部
-        </button>
-        <button
-          type="button"
-          class="chip"
-          :class="{ active: metaFilter === 'complete' }"
-          @click="metaFilter = 'complete'"
-        >
-          已补齐
-        </button>
-        <button
-          type="button"
-          class="chip"
-          :class="{ active: metaFilter === 'pending' }"
-          @click="metaFilter = 'pending'"
-        >
-          待补齐
-        </button>
-      </div>
-
-      <div v-if="showPlatformFilter" class="filter-group" role="group" aria-label="平台">
-        <span class="muted small">平台</span>
-        <button type="button" class="chip" :class="{ active: !platformFilter }"
-          :aria-pressed="!platformFilter" @click="replaceFilters({ platform: undefined })">
-          全部 <span class="tag-count">{{ games.length }}</span>
-        </button>
-        <button v-for="[id, count] in platformCounts" :key="id" type="button" class="chip"
-          :class="{ active: platformFilter === id }" :aria-pressed="platformFilter === id"
-          @click="replaceFilters({ platform: platformFilter === id ? undefined : id })">
-          {{ id === 'unassigned' ? '未指定平台' : platformName(platforms, id, true) }}
-          <span class="tag-count">{{ count }}</span>
-        </button>
-      </div>
-
-      <div v-if="tags.length || tag" class="filter-group">
-        <span class="muted small">标签</span>
-        <button
-          type="button"
-          class="chip"
-          :class="{ active: !tag }"
-          @click="tag = ''"
-        >
-          全部
-        </button>
-        <input
-          v-if="tagsExpanded && tags.length > 20"
-          v-model="tagSearch"
-          class="tag-filter-input"
-          aria-label="筛选标签"
-          placeholder="筛选标签"
-        >
-        <button
-          v-for="[name, count] in visibleTags"
-          :key="name"
-          type="button"
-          class="chip"
-          :class="{ active: tag === name }"
-          :aria-pressed="tag === name"
-          @click="tag = tag === name ? '' : name"
-        >
-          {{ name }} <span class="tag-count">{{ count }}</span>
-        </button>
-        <button
-          v-if="tags.length > 10"
-          type="button"
-          class="text-button"
-          :aria-expanded="tagsExpanded"
-          @click="tagsExpanded = !tagsExpanded; tagSearch = ''"
-        >
-          {{ tagsExpanded ? '收起 ▴' : `展开全部 (共 ${tags.length} 个) ▾` }}
-        </button>
-      </div>
-
-      <Transition name="fade-scale">
-        <button
-          v-if="hasActiveFilter"
-          type="button"
-          class="text-button"
-          @click="clearFilters"
-        >
-          清空筛选
-        </button>
-      </Transition>
-    </div>
+    <LibraryFilterBar
+      v-model:search="search" v-model:tag="tag" v-model:meta-filter="metaFilter"
+      v-model:sort-by="sortBy" v-model:sort-dir="sortDir" v-model:view-mode="viewMode"
+      v-model:tags-expanded="tagsExpanded" v-model:tag-search="tagSearch"
+      :categories="categories" :selected-category="selectedCategory" :category="category"
+      :show-platform-filter="showPlatformFilter" :platform-filter="platformFilter" :platform-counts="platformCounts"
+      :game-count="games.length" :tags="tags" :visible-tags="visibleTags" :has-active-filter="hasActiveFilter"
+      @category="setCategory" @platform="value => replaceFilters({ platform: value || undefined })" @clear="clearFilters"
+    />
 
     <div v-if="missingLibrary" class="empty">
       <h2>该游戏库不存在或已移除</h2>
@@ -806,13 +607,6 @@ const onCoverUpdated = (url: string | null) => libraryActions.coverUpdated(image
 </template>
 
 <style scoped>
-.filters {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-bottom: 26px;
-}
 .game-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill,minmax(160px,1fr));
@@ -891,86 +685,6 @@ const onCoverUpdated = (url: string | null) => libraryActions.coverUpdated(image
 .library-simple-heading {
   margin-bottom: 20px;
 }
-.browse-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  flex-wrap: wrap;
-  margin-bottom: 16px;
-}
-
-.toolbar-search {
-  flex: 1 1 260px;
-  max-width: 380px;
-}
-
-.toolbar-controls {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.sort-control {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.sort-select {
-  width: auto;
-  min-width: 120px;
-  padding: 8px 12px;
-  background: var(--surface);
-}
-
-.sort-dir-btn {
-  width: 38px;
-  height: 38px;
-  padding: 0;
-}
-
-.segmented-control {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px;
-  border-radius: 9px;
-  background: var(--control-rest);
-  border: 1px solid var(--stroke-subtle);
-  gap: 2px;
-}
-
-.segmented-btn {
-  width: 34px;
-  height: 32px;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  box-shadow: none;
-  color: var(--text-secondary);
-}
-
-.segmented-btn.active {
-  background: var(--accent);
-  color: var(--accent-text);
-}
-
-.library-filters {
-  display: flex;
-  align-items: center;
-  gap: 12px 18px;
-  flex-wrap: wrap;
-  margin-bottom: 22px;
-}
-
-.filter-group {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
 .game-grid-wide {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
@@ -993,9 +707,6 @@ const onCoverUpdated = (url: string | null) => libraryActions.coverUpdated(image
   .library-banner-content {
     padding: 20px;
   }
-  .toolbar-search {
-    max-width: none;
-  }
 }
 
 .library-banner-task {
@@ -1004,19 +715,4 @@ const onCoverUpdated = (url: string | null) => libraryActions.coverUpdated(image
   gap: 6px;
 }
 
-.library-filters input.tag-filter-input {
-  width: min(138px, 100%);
-  min-height: 28px;
-  padding: 3px 8px;
-  font-size: 12px;
-}
-
-.library-filters .tag-count {
-  opacity: .72;
-  font-variant-numeric: tabular-nums;
-}
-
-.category-select {
-  max-width: min(280px, 100%);
-}
 </style>

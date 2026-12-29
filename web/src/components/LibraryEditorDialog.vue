@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import BaseModal from './BaseModal.vue'
 import { computed, nextTick, onMounted, ref, useId, watch } from 'vue'
-import { api, scrapeModeLabels, type ScraperConfig, type LibraryMutationResponse, type AdminLibrary, type AdminLibraryPath, type ScanConfig, type ScanMode, type ScanPreviewResult, type SystemSettings } from '../api'
+import { api, type ScraperConfig, type LibraryMutationResponse, type AdminLibrary, type AdminLibraryPath, type ScanConfig, type ScanMode, type ScanPreviewResult, type SystemSettings } from '../api'
 import { loadServiceMeta, platforms, serviceMeta } from '../state/meta'
 import { useLibraryActions } from '../composables/useLibraryActions'
 import { toast } from '../state/toast'
 import { errorMessage } from '../utils/validation'
-import { metadataLanguages, metadataLanguageName } from '../utils/language'
+import { isPathOnline } from '../utils/libraryPath'
 import { groupPlatforms, platformName } from '../utils/platform'
 import DirPickerDialog from './DirPickerDialog.vue'
 import FluentIcon from './FluentIcon.vue'
+import LibraryScanSettingsSection from './LibraryScanSettingsSection.vue'
+import LibraryScraperSettingsSection from './LibraryScraperSettingsSection.vue'
 
 const props = defineProps<{ library: AdminLibrary | null }>()
 const emit = defineEmits<{
@@ -269,10 +271,6 @@ function pathStatus(raw: string): AdminLibraryPath | null {
   return props.library.paths.find(p => p.raw === trimmed) || null
 }
 
-function isPathOnline(info: AdminLibraryPath) {
-  return info.exists && info.is_dir && info.readable
-}
-
 function beforeDismiss() {
   return !busy.value && picker.value === null
     && (!isDirty.value || window.confirm('放弃未保存的修改？'))
@@ -448,141 +446,20 @@ async function save(event: SubmitEvent) {
         </button>
       </section>
 
-      <section class="editor-section">
-        <div class="scan-rule-row">
-          <h3 class="editor-section-title">目录扫描规则 <span class="muted small">· {{ scanSummary }}</span></h3>
-          <div class="actions">
-            <button type="button" :disabled="busy || previewBusy" @click="previewScan">
-              {{ previewBusy ? '正在预览…' : '预览扫描结果' }}
-            </button>
-            <button type="button" class="text-button" :aria-expanded="showScanRules" @click="showScanRules = !showScanRules">
-              {{ showScanRules ? '收起' : '自定义' }}
-            </button>
-          </div>
-        </div>
-
-        <label v-if="showScanRules">
-          扫描模式
-          <select v-model="mode" :disabled="busy">
-            <option v-for="(label, value) in modes" :key="value" :value="value">{{ label }}</option>
-          </select>
-        </label>
-        <label class="scan-layout-toggle">
-          <input v-model="includeArchives" type="checkbox" role="switch" :disabled="busy" aria-describedby="archive-scan-hint">
-          扫描压缩包归档
-        </label>
-        <p id="archive-scan-hint" class="muted small section-hint">
-          支持 .zip / .7z / .rar / .tar.* 及多卷归档，免解压直传下载。
-        </p>
-
-        <template v-if="showScanRules">
-          <label v-if="mode === 'fixed_depth'">
-            层级深度
-            <input v-model.number="depth" type="number" min="1" max="10" required :disabled="busy">
-          </label>
-          <label v-if="mode === 'auto'">
-            最大探测深度
-            <input v-model.number="maxDepth" type="number" min="1" max="10" required :disabled="busy">
-          </label>
-          <label class="scan-layout-toggle">
-            <input v-model="standardLayout" type="checkbox" role="switch" :disabled="busy" aria-describedby="standard-layout-hint">
-            启用标准组件布局
-          </label>
-          <p id="standard-layout-hint" class="muted small section-hint">
-            base / dlc / patch / update / translation / mod / archive / extras / manual / soundtrack
-          </p>
-          <label v-for="(field, index) in scanListFields" :key="field.key">
-            {{ field.label }}
-            <textarea v-model="scanLists[index]" rows="2" :placeholder="field.placeholder" :disabled="busy"></textarea>
-          </label>
-          <p class="muted small section-hint">列表可按行或用逗号分隔。强制路径相对于目录源。</p>
-        </template>
-
-        <p v-if="previewError" class="error" role="alert">{{ previewError }}</p>
-        <template v-if="preview">
-          <p ref="previewSummaryEl" class="muted small" role="status">
-            识别 {{ preview.total_games }} 款游戏 · 跳过 {{ preview.ignored_count }} 个目录 ·
-            耗时 {{ preview.duration_ms }} ms · {{ preview.truncated ? '样本已截断' : '样本未截断' }}
-          </p>
-          <ul v-if="preview.items.length" class="scan-preview-list" aria-label="扫描样本">
-            <li v-for="(item, index) in preview.items" :key="index" class="scan-preview-item">
-              <strong :title="item.relative_path">{{ item.folder_name }}</strong>
-              <span v-if="item.category_path.length" class="chip">{{ item.category_path.join(' / ') }}</span>
-              <span v-if="item.platform && item.platform !== 'pc'" class="chip">{{ platformName(platforms, item.platform, true) }}</span>
-              <span class="status-badge badge-user" :title="item.matched_by">{{ matchedByLabel(item.matched_by) }}</span>
-            </li>
-          </ul>
-          <ul v-if="preview.errors.length" class="scan-preview-list error" aria-label="扫描错误">
-            <li v-for="(item, index) in preview.errors" :key="index">{{ item.path }} · {{ item.reason }}</li>
-          </ul>
-        </template>
-      </section>
-
-      <section class="editor-section">
-        <div class="scan-rule-row">
-          <h3 class="editor-section-title">
-            元数据刮削 <span class="muted small">· {{ scraper.enabled ? '已启用' : '已停用' }}</span>
-          </h3>
-          <button type="button" class="text-button" :aria-expanded="showScraper" @click="toggleScraper">
-            {{ showScraper ? '收起' : '自定义' }}
-          </button>
-        </div>
-        <template v-if="showScraper">
-          <label class="scraper-check">
-            <input v-model="scraper.enabled" type="checkbox" role="switch" :disabled="busy"> 启用整库刮削
-          </label>
-          <p v-if="loadingPlugins" class="muted small" role="status">正在加载插件…</p>
-          <p v-if="pluginLoadFailed" class="notice small" role="status">插件列表暂不可用，当前显示已选插件。</p>
-          <h4>插件优先级</h4>
-          <ol class="scraper-providers">
-            <li v-for="(id, index) in scraper.providers" :key="id">
-              <label class="scraper-check">
-                <input type="checkbox" checked :disabled="busy || scraper.providers.length === 1" @change="toggleProvider(id)">
-                {{ pluginOptions.find(option => option.id === id)?.plugin?.name ?? id }}
-              </label>
-              <div class="actions">
-                <button type="button" class="icon-button" :aria-label="`上移 ${id}`" :disabled="busy || index === 0" @click="moveProvider(index, index - 1)">
-                  <FluentIcon name="chevron-up" />
-                </button>
-                <button type="button" class="icon-button" :aria-label="`下移 ${id}`" :disabled="busy || index === scraper.providers.length - 1" @click="moveProvider(index, index + 1)">
-                  <FluentIcon name="chevron-down" />
-                </button>
-              </div>
-            </li>
-          </ol>
-          <template v-for="{ id, plugin } in pluginOptions" :key="id">
-            <label v-if="!scraper.providers.includes(id)" class="scraper-check">
-              <input type="checkbox" :disabled="busy" @change="toggleProvider(id)">
-              {{ plugin?.name ?? id }}
-              <span v-if="plugin && !plugin.enabled" class="muted small">（全局已停用）</span>
-            </label>
-          </template>
-          <label>
-            默认策略
-            <select v-model="scraper.default_mode" :disabled="busy">
-              <option v-for="(label, value) in scrapeModeLabels" :key="value" :value="value">{{ label }}</option>
-            </select>
-          </label>
-          <p v-if="systemSettingsError" class="error small" role="alert">无法读取系统设置：{{ systemSettingsError }}</p>
-          <label>
-            首选元数据语言
-            <select v-model="scraper.language" :disabled="busy">
-              <option :value="null">默认（跟随系统设置{{ systemSettings ? `：${metadataLanguageName(systemSettings.metadata_language)}` : '' }}）</option>
-              <option v-if="scraper.language && !Object.hasOwn(metadataLanguages, scraper.language)" :value="scraper.language">{{ scraper.language }}</option>
-              <option v-for="(label, code) in metadataLanguages" :key="code" :value="code">{{ label }}</option>
-            </select>
-          </label>
-          <label>
-            第二语言（回退）
-            <select v-model="scraper.fallback_language" :disabled="busy">
-              <option :value="null">默认（跟随系统设置{{ systemSettings ? `：${metadataLanguageName(systemSettings.metadata_fallback_language)}` : '' }}）</option>
-              <option value="">不回退（仅使用首选语言）</option>
-            <option v-if="scraper.fallback_language && !Object.hasOwn(metadataLanguages, scraper.fallback_language)" :value="scraper.fallback_language">{{ scraper.fallback_language }}</option>
-              <option v-for="(label, code) in metadataLanguages" :key="code" :value="code">{{ label }}</option>
-            </select>
-          </label>
-        </template>
-      </section>
+      <LibraryScanSettingsSection
+        v-model:show-scan-rules="showScanRules" v-model:mode="mode" v-model:depth="depth"
+        v-model:max-depth="maxDepth" v-model:standard-layout="standardLayout"
+        v-model:include-archives="includeArchives" v-model:scan-lists="scanLists"
+        :busy="busy" :preview-busy="previewBusy" :preview-error="previewError" :preview="preview"
+        :scan-summary="scanSummary" :modes="modes" :scan-list-fields="scanListFields" :matched-by-label="matchedByLabel"
+        @preview="previewScan" @preview-element="el => previewSummaryEl = el ?? undefined"
+      />
+      <LibraryScraperSettingsSection
+        v-model:scraper="scraper" :busy="busy" :show-scraper="showScraper"
+        :loading-plugins="loadingPlugins" :plugin-load-failed="pluginLoadFailed" :plugin-options="pluginOptions"
+        :system-settings="systemSettings" :system-settings-error="systemSettingsError"
+        @toggle="toggleScraper" @provider="toggleProvider" @move="moveProvider"
+      />
     </form>
 
     <footer class="editor-footer">
@@ -801,47 +678,4 @@ async function save(event: SubmitEvent) {
   }
 }
 
-.scraper-providers { padding: 0; margin: 0; list-style: none; }
-.scraper-providers li { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.scraper-providers .actions { margin-top: 0; flex-wrap: nowrap; }
-@media (any-pointer: coarse) {
-  .scraper-providers .icon-button {
-    width: 36px;
-    height: 36px;
-  }
-}
-.scraper-check { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
-.scraper-check input { width: auto; margin: 0; }
-
-.scan-rule-row,
-.scan-preview-item {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.scan-rule-row {
-  justify-content: space-between;
-}
-
-.editor-section .scan-layout-toggle {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.scan-layout-toggle input {
-  margin: 0;
-  accent-color: var(--accent);
-}
-
-.scan-preview-list {
-  display: grid;
-  gap: 6px;
-  padding: 0;
-  margin: 0;
-  list-style: none;
-  overflow-wrap: anywhere;
-}
 </style>

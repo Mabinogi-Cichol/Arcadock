@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onDeactivated, reactive } from 'vue'
-import type { AdminLibrary, AdminLibraryPath } from '../../api'
+import type { AdminLibrary } from '../../api'
+import { isPathOnline } from '../../utils/libraryPath'
 import { useContextMenu } from '../../composables/useContextMenu'
 import { catalog } from '../../state/catalog'
 import { activeScrapeJobs, jobPercent, scanPercent } from '../../state/tasks'
@@ -48,10 +49,6 @@ const libraryCards = computed(() => props.libraries.map(lib => {
     previewCovers: liveLib.preview_covers,
   }
 }))
-
-function isPathOnline(path: AdminLibraryPath) {
-  return path.exists && path.is_dir && path.readable
-}
 
 function onlinePathCount(lib: AdminLibrary) {
   return lib.paths.filter(isPathOnline).length
