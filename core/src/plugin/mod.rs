@@ -1141,6 +1141,7 @@ mod tests {
                 "dlsite",
                 "getchu",
                 "gog",
+                "hasheous",
                 "libretro",
                 "nintendo-switch",
                 "steam",
@@ -1935,6 +1936,111 @@ mod tests {
             headers: Default::default(),
             body: index.into_bytes(),
         })
+    }
+
+    #[tokio::test]
+    async fn hasheous_search_fetch_and_connectivity() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ScraperManager::load(dir.path().into(), manager_catalog())
+            .await
+            .unwrap();
+        let registry = manager.registry();
+        let (mut runtime, mut ctx) = manager
+            .invocation(
+                &registry,
+                registry.plugin("hasheous").unwrap(),
+                &ScraperConfig::default(),
+                BTreeMap::new(),
+                true,
+            )
+            .unwrap();
+        ctx.platform = Some("nes".into());
+        runtime.http.mock = Some(|_, url, _| panic!("unexpected HTTP request: {url}"));
+        for query in [
+            "Super Mario Bros.",
+            "crc:1234567",
+            "crc:123456789",
+            "crc:1234567g",
+        ] {
+            assert!(runtime.call_search(&ctx, query).await.unwrap().is_empty());
+        }
+
+        runtime.http.mock = Some(|method, url, _| {
+            assert_eq!(method, "GET");
+            let (status, body) = match url {
+                "https://hasheous.org/api/v1/Lookup/ByHash/crc/D445F698?returnAllSources=true" => (
+                    200,
+                    json!({
+                        "id": 42,
+                        "name": "Super Mario Bros.",
+                        "publisher": { "name": "Nintendo" },
+                        "attributes": [
+                            { "attributeName": "AIDescription", "value": "# Overview\nA **classic** platformer.\n## Gameplay\nPlay as *Mario*." },
+                            { "attributeName": "Logo", "value": "518097" }
+                        ]
+                    }),
+                ),
+                "https://hasheous.org/api/v1/Lookup/ByHash/crc/00000000?returnAllSources=true" => {
+                    (404, json!({ "name": "Not found" }))
+                }
+                "https://hasheous.org/api/v1/Healthcheck" => (200, json!(null)),
+                _ => panic!("unexpected HTTP request: {url}"),
+            };
+            Ok(HttpResponse {
+                status,
+                headers: Default::default(),
+                body: body.to_string().into_bytes(),
+            })
+        });
+        ctx.rom_file = Some(runtime::RomFileHint {
+            file_name: "Super Mario Bros.nes".into(),
+            file_size: 40976,
+            crc32: "d445f698".into(),
+        });
+        let candidates = runtime
+            .call_search(&ctx, "Super Mario Bros.")
+            .await
+            .unwrap();
+        let logo = "https://hasheous.org/api/v1/images/518097";
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, "D445F698");
+        assert_eq!(candidates[0].title, "Super Mario Bros.");
+        assert_eq!(candidates[0].confidence, Some(1.0));
+        assert_eq!(candidates[0].thumb_url.as_deref(), Some(logo));
+
+        ctx.external_ids
+            .insert("hasheous".into(), "00000000".into());
+        assert!(runtime.call_search(&ctx, "Mario").await.unwrap().is_empty());
+        let candidates = runtime.call_search(&ctx, "crc = d445f698").await.unwrap();
+        assert_eq!(candidates[0].id, "D445F698");
+
+        let mut request = FetchRequest::scrape("d445f698".into(), true);
+        let payload = runtime.call_fetch(&ctx, &request).await.unwrap();
+        assert_eq!(payload.external_id, "D445F698");
+        assert_eq!(payload.metadata.title.as_deref(), Some("Super Mario Bros."));
+        assert_eq!(
+            payload.metadata.summary.as_deref(),
+            Some("Overview\nA classic platformer.\nGameplay\nPlay as Mario.")
+        );
+        assert_eq!(payload.metadata.details.publishers, ["Nintendo"]);
+        assert_eq!(payload.assets.len(), 2);
+        assert_eq!(urls(&payload, "cover_p"), [logo]);
+        assert_eq!(urls(&payload, "logo"), [logo]);
+        request.slots = vec!["logo".into()];
+        let payload = runtime.call_fetch(&ctx, &request).await.unwrap();
+        assert_eq!(payload.assets.len(), 1);
+        assert_eq!(urls(&payload, "logo"), [logo]);
+        request.want_artwork = false;
+        assert!(runtime
+            .call_fetch(&ctx, &request)
+            .await
+            .unwrap()
+            .assets
+            .is_empty());
+
+        let status = runtime.call_test(&ctx).await.unwrap();
+        assert!(status.ok);
+        assert_eq!(status.message, "Hasheous 服务连接正常");
     }
 
     #[tokio::test]

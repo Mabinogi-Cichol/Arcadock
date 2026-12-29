@@ -1,0 +1,16 @@
+api_version = 1
+id = "hasheous"
+name = "Hasheous"
+version = "1.0.0"
+description = "100% 免 Key 的复古 ROM 哈希精确识别源，复用 ≤64 MiB 单文件 ROM 的 CRC32（或手动输入 crc:<8位十六进制>）精准匹配游戏名称、简介与 Logo。"
+author = "Arcadock"
+capabilities = ["metadata", "artwork"]
+external_id_key = "hasheous"
+id_patterns = [{ prefix = "crc", separators = [":", "="] }]
+allowed_hosts = ["hasheous.org"]
+supported_platforms = [
+  "wii", "gc", "3ds", "nds", "gba", "gbc", "gb", "n64", "snes", "nes",
+  "ps3", "ps2", "psx", "psp", "psvita", "dreamcast", "saturn",
+  "megadrive", "mastersystem", "gamegear", "pcengine", "neogeo",
+  "atari2600", "wonderswan", "ngp", "arcade",
+]

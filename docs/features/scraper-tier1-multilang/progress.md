@@ -1,6 +1,6 @@
 # 第一梯队多语言刮削源（ScreenScraper / GOG / Bangumi / IGDB）与插件 API 引导施工记录
 
-> 状态：施工中（阶段 9 已完成）
+> 状态：施工中（阶段 10 已完成）
 > 关联设计：[design.md](design.md)
 > 分支：`feature/scraper-tier1-multilang`
 
@@ -16,7 +16,7 @@
 - [x] 阶段 7：移除 `igdb` 与 `screenscraper`（含清理 `outbound.rs` 专属限流与更新测试断言）
 - [x] 阶段 8：实现 `libretro` 免 Key 复古 ROM 刮削插件与离线单测
 - [x] 阶段 9：实现 `nintendo-switch` 免 Key 多语言 Switch 刮削插件与离线单测
-- [ ] 阶段 10：实现 `hasheous` 免 Key ROM 哈希识别插件与离线单测
+- [x] 阶段 10：实现 `hasheous` 免 Key ROM 哈希识别插件与离线单测
 - [ ] 阶段 11：全量验证门禁（`cargo fmt/clippy/test`、9 个免 Key 内置插件断言、真实联网 `inspect scrape` 冒烟与归档）
 
 ## 进展日志
@@ -82,3 +82,7 @@
   - 更新 `core/src/plugin/mod.rs`（断言 8 插件 + 离线单测）与 `core/tests/http.rs`（断言 8 插件）。
   - 验证：`cargo test --lib plugin::` 91 项通过、`scraper_settings_redact_credentials_and_survive_reload` 通过、`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过。
   - 备注：宿主自动匹配当前以裸 `nsuid` 比较带区域前缀的候选 ID（后续可优化为剥离区域前缀或在 `id_patterns` 侧统一归一化）。
+- **阶段 10 完成（Codex 会话 `01a2c2a1-29e2-7dd2-81e3-d9b7559c1d67`）**：
+  - 新增 `plugins/hasheous/{plugin.toml,main.lua}`，覆盖 26 个已核实复古平台 ID，仅使用免 Key 公开端点 `/api/v1/Lookup/ByHash/crc/{crc}` 与 `/api/v1/Healthcheck`，按手动 `crc:` / `external_ids.hasheous` / `ctx.rom_file.crc32` 顺序精确识别（无 CRC 零请求返回空），映射 `AIDescription` 与 `Logo`。
+  - 更新 `core/src/plugin/mod.rs`（断言全部 9 个免 Key 内置插件 + 离线单测）与 `core/tests/http.rs`（断言 9 插件）。
+  - 验证：`cargo test --lib plugin::` 92 项通过、`scraper_settings_redact_credentials_and_survive_reload` 通过、`cargo fmt --all -- --check` 通过、`cargo clippy --all-targets -- -D warnings` 通过。

@@ -988,6 +988,7 @@ async fn scraper_settings_redact_credentials_and_survive_reload() {
             "dlsite",
             "getchu",
             "gog",
+            "hasheous",
             "libretro",
             "nintendo-switch",
             "steam",
