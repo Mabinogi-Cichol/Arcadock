@@ -115,8 +115,8 @@ local function date(region, row)
   if year then return string.format("%s-%02d-%02d", year, tonumber(month), tonumber(day)) end
 end
 
-local function find(id, region)
-  for _, source in ipairs(region and { region } or orders.cn) do
+local function find(id, region, ctx)
+  for _, source in ipairs(region and { region } or orders[preferred_region(ctx)]) do
     -- Only TitleDB exposes TitleID. Other sources can verify an NSUID.
     if source == "cn" or nsuid(id) then
       for key, value in pairs(rows(source, id)) do
@@ -147,12 +147,14 @@ end
 function M.search(ctx, query)
   local use_sc = simplified(ctx)
   local id, region = parse_id(query)
+  local explicit_nsuid = id ~= nil and nsuid(id) ~= nil and region == nil
   if not id then id, region = parse_id(ctx.external_ids.nintendo_switch, true) end
   if id then
-    local source, found, row = find(id, region)
+    local source, found, row = find(id, region, ctx)
     local name = row and title(source, row, use_sc)
     if not name then return {} end
     local result = candidate(source, found, row, name, use_sc)
+    if explicit_nsuid then result.id = found end
     result.confidence = 1
     return { result }
   end
@@ -204,7 +206,7 @@ end
 function M.fetch(ctx, req)
   local id, region = parse_id(req.id, true)
   if not id then error("无效的 Switch ID") end
-  local source, found, row = find(id, region)
+  local source, found, row = find(id, region, ctx)
   if not row then error("找不到 Switch 游戏：" .. req.id) end
 
   local use_sc = simplified(ctx)

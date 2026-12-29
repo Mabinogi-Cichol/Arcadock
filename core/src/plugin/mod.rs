@@ -1534,7 +1534,7 @@ mod tests {
                         Ok(response(json!({"products": [
                             {"id": 1, "title": "Another game", "releaseDate": "2015-05-18",
                              "coverVertical": "//images.gog-statics.com/other"},
-                            {"id": 1207658930, "title": "巫师", "releaseDate": "2012.04.17",
+                            {"id": 1207658930, "title": "巫师", "slug": "the_witcher_2", "releaseDate": "2012.04.17",
                              "developers": ["Studio"], "publishers": ["Publisher"],
                              "coverVertical": "//images.gog-statics.com/poster",
                              "coverHorizontal": "//images.gog-statics.com/wide"}
@@ -1599,6 +1599,7 @@ mod tests {
         let game = &results[1];
         assert_eq!(game.id, "1207658930");
         assert_eq!(game.title, "巫师");
+        assert_eq!(game.aliases, ["the witcher 2"]);
         assert_eq!(game.year.as_deref(), Some("2012"));
         assert_eq!(game.developers, ["Studio"]);
         assert_eq!(game.publishers, ["Publisher"]);
@@ -1767,6 +1768,19 @@ mod tests {
         assert_eq!(results[0].id, "cn:70010000026376");
         assert_eq!(results[0].confidence, Some(1.0));
 
+        let nsuid_results = runtime
+            .call_search(&ctx, "nsuid:70010000026376")
+            .await
+            .unwrap();
+        assert_eq!(nsuid_results.len(), 1);
+        assert_eq!(nsuid_results[0].id, "70010000026376");
+        assert_eq!(nsuid_results[0].confidence, Some(1.0));
+        let bare_payload = runtime
+            .call_fetch(&ctx, &all_artwork(&nsuid_results[0].id))
+            .await
+            .unwrap();
+        assert_eq!(bare_payload.external_id, "cn:70010000026376");
+
         let mut request = all_artwork(&results[0].id);
         request.slots.push("screenshots".into());
         let payload = runtime.call_fetch(&ctx, &request).await.unwrap();
@@ -1825,7 +1839,7 @@ mod tests {
         assert_eq!(results[0].year.as_deref(), Some("2022"));
         for query in ["nsuid:70010000050752", "nsuid=70010000050752"] {
             let direct = runtime.call_search(&ctx, query).await.unwrap();
-            assert_eq!(direct[0].id, results[0].id);
+            assert_eq!(direct[0].id, "70010000050752");
             assert_eq!(direct[0].confidence, Some(1.0));
         }
         request.id = "70010000050752".into();

@@ -63,6 +63,16 @@ local function thumbnail(row)
     or image_url(fields(row.images).icon)
 end
 
+local function slug_alias(row)
+  local slug = nonempty(row.slug)
+  if not slug then return end
+  local alias = slug:gsub("[_-]+", " "):gsub("%s+", " "):match("^%s*(.-)%s*$")
+  if not nonempty(alias) then return end
+  local title = nonempty(row.title)
+  if title and alias:lower() == title:lower() then return end
+  return alias
+end
+
 function M.search(ctx, query)
   local saved = nonempty(ctx.external_ids.gog)
   local id = query:lower():match("^gog[:=](%d+)$") or (saved and saved:match("^%d+$"))
@@ -75,8 +85,10 @@ function M.search(ctx, query)
   local results = {}
   for _, row in ipairs(fields(decode(catalog(ctx, query, 10)).products)) do
     local date = nonempty(row.releaseDate)
+    local alias = slug_alias(row)
     results[#results + 1] = {
       id = tostring(row.id), title = row.title, thumb_url = thumbnail(row),
+      aliases = alias and { alias } or nil,
       developers = names(row.developers), publishers = names(row.publishers),
       year = date and date:match("^%d%d%d%d"),
     }

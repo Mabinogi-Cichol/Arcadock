@@ -93,3 +93,7 @@
     - Switch 库（`nintendo-switch`）：同时命中港台繁中官方目录（`hk:70010000034768`、`hk:70010000009162`）与日区官方实时搜索 API（`jp:70010000084617`、`jp:70010000028021`）。
     - PC 库（`bangumi` + `gog`）：均返回简体中文 `巫师2` 候选。
   - 至此，Arcadock 内置 9 个刮削源（`bangumi`、`dlsite`、`getchu`、`gog`、`hasheous`、`libretro`、`nintendo-switch`、`steam`、`vndb`）实现 **0 个强制要求 API Key** 开箱即用。
+- **跨源匹配优化完成**：
+  - `plugins/nintendo-switch/main.lua`：显式 `nsuid[:=]<14位数字>` 直达时返回裸 14 位 ID（与宿主 `id_patterns` 归一化对齐，命中自动匹配豁免逻辑），未指定区域时按 `preferred_region(ctx)` 顺序检索。
+  - `plugins/gog/main.lua`：在 `catalog` 搜索候选中将 `row.slug` 规范化为英文 `aliases`（零额外 HTTP 请求，提升中文库下英文目录名匹配得分）。
+  - `core/src/plugin/mod.rs`：补充对应断言；`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test --lib plugin::` 全绿。
