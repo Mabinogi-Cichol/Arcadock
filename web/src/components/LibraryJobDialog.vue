@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import BaseModal from './BaseModal.vue'
 import { computed, ref, watch } from 'vue'
-import { api, type ScrapeItemStatus, type ScrapeJob, type ScrapeJobDetail } from '../api'
+import { api, type ScrapeJob, type ScrapeJobDetail } from '../api'
 import { cancelLibraryScan, cancelScrapeJob, isActiveJob, isScanCancelling, latestLibraryJob, scanPercent, scanStatusText, tasks } from '../state/tasks'
 import { catalog } from '../state/catalog'
 import { errorMessage } from '../utils/validation'
 import { formatTime } from '../utils/format'
-import { gamePath } from '../utils/slug'
 import FluentIcon from './FluentIcon.vue'
 import TaskProgressBar from './TaskProgressBar.vue'
+import ScrapeJobResultPanel from './ScrapeJobResultPanel.vue'
 
 const props = defineProps<{ library: { id: string; name: string } }>()
 const emit = defineEmits<{ close: [] }>()
@@ -19,17 +19,9 @@ const job = computed(() => latestLibraryJob(props.library.id))
 const activeJob = computed(() => (job.value && isActiveJob(job.value) ? job.value : null))
 const historyJob = computed(() => (job.value && !isActiveJob(job.value) ? job.value : null))
 const historyExpanded = ref(!scanningLibrary.value)
-const itemLabels: Record<ScrapeItemStatus, string> = {
-  succeeded: '成功', skipped: '跳过', unmatched: '未匹配', failed: '失败',
-}
 const jobLabels: Record<ScrapeJob['status'], string> = {
   queued: '排队中', running: '刮削中', completed: '已完成', cancelled: '已取消', failed: '失败',
 }
-const counts = computed(() => {
-  const result = { succeeded: 0, skipped: 0, unmatched: 0, failed: 0 }
-  for (const item of detail.value?.items ?? []) result[item.status]++
-  return result
-})
 
 watch(
   () => historyJob.value?.id,
@@ -109,22 +101,7 @@ function close() {
         </div>
         <TaskProgressBar :value="activeJob.processed" :max="activeJob.total || 1" label="刮削进度" />
         <p v-if="error" class="error small" role="alert">{{ error }}</p>
-        <template v-if="detail">
-          <div class="library-job-counts muted small">
-            <span v-for="(label, status) in itemLabels" :key="status">{{ label }} {{ counts[status] }}</span>
-          </div>
-          <ul v-if="detail.items.length" class="library-job-items">
-            <li v-for="item in detail.items" :key="item.item_id">
-              <RouterLink :to="gamePath({ id: item.item_id, title: item.item_title })" @click="close">
-                {{ item.item_title || '已移除的游戏' }}
-              </RouterLink>
-              · {{ itemLabels[item.status] }}
-              <div v-for="(warning, index) in item.warnings" :key="index" class="muted small">{{ warning }}</div>
-            </li>
-          </ul>
-          <p v-else class="muted small">暂无已处理的游戏。</p>
-        </template>
-        <p v-else-if="!error" class="muted small" role="status">正在读取任务明细…</p>
+        <p v-if="!detail && !error" class="muted small" role="status">正在读取任务明细…</p>
       </template>
     </section>
 
@@ -140,35 +117,26 @@ function close() {
       </div>
 
       <p v-if="error" class="error small" role="alert">{{ error }}</p>
-      <template v-if="detail">
-        <div class="library-job-counts muted small">
-          <span v-for="(label, status) in itemLabels" :key="status">{{ label }} {{ counts[status] }}</span>
-        </div>
-        <template v-if="detail.items.length">
-          <button
-            type="button"
-            class="library-job-history-toggle"
-            :aria-expanded="historyExpanded"
-            @click="historyExpanded = !historyExpanded"
-          >
-            <FluentIcon :name="historyExpanded ? 'chevron-down' : 'chevron-right'" />
-            <span>{{ historyExpanded ? '收起明细' : `展开明细（共 ${detail.items.length} 项）` }}</span>
-          </button>
-          <ul v-if="historyExpanded" class="library-job-items">
-            <li v-for="item in detail.items" :key="item.item_id">
-              <RouterLink :to="gamePath({ id: item.item_id, title: item.item_title })" @click="close">
-                {{ item.item_title || '已移除的游戏' }}
-              </RouterLink>
-              · {{ itemLabels[item.status] }}
-              <div v-for="(warning, index) in item.warnings" :key="index" class="muted small">{{ warning }}</div>
-            </li>
-          </ul>
-        </template>
-        <p v-else class="muted small">暂无已处理的游戏。</p>
-      </template>
-      <p v-else-if="!error" class="muted small" role="status">正在读取任务明细…</p>
+      <button
+        v-if="detail && detail.items.length"
+        type="button"
+        class="library-job-history-toggle"
+        :aria-expanded="historyExpanded"
+        @click="historyExpanded = !historyExpanded"
+      >
+        <FluentIcon :name="historyExpanded ? 'chevron-down' : 'chevron-right'" />
+        <span>{{ historyExpanded ? '收起明细' : `展开明细（共 ${detail.items.length} 项）` }}</span>
+      </button>
+      <p v-if="!detail && !error" class="muted small" role="status">正在读取任务明细…</p>
     </section>
 
+    <ScrapeJobResultPanel
+      v-if="detail"
+      v-show="!!activeJob || historyExpanded || !detail.items.length"
+      :job-id="detail.id"
+      :items="detail.items"
+      @navigate="close"
+    />
     <p v-if="!scanningLibrary && !job" class="muted small">暂无扫描或刮削记录。</p>
   </BaseModal>
 </template>
@@ -177,13 +145,20 @@ function close() {
 .modal-surface.library-job-dialog {
   position: fixed;
   margin: auto;
+  width: min(760px, calc(100vw - 40px));
   max-width: calc(100vw - 40px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   max-height: calc(100dvh - 40px);
   color: var(--text-primary);
   overflow-wrap: anywhere;
 }
+.dialog-heading { flex: none; }
 .library-job-dialog .task-bar { margin-block: 10px 4px; }
 .library-job-section {
+  flex: none;
+  min-width: 0;
   display: grid;
   gap: 10px;
   padding: 14px 16px;
@@ -238,13 +213,6 @@ function close() {
 .library-job-status-pill.is-failed {
   color: var(--danger);
 }
-.library-job-counts {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 12px;
-  margin-block: 2px;
-}
 .library-job-history-toggle {
   display: inline-flex;
   align-items: center;
@@ -254,6 +222,4 @@ function close() {
   font-size: 12px;
   min-height: 28px;
 }
-.library-job-items { margin: 0; padding-inline-start: 20px; }
-.library-job-items li + li { margin-top: 8px; }
 </style>
