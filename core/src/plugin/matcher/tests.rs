@@ -77,8 +77,24 @@ fn rom_queries_strip_numbers_and_metadata_and_restore_articles() {
         ("Game NSW-VENOM", vec!["Game"]),
         ("Game JPN PSP-Caravan", vec!["Game"]),
         ("Game PSP-Caravan", vec!["Game PSP-Caravan"]),
+        ("洞窟物语 3D", vec!["洞窟物语 3D"]),
+        ("幻想秘境 RPG", vec!["幻想秘境 RPG"]),
     ] {
         assert_eq!(build_search_queries(folder), expected, "{folder}");
+    }
+}
+
+#[test]
+fn chinese_rom_queries_include_aliases_and_split_bilingual_titles() {
+    for case in [
+        "前进！蘑菇队长(奇诺比奥队长)[汉化]|前进！蘑菇队长|奇诺比奥队长",
+        "幻想秘境2（Fairune2）(Japan)(USA)(En,Ja)(v1.2)(某汉化组)(CIA)|幻想秘境2|Fairune2",
+        "密特罗德(银河战士) 萨姆斯归来|密特罗德(银河战士) 萨姆斯归来|密特罗德 萨姆斯归来",
+        "波若拉 Polara|波若拉 Polara|波若拉|Polara",
+        "悚然惊恐 Creeping Terror|悚然惊恐 Creeping Terror|悚然惊恐|Creeping Terror",
+    ] {
+        let (folder, expected) = case.split_once('|').unwrap();
+        assert_eq!(build_search_queries(folder).join("|"), expected, "{folder}");
     }
 }
 
@@ -126,6 +142,73 @@ fn sequel_detection_distinguishes_roman_numerals_from_words() {
         shared_core_prefix_score("Long Title: Ⅳ", "Long Title"),
         None
     );
+}
+
+#[test]
+fn sequel_and_version_conflicts_cannot_pass_via_fuzzy_scores_or_creator_bonus() {
+    for (query, title) in [
+        ("马里奥与路易RPG4", "马里奥与路易RPG3!!!"),
+        ("洞窟物语2D", "洞窟物语3D"),
+        ("绘图方块e2", "绘图方块 S2"),
+        ("重装机兵4", "重装机兵R"),
+        (
+            "Castlevania II: Belmont's Revenge",
+            "Castlevania Ⅲ: Belmont's Revenge",
+        ),
+        ("幻想物語 X", "幻想物語 Z 特別編"),
+        ("Doom 2: Hell on Earth", "Doom 3: Hell on Earth"),
+        ("零2", "零r!!!"),
+    ] {
+        let candidate = serde_json::from_value(json!({
+            "id": "wrong", "title": title, "developers": ["Studio"]
+        }))
+        .unwrap();
+        for search_query in [query, title] {
+            let (score, creator_match) =
+                effective_score(search_query, query, &["Studio".into()], None, &candidate);
+            assert_eq!((score, creator_match), (0.0, false), "{query} / {title}");
+            assert!(match_rejection(search_query, score).is_some());
+        }
+    }
+}
+
+#[test]
+fn weighted_short_titles_accept_matching_subtitles() {
+    for (query, title) in [
+        ("勇者斗恶龙8", "勇者斗恶龙8 天空、碧海、大地与被诅咒的公主"),
+        ("暗杀教室", "暗杀教室：杀老师大包围网"),
+        ("马里奥医生", "马里奥医生 奇迹治愈"),
+        ("乐高蝙蝠侠2", "乐高蝙蝠侠2 DC超级英雄"),
+    ] {
+        let candidate = serde_json::from_value(json!({"id": "main", "title": title})).unwrap();
+        let (score, _) = effective_score(query, query, &[], None, &candidate);
+        assert!(score >= 0.90, "{query}: {score}");
+        assert_eq!(match_rejection(query, score), None, "{query}");
+    }
+    assert_eq!(match_rejection("UKIE", 0.90), Some("short_query"));
+    assert_eq!(match_rejection("幻想録", 0.90), Some("short_query"));
+    let candidate =
+        serde_json::from_value(json!({"id": "main", "title": "Castlevania II"})).unwrap();
+    let (score, _) = effective_score("Castlevania 2", "Castlevania 2", &[], None, &candidate);
+    assert_eq!(match_rejection("Castlevania 2", score), None);
+}
+
+#[test]
+fn low_coverage_derivative_subtitle_does_not_match_the_series_base() {
+    let base = "幻想世界完整作品名";
+    let candidate = serde_json::from_value(json!({
+        "id": "base", "title": base, "developers": ["Studio"]
+    }))
+    .unwrap();
+    for delimiter in ['：', ' '] {
+        let primary = format!("{base}{delimiter}来自遥远王国的失落骑士与古老预言");
+        for query in [&primary, base] {
+            let (score, creator_match) =
+                effective_score(query, &primary, &["Studio".into()], None, &candidate);
+            assert!(match_rejection(query, score).is_some(), "{query}: {score}");
+            assert!(!creator_match);
+        }
+    }
 }
 
 #[test]
@@ -185,6 +268,11 @@ fn cleans_structural_metadata_and_format_suffixes() {
         ("Game (Part) Story", "Game (Part) Story"),
     ] {
         assert_eq!(clean_search_query(folder).0, query, "{folder}");
+    }
+    let suffixes = "汉化版 简中版 繁中版 官中 中文版 汉化 联机修复版 联网版 汉化联网版 完整汉化版 V1.2汉化联网版 +最终汉化补丁";
+    for suffix in suffixes.split_whitespace() {
+        let folder = format!("幻想秘境2{suffix}");
+        assert_eq!(clean_search_query(&folder).0, "幻想秘境2", "{folder}");
     }
     assert_eq!(match_score("Hades", "Hades"), 1.0);
     assert_eq!(match_score("HADES II", "Hades-II!"), 1.0);
@@ -279,8 +367,8 @@ fn prefix_coverage_aligns_different_internal_spacing() {
         None
     );
     assert_eq!(
-        shared_core_prefix_score("幻想物語 未公開資料の同梱版", "幻想物語"),
-        None
+        shared_core_prefix_score("幻想物語 未公開資料の同梱版", "幻想物語").unwrap_or_default(),
+        0.0
     );
 }
 

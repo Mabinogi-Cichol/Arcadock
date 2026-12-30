@@ -195,7 +195,7 @@ function M.fetch(ctx, req)
     metadata = {
       title = nonempty(data.name),
       summary = summary,
-      tags = tags,
+      tags = #tags > 0 and tags or nil,
       developers = type(data.developers) == "table" and #data.developers > 0 and data.developers or nil,
       publishers = type(data.publishers) == "table" and #data.publishers > 0 and data.publishers or nil,
       release_date = type(data.release_date) == "table" and nonempty(data.release_date.date) or nil,

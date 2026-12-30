@@ -112,10 +112,16 @@ function M.search(ctx, query)
   local words = {}
   for word in query:lower():gmatch("[%w\128-\255]+") do words[#words + 1] = word end
 
-  local response = arcadock.http.get(build_url(system, "Named_Boxarts", ""))
-  if response.status ~= 200 then error("Libretro Thumbnails HTTP " .. response.status) end
+  local url = build_url(system, "Named_Boxarts", "")
+  local html = arcadock.cache.get(url)
+  if not html then
+    local response = arcadock.http.get(url)
+    if response.status ~= 200 then error("Libretro Thumbnails HTTP " .. response.status) end
+    html = response.body
+    if #html <= 2 * 1024 * 1024 then arcadock.cache.set(url, html, 1800) end
+  end
   local ranks, matches = region_ranks(ctx), {}
-  for filename, name in parse_index_html(response.body) do
+  for filename, name in parse_index_html(html) do
     local title, subtitle = strip_ext_and_region(name)
     local score = match_score(title, normalized, words)
     if score then

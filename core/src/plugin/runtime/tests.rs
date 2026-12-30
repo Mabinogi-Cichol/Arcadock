@@ -1,5 +1,92 @@
 use super::*;
 
+#[test]
+fn lua_candidate_and_metadata_arrays_accept_empty_tables_and_null() {
+    let lua = mlua::Lua::new();
+    lua.globals().set("null", lua.null()).unwrap();
+
+    for (input, expected) in [
+        ("{}", &[][..]),
+        ("nil", &[]),
+        ("null", &[]),
+        ("{'one', 'two'}", &["one", "two"]),
+    ] {
+        let value: Value = lua
+            .load(format!("return {{id = '1', title = 'Game', platforms = {input}, aliases = {input}, developers = {input}, publishers = {input}, tags = {input}}}"))
+            .eval()
+            .unwrap();
+        let candidate: SearchCandidate = lua.from_value(value.clone()).unwrap();
+        for field in [
+            candidate.platforms,
+            candidate.aliases,
+            candidate.developers,
+            candidate.publishers,
+        ] {
+            assert_eq!(field, expected, "input {input}");
+        }
+        let metadata: ScrapeMetadata = lua.from_value(value).unwrap();
+        for field in [
+            metadata.tags,
+            metadata.details.developers,
+            metadata.details.publishers,
+        ] {
+            assert_eq!(field, expected, "input {input}");
+        }
+    }
+}
+
+#[test]
+fn lua_candidate_and_metadata_arrays_reject_nonempty_maps() {
+    let lua = mlua::Lua::new();
+    for field in ["platforms", "aliases", "developers", "publishers", "tags"] {
+        let value: Value = lua
+            .load(format!(
+                "return {{id = '1', title = 'Game', {field} = {{foo = 'bar'}}}}"
+            ))
+            .eval()
+            .unwrap();
+        if field != "tags" {
+            let error = lua
+                .from_value::<SearchCandidate>(value.clone())
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("invalid type: map"),
+                "{field}: {error}"
+            );
+        }
+        if matches!(field, "tags" | "developers" | "publishers") {
+            let error = lua.from_value::<ScrapeMetadata>(value).unwrap_err();
+            assert!(
+                error.to_string().contains("invalid type: map"),
+                "{field}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lua_asset_slots_accept_empty_tables_and_null_but_reject_nonempty_maps() {
+    let lua = mlua::Lua::new();
+    lua.globals().set("null", lua.null()).unwrap();
+    for input in ["{}", "null"] {
+        let value = lua
+            .load(format!(
+                "return {{external_id = '1', assets = {{screenshots = {input}}}}}"
+            ))
+            .eval()
+            .unwrap();
+        let payload: ScrapePayload = lua.from_value(value).unwrap();
+        assert!(
+            matches!(&payload.assets["screenshots"], AssetUrls::Multiple(urls) if urls.is_empty())
+        );
+    }
+    let value = lua
+        .load("return {external_id = '1', assets = {screenshots = {foo = 'bar'}}}")
+        .eval()
+        .unwrap();
+    assert!(lua.from_value::<ScrapePayload>(value).is_err());
+}
+
 #[tokio::test]
 async fn hook_errors_retain_provider_stage_and_status_without_credentials() {
     let manifest =
@@ -78,7 +165,7 @@ fn cache_enforces_lua_types_and_size_limits() {
         r#""key", "value", 0"#,
         r#""key", "value", -1"#,
         r#""key", "value", 1.5"#,
-        r#""key", string.rep("a", 16385), 1"#,
+        r#""key", string.rep("a", 2 * 1024 * 1024 + 1), 1"#,
     ] {
         assert!(
             lua.load(format!("arcadock.cache.set({args})"))
@@ -99,6 +186,32 @@ fn cache_enforces_lua_types_and_size_limits() {
     .exec()
     .unwrap();
     assert_eq!(runtime.script.cache.lock().unwrap().len(), 64);
+}
+
+#[test]
+fn cache_keeps_large_directories_and_evicts_in_fifo_order() {
+    let runtime = runtime("");
+    let lua = runtime.sandbox(Default::default(), &runtime.http).unwrap();
+    lua.load(
+        r#"
+            local cache = arcadock.cache
+            local directory = string.rep("a", 2 * 1024 * 1024 - 1)
+            cache.set("a", directory, 1800)
+            cache.set("b", directory, 1800)
+            assert(cache.get("a") == directory)
+            assert(cache.get("b") == directory)
+            cache.set("c", "x", 1800)
+            assert(cache.get("a") == nil)
+            assert(cache.get("b") == directory)
+            assert(cache.get("c") == "x")
+            cache.set("b", directory, 1800)
+            cache.set("d", directory, 1800)
+            assert(cache.get("c") == nil)
+            assert(cache.get("b") == directory and cache.get("d") == directory)
+        "#,
+    )
+    .exec()
+    .unwrap();
 }
 
 #[test]

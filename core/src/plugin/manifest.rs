@@ -16,6 +16,8 @@ pub struct PluginManifest {
     pub capabilities: Vec<PluginCapability>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supported_platforms: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_rom_hash: bool,
     pub external_id_key: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub id_patterns: Vec<IdPattern>,
@@ -85,6 +87,15 @@ pub struct PluginSelectOption {
 }
 
 impl PluginManifest {
+    pub(super) fn supports_platform(&self, platform: Option<&str>) -> bool {
+        self.supported_platforms.is_empty()
+            || platform.is_some_and(|platform| {
+                self.supported_platforms
+                    .iter()
+                    .any(|supported| supported.eq_ignore_ascii_case(platform))
+            })
+    }
+
     pub fn parse(input: &str, expected_id: Option<&str>) -> Result<Self, String> {
         let mut manifest: Self = toml::from_str(input).map_err(|error: toml::de::Error| {
             format!(
@@ -307,6 +318,18 @@ default = ""
         let declared = serde_json::to_value(declared).unwrap();
         assert_eq!(declared["reuse_search_http"], true);
         assert_eq!(declared["batch_fetch"], true);
+    }
+
+    #[test]
+    fn supports_platform_respects_manifest_scope() {
+        let mut manifest = PluginManifest::parse(MANIFEST, None).unwrap();
+        assert!(manifest.supports_platform(None));
+        assert!(manifest.supports_platform(Some("switch")));
+        manifest.supported_platforms = vec!["switch".into()];
+        assert!(manifest.supports_platform(Some("SWITCH")));
+        assert!(!manifest.supports_platform(Some("swit")));
+        assert!(!manifest.supports_platform(Some("3ds")));
+        assert!(!manifest.supports_platform(None));
     }
 
     #[test]

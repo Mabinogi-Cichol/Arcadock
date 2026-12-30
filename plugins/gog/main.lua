@@ -55,7 +55,7 @@ local function names(values, unique)
       seen[name] = true
     end
   end
-  return result
+  return #result > 0 and result or nil
 end
 
 local function thumbnail(row)
@@ -159,13 +159,13 @@ function M.fetch(ctx, req)
   local developers, publishers = names(row.developers), names(row.publishers)
   local tags = names(row.genres, true)
   local cover_p, cover_wide = image_url(row.coverVertical), image_url(row.coverHorizontal)
-  if not date or #developers == 0 or #publishers == 0 or #tags == 0
+  if not date or not developers or not publishers or not tags
       or (slots.cover_p and not cover_p) or (slots.cover_wide and not cover_wide) then
     local entry = catalog_product(ctx, req.id, nonempty(row.slug) or title)
     date = date or nonempty(entry.releaseDate)
-    if #developers == 0 then developers = names(entry.developers) end
-    if #publishers == 0 then publishers = names(entry.publishers) end
-    if #tags == 0 then tags = names(entry.genres, true) end
+    developers = developers or names(entry.developers)
+    publishers = publishers or names(entry.publishers)
+    tags = tags or names(entry.genres, true)
     cover_p = cover_p or image_url(entry.coverVertical)
     cover_wide = cover_wide or image_url(entry.coverHorizontal)
   end

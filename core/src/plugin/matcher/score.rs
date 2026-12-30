@@ -16,6 +16,7 @@ pub(super) struct MatchScoringConfig {
     min_extended_prefix_letters: usize,
     min_coverage: f64,
     min_extended_prefix_coverage: f64,
+    min_parent_subtitle_coverage: f64,
     prefix_base_score: f64,
     prefix_coverage_weight: f64,
     cjk_char_weight: usize,
@@ -44,6 +45,7 @@ pub(super) const DEFAULT_MATCH_SCORING: MatchScoringConfig = MatchScoringConfig 
     min_extended_prefix_letters: 6,
     min_coverage: 0.45,
     min_extended_prefix_coverage: 0.38,
+    min_parent_subtitle_coverage: 0.50,
     prefix_base_score: 0.84,
     prefix_coverage_weight: 0.14,
     cjk_char_weight: 2,
@@ -98,6 +100,97 @@ fn eligible_prefix(title: &str) -> bool {
     } else {
         title_letters(title) >= DEFAULT_MATCH_SCORING.min_prefix_letters
     }
+}
+
+fn sequel_markers(title: &str) -> impl Iterator<Item = (&str, &str)> {
+    title
+        .match_indices(|ch: char| ch.is_ascii_alphanumeric())
+        .filter(|(start, _)| *start == 0 || !title.as_bytes()[start - 1].is_ascii_alphanumeric())
+        .filter_map(|(start, _)| {
+            let rest = &title[start..];
+            let token = rest.split(|ch: char| !ch.is_ascii_alphanumeric()).next()?;
+            let tail = rest[token.len()..].trim_start();
+            let marker_start = if matches!(token, "2D" | "2d" | "3D" | "3d") {
+                0
+            } else if token.ends_with(|ch: char| ch.is_ascii_digit()) {
+                let stem = token.trim_end_matches(|ch: char| ch.is_ascii_digit());
+                if stem.len() == 1 {
+                    0
+                } else {
+                    stem.len()
+                }
+            } else if starts_with_sequel_number(token)
+                || (token.len() == 1
+                    && (token.starts_with(|ch: char| ch.is_ascii_uppercase())
+                        || tail.trim_end_matches(prefix_boundary).is_empty()
+                        || tail.starts_with(subtitle_delimiter)))
+            {
+                0
+            } else {
+                return None;
+            };
+            let prefix = title[..start + marker_start].trim_end_matches(prefix_boundary);
+            prefix
+                .chars()
+                .any(char::is_alphabetic)
+                .then_some((prefix, &token[marker_start..]))
+        })
+}
+
+fn sequel_number(marker: &str) -> Option<u32> {
+    if let Ok(number) = marker.parse() {
+        return Some(number);
+    }
+    if !starts_with_sequel_number(marker) && marker != "I" {
+        return None;
+    }
+    let (mut total, mut previous) = (0_i32, 0);
+    for digit in marker.chars().rev() {
+        let value = match digit {
+            'I' => 1,
+            'V' => 5,
+            'X' => 10,
+            'L' => 50,
+            'C' => 100,
+            'D' => 500,
+            'M' => 1000,
+            _ => return None,
+        };
+        total += if value < previous { -value } else { value };
+        previous = value;
+    }
+    u32::try_from(total).ok()
+}
+
+fn sequel_conflict(query: &str, candidate: &str) -> bool {
+    fn core(title: &str) -> impl Iterator<Item = char> + '_ {
+        title
+            .chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+    }
+
+    sequel_markers(query).any(|(query_core, query_marker)| {
+        sequel_markers(candidate).any(|(candidate_core, candidate_marker)| {
+            core(query_core).eq(core(candidate_core))
+                && !query_marker.eq_ignore_ascii_case(candidate_marker)
+                && !sequel_number(query_marker)
+                    .is_some_and(|number| Some(number) == sequel_number(candidate_marker))
+        })
+    })
+}
+
+fn subtitle_delimiter(ch: char) -> bool {
+    matches!(
+        ch,
+        '-' | ':' | '~' | '～' | '—' | '–' | '(' | '[' | '【' | '「'
+    )
+}
+
+fn cjk_subtitle(core: &str, tail: &str) -> bool {
+    tail.starts_with(char::is_whitespace)
+        && core.chars().any(is_cjk_script)
+        && tail.chars().any(is_cjk_script)
 }
 
 pub(in crate::plugin::matcher) fn shared_core_prefix_score(
@@ -172,19 +265,28 @@ pub(in crate::plugin::matcher) fn shared_core_prefix_score(
     if starts_with_sequel_number(tail_q) || starts_with_sequel_number(tail_c) {
         return None;
     }
-    if !tail_c.is_empty()
-        && (!tail_c
-            .trim_start()
-            .starts_with(['-', ':', '~', '～', '—', '–', '(', '[', '【', '「'])
-            || tail_c.trim_start_matches(prefix_boundary).is_empty())
-    {
-        return None;
+    if !tail_c.is_empty() {
+        let subtitle = tail_c.trim_start();
+        if !(subtitle.starts_with(subtitle_delimiter)
+            || (tail_q.is_empty() && cjk_subtitle(matched_q, tail_c)))
+            || tail_c.trim_start_matches(prefix_boundary).is_empty()
+        {
+            return None;
+        }
     }
     if tail_q.is_empty() {
         return Some(config.subtitle_score);
     }
 
     let ratio_q = matched_weight as f64 / (matched_weight + prefix_weight(tail_q)) as f64;
+    if tail_c.is_empty()
+        && ratio_q < config.min_parent_subtitle_coverage
+        && (tail_q.trim_start().starts_with(subtitle_delimiter)
+            || (cjk_subtitle(matched_q, tail_q) && !matched_q.contains(subtitle_delimiter)))
+    {
+        // Reject a series base even when a later search uses the shortened query.
+        return Some(0.0);
+    }
     let min_coverage = if title_letters(matched_q) >= config.min_extended_prefix_letters
         && matched_q
             .chars()
@@ -245,10 +347,11 @@ pub(in crate::plugin::matcher) fn tail_overlap(tail_q: &str, tail_c: &str) -> f6
 
 pub(super) fn match_rejection(query: &str, score: f64) -> Option<&'static str> {
     let query = normalize_title(query);
-    let length = query.chars().filter(|ch| ch.is_alphanumeric()).count();
     let config = &DEFAULT_MATCH_SCORING;
-    if length <= config.short_query_max
-        || (query.is_ascii() && length <= config.short_ascii_query_max)
+    if prefix_weight(&query) <= config.short_query_max
+        || (query.is_ascii()
+            && query.chars().filter(|ch| ch.is_alphanumeric()).count()
+                <= config.short_ascii_query_max)
     {
         (score < config.short_query_threshold).then_some("short_query")
     } else {
@@ -328,11 +431,23 @@ pub(in crate::plugin) fn effective_score(
     platform: Option<&str>,
     candidate: &SearchCandidate,
 ) -> (f64, bool) {
+    let normalized_query = normalize_title(query);
+    let normalized_primary = normalize_title(primary_query);
     let title_score = std::iter::once(&candidate.title)
         .chain(&candidate.aliases)
         .map(|name| {
-            match_score(query, name)
-                .max(shared_core_prefix_score(primary_query, name).unwrap_or(0.0))
+            let normalized_name = normalize_title(name);
+            if sequel_conflict(&normalized_query, &normalized_name)
+                || (normalized_primary != normalized_query
+                    && sequel_conflict(&normalized_primary, &normalized_name))
+            {
+                return 0.0;
+            }
+            let prefix_score = shared_core_prefix_score(primary_query, name);
+            if prefix_score == Some(0.0) {
+                return 0.0;
+            }
+            match_score(query, name).max(prefix_score.unwrap_or(0.0))
         })
         .fold(0.0, f64::max);
     let creator_match = title_score >= DEFAULT_MATCH_SCORING.creator_min_score

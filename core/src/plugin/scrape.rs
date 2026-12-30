@@ -22,6 +22,15 @@ async fn rom_file_hint(
 }
 
 fn hash_rom_file(path: &Path) -> io::Result<Option<RomFileHint>> {
+    if matches!(
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst")
+    ) {
+        return Ok(None);
+    }
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -252,8 +261,10 @@ impl ScraperManager {
         {
             Vec::new()
         } else {
-            ctx.rom_file =
-                rom_file_hint(game.source_kind, &game.root_path, &game.components).await?;
+            if plugin.manifest.needs_rom_hash {
+                ctx.rom_file =
+                    rom_file_hint(game.source_kind, &game.root_path, &game.components).await?;
+            }
             runtime.call_search(&ctx, &query).await?
         };
         Ok(AggregatedSearchResult {
@@ -284,6 +295,13 @@ impl ScraperManager {
             plugins.extend(registry.plugins.values().filter(enabled));
         }
 
+        plugins.retain(|plugin| {
+            plugin.manifest.supports_platform(game.platform.as_deref())
+                || game
+                    .external_ids
+                    .get(&plugin.manifest.external_id_key)
+                    .is_some_and(|id| !id.trim().is_empty())
+        });
         let explicit = unique_embedded_id(
             interactive_input(&game, query),
             plugins.iter().map(|plugin| &plugin.manifest),
@@ -295,10 +313,14 @@ impl ScraperManager {
         let query =
             explicit.map_or_else(|| interactive_query(&game, query), |matched| matched.query);
         let external_ids = interactive_external_ids(&game, &query);
-        let rom_file = if plugins.is_empty() {
-            None
-        } else {
+        let rom_file = if plugins.iter().any(|plugin| {
+            plugin.manifest.needs_rom_hash
+                && (!query.is_empty()
+                    || external_ids.contains_key(&plugin.manifest.external_id_key))
+        }) {
             rom_file_hint(game.source_kind, &game.root_path, &game.components).await?
+        } else {
+            None
         };
 
         let mut result = tokio::task::LocalSet::new()
@@ -311,7 +333,9 @@ impl ScraperManager {
                             .map(|(runtime, ctx)| {
                                 let mut ctx =
                                     ctx.with_source(game.platform.clone(), game.source_kind);
-                                ctx.rom_file = rom_file.clone();
+                                if plugin.manifest.needs_rom_hash {
+                                    ctx.rom_file = rom_file.clone();
+                                }
                                 (runtime, ctx)
                             });
                         let query = query.clone();
@@ -387,7 +411,10 @@ impl ScraperManager {
         let plugin = registry.plugin(id)?;
         let (runtime, ctx) = self.invocation(&registry, plugin, config, game.external_ids, true)?;
         let mut ctx = ctx.with_source(game.platform.clone(), game.source_kind);
-        ctx.rom_file = rom_file_hint(game.source_kind, &game.root_path, &game.components).await?;
+        if plugin.manifest.needs_rom_hash {
+            ctx.rom_file =
+                rom_file_hint(game.source_kind, &game.root_path, &game.components).await?;
+        }
         let payload = runtime.call_fetch(&ctx, request).await?;
         self.apply(item_id, plugin, &runtime, request, payload, mode)
             .await
@@ -456,7 +483,14 @@ impl ScraperManager {
             providers
                 .iter()
                 .filter_map(|id| registry.plugins.get(*id))
-                .filter(|plugin| registry.settings.effective_plugin(&plugin.manifest).enabled)
+                .filter(|plugin| {
+                    registry.settings.effective_plugin(&plugin.manifest).enabled
+                        && (plugin_id.is_some()
+                            || plugin.manifest.supports_platform(game.platform.as_deref())
+                            || prebound_ids
+                                .get(&plugin.manifest.external_id_key)
+                                .is_some_and(|id| !id.trim().is_empty()))
+                })
                 .map(|plugin| &plugin.manifest),
         );
         if let Some(matched) = &explicit {
@@ -484,6 +518,12 @@ impl ScraperManager {
                 let bound_id = prebound_ids
                     .get(&plugin.manifest.external_id_key)
                     .filter(|id| !id.trim().is_empty());
+                if plugin_id.is_none()
+                    && bound_id.is_none()
+                    && !plugin.manifest.supports_platform(game.platform.as_deref())
+                {
+                    return Ok(None);
+                }
                 let already_matched = result.status == AutoScrapeStatus::Succeeded;
                 let queries = provider_queries(id, explicit.as_ref(), &queries);
                 if bound_id.is_none() && (already_matched || queries.is_empty()) {
@@ -498,12 +538,14 @@ impl ScraperManager {
                 let (mut runtime, ctx) =
                     self.invocation(&registry, plugin, config, external_ids, true)?;
                 let mut ctx = ctx.with_source(game.platform.clone(), game.source_kind);
-                ctx.rom_file = rom_file
-                    .get_or_init(|| {
-                        rom_file_hint(game.source_kind, &game.root_path, &game.components)
-                    })
-                    .await
-                    .clone()?;
+                if plugin.manifest.needs_rom_hash {
+                    ctx.rom_file = rom_file
+                        .get_or_init(|| {
+                            rom_file_hint(game.source_kind, &game.root_path, &game.components)
+                        })
+                        .await
+                        .clone()?;
+                }
                 if bound_id.is_none()
                     && matches!(plugin.source, PluginSource::Builtin)
                     && plugin.manifest.reuse_search_http
@@ -661,6 +703,12 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+
+        for extension in ["ZIP", "7z", "rar", "tar", "gz", "xz", "bz2", "zst"] {
+            let archive = path.with_extension(extension);
+            fs::write(&archive, b"123456789").unwrap();
+            assert!(hash_rom_file(&archive).unwrap().is_none(), "{extension}");
+        }
 
         let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.set_len(ROM_HASH_MAX_BYTES + 1).unwrap();

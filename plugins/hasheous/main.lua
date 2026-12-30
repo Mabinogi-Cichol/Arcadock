@@ -16,7 +16,7 @@ end
 local function lookup_by_crc(crc)
   local response = arcadock.http.get(
     base_url .. "/api/v1/Lookup/ByHash/crc/" .. crc .. "?returnAllSources=true",
-    { allow_error = true }
+    { allow_error = true, timeout_secs = 8 }
   )
   if response.status ~= 200 then return end
   local data = arcadock.json.decode(response.body, true)
@@ -81,7 +81,7 @@ function M.fetch(ctx, req)
 end
 
 function M.test(ctx)
-  local status = arcadock.http.get(base_url .. "/api/v1/Healthcheck", { allow_error = true }).status
+  local status = arcadock.http.get(base_url .. "/api/v1/Healthcheck", { allow_error = true, timeout_secs = 8 }).status
   if status == 200 then return { ok = true, message = "Hasheous 服务连接正常" } end
   return { ok = false, message = "Hasheous HTTP " .. status }
 end

@@ -1,5 +1,14 @@
 local M = {}
 local api = "https://api.bgm.tv/v0/"
+local platform_tags = {
+  ["3ds"] = "3DS", nds = "NDS", switch = "NS", wiiu = "WiiU", wii = "Wii",
+  gc = "NGC", gba = "GBA", gbc = "GBC", gb = "GB", n64 = "N64",
+  snes = "SFC", nes = "FC", psx = "PS", ps2 = "PS2", ps3 = "PS3",
+  psp = "PSP", psvita = "PSV", pc = "PC", dreamcast = "DC", saturn = "SS",
+  megadrive = "MD", arcade = "ARC", xbox = "Xbox", xbox360 = "Xbox360",
+}
+local tag_platforms = { Switch = "switch", GC = "gc", SNES = "snes", NES = "nes", PS1 = "psx", PSX = "psx" }
+for platform, tag in pairs(platform_tags) do tag_platforms[tag] = platform end
 
 local function nonempty(value)
   if type(value) == "string" and value:match("%S") then return value end
@@ -36,10 +45,19 @@ local function candidate(ctx, row, confidence)
   local title, alias = titles(ctx, row)
   local images = row.images or {}
   local date = nonempty(row.date)
+  local platforms, seen = {}, {}
+  for _, tag in ipairs(row.meta_tags or {}) do
+    local platform = tag_platforms[tag]
+    if platform and not seen[platform] then
+      platforms[#platforms + 1] = platform
+      seen[platform] = true
+    end
+  end
   return {
     id = tostring(row.id), title = title, aliases = alias and { alias } or nil,
     thumb_url = nonempty(images.common) or nonempty(images.large),
     year = date and date:match("^%d%d%d%d"), confidence = confidence,
+    platforms = #platforms > 0 and platforms or nil,
   }
 end
 
@@ -53,12 +71,21 @@ function M.search(ctx, query)
   if not ctx.settings.include_nsfw then filter.nsfw = false end
   local request_headers = headers(nonempty(ctx.settings.access_token))
   request_headers["Content-Type"] = "application/json"
-  local response = arcadock.http.post(api .. "search/subjects?limit=10", {
-    headers = request_headers,
-    body = arcadock.json.encode({ keyword = query, filter = filter }),
-  })
+  local function search_rows()
+    return decode(arcadock.http.post(api .. "search/subjects?limit=10", {
+      headers = request_headers,
+      body = arcadock.json.encode({ keyword = query, filter = filter }),
+    })).data
+  end
+  local tag = platform_tags[ctx.platform]
+  if tag then filter.meta_tags = { tag } end
+  local rows = search_rows()
+  if tag and #rows == 0 then
+    filter.meta_tags = nil
+    rows = search_rows()
+  end
   local results = {}
-  for _, row in ipairs(decode(response).data) do
+  for _, row in ipairs(rows) do
     results[#results + 1] = candidate(ctx, row)
   end
   return results
@@ -74,7 +101,7 @@ local function tags(row)
   end
   for _, name in ipairs(row.meta_tags or {}) do add(name) end
   for _, tag in ipairs(row.tags or {}) do add(tag.name) end
-  return result
+  return #result > 0 and result or nil
 end
 
 local function companies(row)
@@ -95,7 +122,7 @@ local function companies(row)
       end
     end
   end
-  return developers, publishers
+  return #developers > 0 and developers or nil, #publishers > 0 and publishers or nil
 end
 
 local function artwork(req, images)
