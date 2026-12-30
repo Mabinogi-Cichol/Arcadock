@@ -29,5 +29,6 @@
 | 代码结构治理与超大文件模块化拆分 | 已完成 | [design.md](codebase-structure-modularization/design.md) | [progress.md](codebase-structure-modularization/progress.md) |
 | 游戏库管理加载优化、扫描提速与分阶段进度、任务即时取消修复 | 已完成 | [design.md](library-scan-and-cancel/design.md) | [progress.md](library-scan-and-cancel/progress.md) |
 | 多平台 ROM 刮削可靠性、性能与中文匹配专项改造 | 已实现（待验收） | [design.md](rom-scraper-reliability-and-performance/design.md) | [progress.md](rom-scraper-reliability-and-performance/progress.md) |
+| 任务进度与记录弹窗排版与结果分类重设计 | 已完成 | [design.md](task-progress-layout-redesign/design.md) | [progress.md](task-progress-layout-redesign/progress.md) |
 
 功能目录位于 `docs/features/<feature-name>/`（kebab-case），至少包含 `design.md` 和 `progress.md`，额外的调研、修复计划及验收材料也放在所属功能目录内。新增功能时同步更新本索引，具体完成范围与验证证据以各功能的施工记录为准。
