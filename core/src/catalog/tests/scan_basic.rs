@@ -124,6 +124,38 @@ fn s3_item_id_is_stable_and_scoped_to_the_library() {
 }
 
 #[test]
+fn joining_normalized_paths_preserves_file_and_directory_ids() {
+    use crate::catalog::paths::{compute_item_id_from_normalized, join_normalized_path};
+
+    let temp = tempfile::tempdir().unwrap();
+    let parent = mkdir(temp.path(), "游戏库");
+    let directory = mkdir(&parent, "MiXeD 游戏");
+    let file = directory.join("TeSt.ZIP");
+    fs::write(&file, b"rom").unwrap();
+    let mut normalized = normalize_path(&parent);
+    for path in [&directory, &file] {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let joined = join_normalized_path(&normalized, name);
+        assert_eq!(
+            join_normalized_path(&format!("{normalized}/"), name),
+            joined
+        );
+        assert_eq!(joined, normalize_path(path));
+        assert_eq!(
+            compute_item_id_from_normalized("pc", &joined),
+            compute_item_id("pc", path)
+        );
+        normalized = joined;
+    }
+    assert_eq!(join_normalized_path("/", "Game"), "/Game");
+    assert_eq!(join_normalized_path("C:/", "Game"), "C:/Game");
+    assert_eq!(
+        join_normalized_path("//NAS/share", "Game"),
+        "//NAS/share/Game"
+    );
+}
+
+#[test]
 fn s4_filters_hidden_items_and_top_level_files() {
     let tmp = tempfile::tempdir().unwrap();
     mkdir(tmp.path(), ".hidden");

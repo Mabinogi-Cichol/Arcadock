@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{LibraryContentType, ScanConfig, ScanMode};
 
@@ -16,8 +16,14 @@ use super::{
 pub(super) struct DiscoveredGame {
     pub(super) id: String,
     pub(super) item: ScanPreviewItem,
-    pub(super) archive: Option<ArchiveGroup>,
-    pub(super) rom_files: Vec<(PathBuf, &'static str)>,
+    pub(super) files: Vec<DiscoveredFile>,
+    pub(super) root_mtime: Option<SystemTime>,
+}
+
+pub(super) struct DiscoveredFile {
+    pub(super) path: PathBuf,
+    pub(super) kind: Option<&'static str>,
+    pub(super) size: Option<u64>,
 }
 
 struct Discovery<'a> {
@@ -44,6 +50,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
 
 struct InspectRequest {
     path: PathBuf,
+    root: DirectoryRoot,
     relative: String,
     depth: usize,
     reply: mpsc::SyncSender<Inspection>,
@@ -64,6 +71,40 @@ pub(super) struct DirectoryContents {
     pub(super) archives: Vec<ArchiveGroup>,
     pub(super) ignored: bool,
     pub(super) forced_game: bool,
+    metadata: DirectoryMetadata,
+}
+
+#[derive(Clone, Default)]
+struct DirectoryRoot {
+    normalized_path: Option<String>,
+    mtime: Option<SystemTime>,
+}
+
+#[derive(Default)]
+struct DirectoryMetadata {
+    root: DirectoryRoot,
+    children: HashMap<PathBuf, DirectoryRoot>,
+    files: HashMap<PathBuf, FileEntry>,
+}
+
+struct FileEntry {
+    size: Option<u64>,
+    can_join_path: bool,
+}
+
+fn can_join_entry_path(_metadata: Option<&fs::Metadata>) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        // Windows junctions and other reparse points can change the canonical path.
+        _metadata
+            .is_some_and(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }
 
 pub(super) enum DirectoryMatch {
@@ -136,20 +177,32 @@ pub(super) fn discover_games_with_options(
             if cancelled.load(Ordering::Relaxed) {
                 return None;
             }
-            if let Some(contents) = discovery.inspect(source, "", 0) {
+            if let Some(contents) = discovery.inspect(source, "", 0, DirectoryRoot::default()) {
+                discovery.report(
+                    source
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned()),
+                );
                 if content_type == LibraryContentType::Rom {
                     discovery.visit_rom(source, source, contents, &mut category, &mut emit);
                     continue;
                 }
                 discovery.visit_children(
                     contents.directories,
+                    &contents.metadata.children,
                     &mut category,
                     None,
                     |this, child, contents, category| {
                         this.visit(child, category, contents, &mut emit);
                     },
                 );
-                discovery.emit_archives(contents.archives, &category, Some("pc"), &mut emit);
+                discovery.emit_archives(
+                    contents.archives,
+                    &contents.metadata,
+                    &category,
+                    Some("pc"),
+                    &mut emit,
+                );
             }
         }
         if cancelled.load(Ordering::Relaxed) {
@@ -171,6 +224,7 @@ fn inspect_directory(
     }
     let InspectRequest {
         path,
+        root,
         relative,
         depth,
         ..
@@ -215,6 +269,16 @@ fn inspect_directory(
             return None;
         }
     };
+    contents.metadata.root = if candidate {
+        root.clone()
+    } else {
+        DirectoryRoot {
+            // A lexical fallback does not establish a canonical parent for its children.
+            normalized_path: normalize_existing_path(path),
+            mtime: None,
+        }
+    };
+    let canonical_parent = contents.metadata.root.normalized_path.as_deref();
     for (index, entry) in entries.enumerate() {
         if index % 256 == 0 && cancelled.load(Ordering::Relaxed) {
             return None;
@@ -227,7 +291,27 @@ fn inspect_directory(
             }
         };
         match entry.file_type() {
-            Ok(kind) if kind.is_dir() => contents.directories.push(entry.path()),
+            Ok(kind) if kind.is_dir() => {
+                let path = entry.path();
+                let metadata = (!kind.is_symlink())
+                    .then(|| entry.metadata().ok())
+                    .flatten();
+                let normalized_path = canonical_parent
+                    .filter(|_| !kind.is_symlink() && can_join_entry_path(metadata.as_ref()))
+                    .map(|parent| {
+                        join_normalized_path(parent, &entry.file_name().to_string_lossy())
+                    });
+                contents.metadata.children.insert(
+                    path.clone(),
+                    DirectoryRoot {
+                        normalized_path,
+                        mtime: metadata
+                            .filter(fs::Metadata::is_dir)
+                            .and_then(|metadata| metadata.modified().ok()),
+                    },
+                );
+                contents.directories.push(path);
+            }
             Ok(kind) if candidate || collect_archives || collect_rom => {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
@@ -238,7 +322,7 @@ fn inspect_directory(
                 {
                     contents.ignored |= name == ".arcadock-ignore";
                     contents.forced_game |= name == ".arcadock-game";
-                } else if kind.is_file() {
+                } else if kind.is_file() && !kind.is_symlink() {
                     let archive = collect_archives
                         .then_some(&name)
                         .and_then(|name| archive_name(name));
@@ -252,7 +336,8 @@ fn inspect_directory(
                         if is_excluded(scan, &name, &relative) {
                             *ignored_count += 1;
                         } else {
-                            archives.insert(archive, entry.path());
+                            archives
+                                .insert(archive, record_file(&entry, &mut contents.metadata.files));
                         }
                     } else if collect_rom && archive_name(&name).is_none() {
                         let name = name.to_lowercase();
@@ -264,7 +349,7 @@ fn inspect_directory(
                         if is_excluded(scan, &name, &relative) {
                             *ignored_count += 1;
                         } else {
-                            rom_files.push(entry.path());
+                            rom_files.push(record_file(&entry, &mut contents.metadata.files));
                         }
                     } else if !rom && candidate && collect_payloads {
                         contents.files.push(name.to_lowercase());
@@ -297,6 +382,19 @@ fn inspect_directory(
     Some(contents)
 }
 
+fn record_file(entry: &fs::DirEntry, files: &mut HashMap<PathBuf, FileEntry>) -> PathBuf {
+    let path = entry.path();
+    let metadata = entry.metadata().ok().filter(fs::Metadata::is_file);
+    files.insert(
+        path.clone(),
+        FileEntry {
+            can_join_path: can_join_entry_path(metadata.as_ref()),
+            size: metadata.map(|metadata| metadata.len()),
+        },
+    );
+    path
+}
+
 impl Discovery<'_> {
     fn report(&mut self, current_item: Option<String>) {
         (self.on_progress)(ScanProgress {
@@ -308,11 +406,18 @@ impl Discovery<'_> {
         self.last_progress = Instant::now();
     }
 
-    fn schedule(&self, path: &Path, relative: String, depth: usize) -> mpsc::Receiver<Inspection> {
+    fn schedule(
+        &self,
+        path: &Path,
+        relative: String,
+        depth: usize,
+        root: DirectoryRoot,
+    ) -> mpsc::Receiver<Inspection> {
         let (reply, result) = mpsc::sync_channel(1);
         self.requests
             .send(InspectRequest {
                 path: path.to_owned(),
+                root,
                 relative,
                 depth,
                 reply,
@@ -331,7 +436,10 @@ impl Discovery<'_> {
                 return None;
             }
             if self.last_progress.elapsed() >= PROGRESS_INTERVAL {
-                self.report(Some(directory_name(path)));
+                self.report(
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned()),
+                );
             }
             match result
                 .recv_timeout(PROGRESS_INTERVAL.saturating_sub(self.last_progress.elapsed()))
@@ -353,14 +461,21 @@ impl Discovery<'_> {
         }
     }
 
-    fn inspect(&mut self, path: &Path, relative: &str, depth: usize) -> Option<DirectoryContents> {
-        let result = self.schedule(path, relative.to_owned(), depth);
+    fn inspect(
+        &mut self,
+        path: &Path,
+        relative: &str,
+        depth: usize,
+        root: DirectoryRoot,
+    ) -> Option<DirectoryContents> {
+        let result = self.schedule(path, relative.to_owned(), depth, root);
         self.collect(path, result)
     }
 
     fn visit_children(
         &mut self,
         children: Vec<PathBuf>,
+        child_roots: &HashMap<PathBuf, DirectoryRoot>,
         category: &mut Vec<String>,
         mut probed: Option<(PathBuf, Option<DirectoryContents>)>,
         mut visit: impl FnMut(&mut Self, PathBuf, DirectoryContents, &mut Vec<String>),
@@ -383,7 +498,7 @@ impl Discovery<'_> {
                         self.result.ignored_count += 1;
                         None
                     } else {
-                        Some(self.schedule(&child, relative, depth))
+                        Some(self.schedule(&child, relative, depth, child_roots[&child].clone()))
                     };
                     (child, pending)
                 })
@@ -455,7 +570,12 @@ impl Discovery<'_> {
                     let child_name = directory_name(child).to_lowercase();
                     if same_game_name(&name, &child_name) {
                         let child_relative = format!("{relative}/{child_name}");
-                        let child_contents = self.inspect(child, &child_relative, depth + 1);
+                        let child_contents = self.inspect(
+                            child,
+                            &child_relative,
+                            depth + 1,
+                            contents.metadata.children[child].clone(),
+                        );
                         if child_contents.as_ref().is_some_and(|contents| {
                             matches!(
                                 classify_directory(self.scan, &child_relative, depth + 1, contents),
@@ -490,6 +610,7 @@ impl Discovery<'_> {
                 if self.scan.mode != ScanMode::Auto || depth < usize::from(self.scan.max_depth) {
                     self.visit_children(
                         contents.directories,
+                        &contents.metadata.children,
                         category,
                         probed,
                         |this, child, contents, category| {
@@ -497,7 +618,13 @@ impl Discovery<'_> {
                         },
                     );
                 }
-                self.emit_archives(contents.archives, category, Some("pc"), emit);
+                self.emit_archives(
+                    contents.archives,
+                    &contents.metadata,
+                    category,
+                    Some("pc"),
+                    emit,
+                );
                 category.pop();
                 return;
             }
@@ -514,6 +641,7 @@ impl Discovery<'_> {
             },
             archive,
             Vec::new(),
+            &contents.metadata,
             emit,
         );
     }
@@ -573,7 +701,14 @@ impl Discovery<'_> {
                 if let Some(group) =
                     package.or_else(|| (groups.len() == 1).then(|| groups.pop().unwrap()))
                 {
-                    self.emit_rom(group, Some(path), category, platform, emit);
+                    self.emit_rom(
+                        group,
+                        Some(path),
+                        &contents.metadata,
+                        category,
+                        platform,
+                        emit,
+                    );
                     return;
                 }
             }
@@ -607,6 +742,7 @@ impl Discovery<'_> {
                     },
                     None,
                     Vec::new(),
+                    &contents.metadata,
                     emit,
                 );
                 return;
@@ -635,6 +771,7 @@ impl Discovery<'_> {
                     },
                     Some(archive),
                     Vec::new(),
+                    &contents.metadata,
                     emit,
                 );
                 return;
@@ -654,6 +791,7 @@ impl Discovery<'_> {
         if descend {
             self.visit_children(
                 contents.directories,
+                &contents.metadata.children,
                 category,
                 None,
                 |this, child, contents, category| {
@@ -668,9 +806,15 @@ impl Discovery<'_> {
             if self.cancelled.load(Ordering::Relaxed) {
                 break;
             }
-            self.emit_rom(group, None, category, platform, emit);
+            self.emit_rom(group, None, &contents.metadata, category, platform, emit);
         }
-        self.emit_archives(contents.archives, category, platform, emit);
+        self.emit_archives(
+            contents.archives,
+            &contents.metadata,
+            category,
+            platform,
+            emit,
+        );
         if !at_source {
             category.pop();
         }
@@ -680,6 +824,7 @@ impl Discovery<'_> {
         &mut self,
         mut group: rom::RomGroup,
         wrapper: Option<&Path>,
+        metadata: &DirectoryMetadata,
         category: &[String],
         platform: Option<&str>,
         emit: &mut impl FnMut(DiscoveredGame),
@@ -710,6 +855,7 @@ impl Discovery<'_> {
             },
             None,
             group.files,
+            metadata,
             emit,
         );
     }
@@ -717,6 +863,7 @@ impl Discovery<'_> {
     fn emit_archives(
         &mut self,
         archives: Vec<ArchiveGroup>,
+        metadata: &DirectoryMetadata,
         category: &[String],
         platform: Option<&str>,
         emit: &mut impl FnMut(DiscoveredGame),
@@ -743,6 +890,7 @@ impl Discovery<'_> {
                 },
                 Some(archive),
                 Vec::new(),
+                metadata,
                 emit,
             );
         }
@@ -753,18 +901,67 @@ impl Discovery<'_> {
         item: ScanPreviewItem,
         archive: Option<ArchiveGroup>,
         rom_files: Vec<(PathBuf, &'static str)>,
+        metadata: &DirectoryMetadata,
         emit: &mut impl FnMut(DiscoveredGame),
     ) {
         if self.cancelled.load(Ordering::Relaxed) {
             return;
         }
-        let id = compute_item_id(self.library_id, &item.root_path);
+        let normalized_path = metadata.root.normalized_path.as_deref();
+        let id = match metadata.files.get(&item.root_path) {
+            Some(file) => normalized_path
+                .filter(|_| file.can_join_path)
+                .map(|parent| {
+                    compute_item_id_from_normalized(
+                        self.library_id,
+                        &join_normalized_path(parent, &directory_name(&item.root_path)),
+                    )
+                }),
+            None => {
+                normalized_path.map(|path| compute_item_id_from_normalized(self.library_id, path))
+            }
+        }
+        .unwrap_or_else(|| compute_item_id(self.library_id, &item.root_path));
         if self.result.seen_ids.insert(id.clone()) {
+            if self.last_progress.elapsed() >= PROGRESS_INTERVAL {
+                self.report(Some(item.folder_name.clone()));
+            }
+            let files = if let Some(archive) = archive {
+                archive
+                    .files
+                    .into_iter()
+                    .map(|path| {
+                        let kind = if archive.is_volume {
+                            Some("volume")
+                        } else {
+                            (path != item.root_path).then_some("archive")
+                        };
+                        DiscoveredFile {
+                            size: metadata.files[&path].size,
+                            path,
+                            kind,
+                        }
+                    })
+                    .collect()
+            } else {
+                let multiple = rom_files.len() > 1;
+                rom_files
+                    .into_iter()
+                    .map(|(path, kind)| {
+                        let kind = (multiple || path != item.root_path).then_some(kind);
+                        DiscoveredFile {
+                            size: metadata.files[&path].size,
+                            path,
+                            kind,
+                        }
+                    })
+                    .collect()
+            };
             emit(DiscoveredGame {
                 id,
                 item,
-                archive,
-                rom_files,
+                files,
+                root_mtime: metadata.root.mtime,
             });
         } else {
             tracing::warn!(library_id = self.library_id, item_id = %id, path = %item.root_path.display(), "duplicate game source");

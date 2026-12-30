@@ -393,7 +393,54 @@ fn scan_single_library_with_progress_reports_discovery_and_measurement() {
 }
 
 #[test]
+fn flat_rom_scan_reports_progress_while_emitting_games() {
+    use crate::catalog::discovery::discover_games_with_options;
+    use std::sync::atomic::AtomicBool;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    for name in ["Alpha.zip", "Beta.zip", "Gamma.zip"] {
+        fs::write(root.join(name), b"rom").unwrap();
+    }
+    let mut updates = Vec::new();
+    let mut emitted = 0;
+    let result = discover_games_with_options(
+        &[root],
+        &ScanConfig {
+            mode: ScanMode::Flat,
+            include_archives: true,
+            ..ScanConfig::default()
+        },
+        ("roms", LibraryContentType::Rom, Some("3ds")),
+        &AtomicBool::new(false),
+        |progress| updates.push(progress),
+        |_| {
+            emitted += 1;
+            if emitted == 1 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        },
+    )
+    .unwrap();
+    assert!(result.errors.is_empty());
+    assert_eq!(updates[0], ScanProgress::default());
+    let after_listing = updates
+        .iter()
+        .position(|update| update.scanned_dirs == 1)
+        .unwrap();
+    assert_eq!(updates[after_listing].discovered_games, 0);
+    assert!(updates[after_listing + 1..].iter().any(|update| {
+        update.scanned_dirs == 1
+            && (1..3).contains(&update.discovered_games)
+            && update.current_item.is_some()
+    }));
+    let finished = updates.last().unwrap();
+    assert_eq!((finished.scanned_dirs, finished.discovered_games), (1, 3));
+}
+
+#[test]
 fn unchanged_root_reuses_measurement_and_reloads_game_metadata() {
+    use crate::catalog::discovery::discover_games;
     use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;
 
@@ -404,18 +451,45 @@ fn unchanged_root_reuses_measurement_and_reloads_game_metadata() {
     fs::write(&payload, b"old").unwrap();
     let data = temp.path().join("data");
     let library = library("pc", &[&root]);
+    // Read the directory before capturing its timestamp in the parent's listing.
+    // On Windows, listing the child can refresh the parent's cached entry.
+    fs::read_dir(&game)
+        .unwrap()
+        .collect::<io::Result<Vec<_>>>()
+        .unwrap();
+    let enumerated_mtime = || {
+        fs::read_dir(&root)
+            .unwrap()
+            .find_map(|entry| {
+                let entry = entry.unwrap();
+                (entry.path() == game).then(|| entry.metadata().unwrap().modified().unwrap())
+            })
+            .unwrap()
+    };
+    let mtime = enumerated_mtime();
+    let mut discovered = Vec::new();
+    discover_games(
+        &library.paths,
+        &library.scan,
+        &library.id,
+        library.content_type,
+        None,
+        |game| {
+            discovered.push(game);
+        },
+    );
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].root_mtime, Some(mtime));
     let (_, games, errors) = scan_single_library(&library, &data);
     assert!(errors.is_empty());
     let first = &games[0];
+    assert_eq!(first.root_mtime, Some(mtime));
     let mut previous = HashMap::from([(
         first.id.clone(),
         ReusableMeasurement::from_game(first).unwrap(),
     )]);
     fs::write(&payload, b"larger payload").unwrap();
-    assert_eq!(
-        fs::symlink_metadata(&game).unwrap().modified().ok(),
-        first.root_mtime
-    );
+    assert_eq!(Some(enumerated_mtime()), first.root_mtime);
     let meta = meta_dir(&data, &library.id, &game);
     fs::write(
         meta.join("meta.json"),

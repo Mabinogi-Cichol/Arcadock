@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use crate::util::hex_encode;
 
 pub fn normalize_path(path: &Path) -> String {
-    let path = fs::canonicalize(path).unwrap_or_else(|_| {
+    normalize_existing_path(path).unwrap_or_else(|| {
         let mut normalized = PathBuf::new();
         for component in path.components() {
             match component {
@@ -24,8 +24,17 @@ pub fn normalize_path(path: &Path) -> String {
         if normalized.as_os_str().is_empty() {
             normalized.push(".");
         }
-        normalized
-    });
+        normalized_path_string(&normalized)
+    })
+}
+
+pub(super) fn normalize_existing_path(path: &Path) -> Option<String> {
+    fs::canonicalize(path)
+        .ok()
+        .map(|path| normalized_path_string(&path))
+}
+
+fn normalized_path_string(path: &Path) -> String {
     let normalized = path.to_string_lossy();
     #[cfg(windows)]
     {
@@ -52,10 +61,22 @@ pub fn normalize_path(path: &Path) -> String {
 }
 
 pub fn compute_item_id(library_id: &str, game_dir: &Path) -> String {
+    compute_item_id_from_normalized(library_id, &normalize_path(game_dir))
+}
+
+pub(super) fn join_normalized_path(canonical_parent: &str, name: &str) -> String {
+    if canonical_parent.ends_with('/') {
+        format!("{canonical_parent}{name}")
+    } else {
+        format!("{canonical_parent}/{name}")
+    }
+}
+
+pub(super) fn compute_item_id_from_normalized(library_id: &str, normalized_path: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(library_id);
     digest.update(b"\0");
-    digest.update(normalize_path(game_dir));
+    digest.update(normalized_path);
     short_hex(&digest.finalize())
 }
 

@@ -289,10 +289,12 @@ fn scan_game(
         return None;
     }
     let mut root_mtime = if found.item.source_kind == SourceKind::Directory {
-        fs::symlink_metadata(&found.item.root_path)
-            .ok()
-            .filter(fs::Metadata::is_dir)
-            .and_then(|metadata| metadata.modified().ok())
+        found.root_mtime.or_else(|| {
+            fs::symlink_metadata(&found.item.root_path)
+                .ok()
+                .filter(fs::Metadata::is_dir)
+                .and_then(|metadata| metadata.modified().ok())
+        })
     } else {
         None
     };
@@ -390,54 +392,45 @@ fn measure_game(
     errors: &mut Vec<ScanError>,
 ) -> Option<(u64, u64, Vec<GameComponent>)> {
     let root = &found.item.root_path;
+    if found.item.source_kind == SourceKind::Directory {
+        return measure_directory(root, library, &found.id, cancelled, errors);
+    }
     let mut size = 0u64;
     let mut count = 0;
     let mut components = Vec::new();
-    let mut measure = |path: &PathBuf, kind: Option<&str>| match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => {
-            size = size.saturating_add(meta.len());
+    for DiscoveredFile {
+        path,
+        kind,
+        size: file_size,
+    } in &found.files
+    {
+        if cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let file_size = match *file_size {
+            Some(size) => Some(size),
+            None => match fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_file() => Some(meta.len()),
+                Ok(_) => None,
+                Err(error) => {
+                    errors.push(scan_error(&library.id, Some(&found.id), path, error));
+                    None
+                }
+            },
+        };
+        if let Some(file_size) = file_size {
+            size = size.saturating_add(file_size);
             count += 1;
-            if let Some(kind) = kind {
+            if let Some(kind) = *kind {
                 components.push(GameComponent {
                     name: directory_name(path),
                     kind: Some(kind.into()),
                     root_path: path.clone(),
-                    size_bytes: meta.len(),
+                    size_bytes: file_size,
                     file_count: 1,
                 });
             }
         }
-        Ok(_) => {}
-        Err(error) => errors.push(scan_error(&library.id, Some(&found.id), path, error)),
-    };
-    if found.item.source_kind == SourceKind::Rom {
-        for (path, kind) in &found.rom_files {
-            if cancelled.load(Ordering::Relaxed) {
-                return None;
-            }
-            measure(
-                path,
-                (found.rom_files.len() > 1 || path != root).then_some(*kind),
-            );
-        }
-    } else if let Some(archive) = &found.archive {
-        for path in &archive.files {
-            if cancelled.load(Ordering::Relaxed) {
-                return None;
-            }
-            measure(
-                path,
-                if archive.is_volume {
-                    Some("volume")
-                } else if path != root {
-                    Some("archive")
-                } else {
-                    None
-                },
-            );
-        }
-    } else {
-        return measure_directory(root, library, &found.id, cancelled, errors);
     }
     Some((size, count, components))
 }

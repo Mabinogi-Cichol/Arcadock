@@ -16,6 +16,22 @@
   - 清理临时任务单/输出文件，确认工作区仅剩文档收口改动。
 - 本分支全部 3 个阶段已完成并逐阶段提交，等待用户审阅或指示合并回 `main`。
 
+## 2026-12-30（SMB 扫描瓶颈追加修复）
+
+- 现场排查真实 `.local/debug/data/arcadock.db` 与 `//NAS453Dmini/BackUp/Game/3DS`（270 个平铺 `.zip` 文件，0 个子目录，原扫描耗时 **101,905 ms**）：
+  - `os.scandir` 仅 2.257s，但 20 次 `realpath` 耗时 19.391s（~970ms/次）、20 次 `lstat` 耗时 14.326s（~716ms/次）；
+  - 根因是 `emit_game` 对每个文件串行调用 `compute_item_id` -> `fs::canonicalize`，`measure_game`/`scan_game` 重复调用 `fs::symlink_metadata`，且批量 `emit_game` 期间未上报进度导致前端停在 `已扫描 0 个目录，发现 0 款游戏`。
+- 由 Codex（`gpt-6.2-sol`，会话 `01a2c713-318b-7853-9c70-f11dd7ee0842`）完成优化：
+  - `core/src/catalog/paths.rs`：新增 `join_normalized_path` 与 `compute_item_id_from_normalized`，仅对库根路径执行 1 次 `normalize_path` 向下透传拼接（非 symlink 普通条目与原 `compute_item_id` 逐字节一致）。
+  - `core/src/catalog/discovery.rs`、`scanner.rs`：采集并复用 `DirEntry::metadata()` 的文件大小与目录 `mtime`（缺失时回退 `symlink_metadata`）；在库根返回后与 `emit_game` 内按 120ms 节流上报发现进度。
+  - `core/src/catalog/tests/{scan_basic,rom,index_inspect}.rs`：补充 ID 一致性、元数据复用与批量发现进度测试。
+- 修正 `core/src/api/admin_scan.rs` 中 `replace_all_remeasures_a_directory_even_if_its_top_level_mtime_matches` 对 Windows NTFS `FindNextFileW` 与 `fs::metadata` 亚毫秒同步差的脆弱全等断言（改为 `<=`，保留 `Incremental`/`FillMissing` 复用为 3 与 `ReplaceAll` 重测为 11 的核心断言）。
+- 验证结果：
+  - `cargo fmt --manifest-path core/Cargo.toml --all -- --check`（通过）
+  - `cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings`（通过）
+  - 定向与全量测试：`replace_all_remeasures_a_directory_even_if_its_top_level_mtime_matches` 通过（0.07s），其余 199 项全部通过
+  - **真实 SMB 实测对比**：`arcadock.exe inspect scan` 扫描 `Nintendo 3DS` 全部 270 款游戏耗时由 **101,905 ms 降至 1,050 ms**（总进程 **1,110 ms**，**提速约 97 倍**）。
+
 ## 2026-12-30（阶段 2 完成）
 
 - 由 Codex（`gpt-6.1-terra`，会话 `01a2c31f-bf51-7d92-a42e-fff3431aa8d0`）完成前端与 Mock 夹具改动（9 个文件，+120/-30）：

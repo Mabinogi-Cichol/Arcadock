@@ -21,6 +21,57 @@ fn rom_preview(config: &LibraryConfig) -> ScanPreviewResult {
 }
 
 #[test]
+fn discovered_rom_and_archive_files_carry_their_enumerated_sizes() {
+    use crate::catalog::discovery::discover_games;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = mkdir(temp.path(), "3DS");
+    for (name, bytes) in [
+        ("Game.zip", b"rom".as_slice()),
+        ("Volumes.part1.rar", b"first".as_slice()),
+        ("Volumes.part2.rar", b"second".as_slice()),
+    ] {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    let config = rom_library(&root);
+    let mut discovered = BTreeMap::new();
+    let result = discover_games(
+        &config.paths,
+        &config.scan,
+        &config.id,
+        config.content_type,
+        config.platform.as_deref(),
+        |game| {
+            assert_eq!(game.id, compute_item_id(&config.id, &game.item.root_path));
+            discovered.insert(
+                game.item.source_kind == SourceKind::Rom,
+                game.files
+                    .into_iter()
+                    .map(|file| file.size)
+                    .collect::<Vec<_>>(),
+            );
+        },
+    );
+    assert!(result.errors.is_empty());
+    assert_eq!(result.seen_ids.len(), 2);
+    assert_eq!(discovered[&true], [Some(3)]);
+    assert_eq!(discovered[&false], [Some(5), Some(6)]);
+    let (_, games, errors) =
+        scan_single_library_with_progress(&config, &temp.path().join("data"), |progress| {
+            if progress.phase == ScanPhase::Scanning && progress.processed == 0 {
+                // The measurement phase must use the size captured during discovery.
+                fs::write(root.join("Game.zip"), b"larger rom").unwrap();
+            }
+        });
+    assert!(errors.is_empty());
+    let sizes: BTreeMap<_, _> = games
+        .iter()
+        .map(|game| (game.source_kind == SourceKind::Rom, game.size_bytes))
+        .collect();
+    assert_eq!(sizes, BTreeMap::from([(true, 3), (false, 11)]));
+}
+
+#[test]
 fn rom_platform_precedence_and_pc_isolation() {
     let temp = tempfile::tempdir().unwrap();
     let root = mkdir(temp.path(), "ROMs");

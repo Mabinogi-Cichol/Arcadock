@@ -243,7 +243,7 @@ mod tests {
         state.scan_library(&library).unwrap();
         let mtime = state.read_catalog().games[0].root_mtime.unwrap();
         fs::write(asset, b"replacement").unwrap();
-        assert_eq!(fs::metadata(root).unwrap().modified().unwrap(), mtime);
+        assert!(mtime <= fs::metadata(root).unwrap().modified().unwrap());
         for (mode, size) in [
             (LibraryScanMode::Incremental, 3),
             (LibraryScanMode::FillMissing, 3),
