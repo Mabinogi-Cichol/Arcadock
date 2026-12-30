@@ -1,4 +1,5 @@
 api_version = 1
+needs_rom_hash = true
 id = "hasheous"
 name = "Hasheous"
 version = "1.0.0"

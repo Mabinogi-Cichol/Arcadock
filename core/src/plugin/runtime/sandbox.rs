@@ -15,7 +15,8 @@ use crate::plugin::http::{HttpOptions, PluginHttpClient};
 
 const MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 const CACHE_MAX_ENTRIES: usize = 64;
-const CACHE_MAX_VALUE_BYTES: usize = 16 * 1024;
+const CACHE_MAX_VALUE_BYTES: usize = 2 * 1024 * 1024;
+const CACHE_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 
 pub(in crate::plugin) struct PluginScript {
     pub(super) source: String,
@@ -83,14 +84,24 @@ impl PluginScript {
                     return Err(mlua::Error::runtime("cache TTL must be a positive integer"));
                 }
                 if value.len() > CACHE_MAX_VALUE_BYTES {
-                    return Err(mlua::Error::runtime("cache value exceeds 16 KiB"));
+                    return Err(mlua::Error::runtime("cache value exceeds 2 MiB"));
                 }
                 let mut cache = script.cache.lock().expect("plugin cache poisoned");
                 let now = Instant::now();
                 let key = key.as_bytes();
+                if key.len() > CACHE_MAX_TOTAL_BYTES - value.len() {
+                    return Err(mlua::Error::runtime("cache entry exceeds 4 MiB"));
+                }
                 cache.retain(|entry| entry.is_live(now) && entry.key != key.as_ref());
-                if cache.len() == CACHE_MAX_ENTRIES {
-                    cache.pop_front();
+                let mut total_bytes = key.len()
+                    + value.len()
+                    + cache
+                        .iter()
+                        .map(|entry| entry.key.len() + entry.value.len())
+                        .sum::<usize>();
+                while cache.len() == CACHE_MAX_ENTRIES || total_bytes > CACHE_MAX_TOTAL_BYTES {
+                    let oldest = cache.pop_front().unwrap();
+                    total_bytes -= oldest.key.len() + oldest.value.len();
                 }
                 cache.push_back(CacheEntry {
                     key: key.to_vec(),
@@ -331,6 +342,7 @@ async fn lua_request(
     url: &str,
     opts: LuaHttpOptions,
 ) -> mlua::Result<Table> {
+    let started = Instant::now();
     let budget = opts.options.timeout_secs.filter(|_| opts.allow_error);
     let result = if let Some(seconds) = budget {
         client
@@ -347,6 +359,13 @@ async fn lua_request(
     let response = match result {
         Ok(response) => response,
         Err(reason) if opts.allow_error => {
+            tracing::debug!(
+                source = %client.source(),
+                url,
+                %reason,
+                elapsed_ms = started.elapsed().as_millis(),
+                "plugin HTTP request failed with allow_error"
+            );
             let table = lua.create_table()?;
             table.raw_set("status", 0)?;
             table.raw_set("headers", lua.create_table()?)?;

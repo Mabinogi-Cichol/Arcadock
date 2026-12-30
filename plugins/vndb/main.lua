@@ -89,7 +89,7 @@ function M.search(ctx, term)
     add_name(aliases, seen, row.alttitle)
     for _, entry in ipairs(row.titles or {}) do add_name(aliases, seen, entry.title) end
     results[#results + 1] = {
-      id = row.id, title = title, aliases = aliases, year = year,
+      id = row.id, title = title, aliases = #aliases > 0 and aliases or nil, year = year,
       developers = developers,
       subtitle = #subtitle > 0 and table.concat(subtitle, " · ") or nil,
       thumb_url = allowed_image(ctx, row.image) and row.image.url or nil,
@@ -121,7 +121,7 @@ local function filtered_tags(ctx, row)
   end)
   local tags = {}
   for i = 1, math.min(#ranked, 12) do tags[i] = ranked[i].name end
-  return tags
+  return #tags > 0 and tags or nil
 end
 
 local function artwork(ctx, req, row)

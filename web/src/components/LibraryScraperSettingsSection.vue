@@ -5,7 +5,7 @@ import FluentIcon from './FluentIcon.vue'
 const scraper = defineModel<ScraperConfig>('scraper', { required: true })
 defineProps<{
   busy: boolean; showScraper: boolean; loadingPlugins: boolean; pluginLoadFailed: boolean
-  pluginOptions: { id: string; plugin?: { name: string; enabled: boolean } }[]
+  pluginOptions: { id: string; compatible: boolean; plugin?: { name: string; enabled: boolean } }[]
   systemSettings: SystemSettings | null; systemSettingsError: string
 }>()
 const emit = defineEmits<{ toggle: []; provider: [id: string]; move: [index: number, target: number] }>()
@@ -35,7 +35,11 @@ function moveProvider(index: number, target: number) { emit('move', index, targe
             <li v-for="(id, index) in scraper.providers" :key="id">
               <label class="scraper-check">
                 <input type="checkbox" checked :disabled="busy || scraper.providers.length === 1" @change="toggleProvider(id)">
-                {{ pluginOptions.find(option => option.id === id)?.plugin?.name ?? id }}
+                <span>
+                  {{ pluginOptions.find(option => option.id === id)?.plugin?.name ?? id }}
+                  <span v-if="pluginOptions.find(option => option.id === id)?.compatible === false"
+                    class="platform-warning small">不支持当前平台，刮削时将自动跳过</span>
+                </span>
               </label>
               <div class="actions">
                 <button type="button" class="icon-button" :aria-label="`上移 ${id}`" :disabled="busy || index === 0" @click="moveProvider(index, index - 1)">
@@ -47,8 +51,8 @@ function moveProvider(index: number, target: number) { emit('move', index, targe
               </div>
             </li>
           </ol>
-          <template v-for="{ id, plugin } in pluginOptions" :key="id">
-            <label v-if="!scraper.providers.includes(id)" class="scraper-check">
+          <template v-for="{ id, plugin, compatible } in pluginOptions" :key="id">
+            <label v-if="compatible && !scraper.providers.includes(id)" class="scraper-check">
               <input type="checkbox" :disabled="busy" @change="toggleProvider(id)">
               {{ plugin?.name ?? id }}
               <span v-if="plugin && !plugin.enabled" class="muted small">（全局已停用）</span>
@@ -121,6 +125,16 @@ function moveProvider(index: number, target: number) { emit('move', index, targe
 }
 .scraper-check { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
 .scraper-check input { width: auto; margin: 0; }
+.platform-warning {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--stroke-subtle);
+  background: var(--control-fill-secondary, var(--layer-default));
+  color: var(--text-secondary);
+  vertical-align: middle;
+}
 
 .scan-rule-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; justify-content: space-between; }
 </style>

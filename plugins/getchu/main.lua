@@ -271,7 +271,7 @@ local function tags_from(ctx, fields)
       end
     end
   end
-  return tags
+  return #tags > 0 and tags or nil
 end
 
 local function artwork(id, html, slots)

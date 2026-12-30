@@ -3,6 +3,13 @@ use unicode_normalization::UnicodeNormalization;
 use crate::plugin::PluginManifest;
 
 pub(super) fn clean_search_query(folder_name: &str) -> (String, bool) {
+    clean_search_query_with_aliases(folder_name, &mut Vec::new())
+}
+
+pub(super) fn clean_search_query_with_aliases(
+    folder_name: &str,
+    aliases: &mut Vec<String>,
+) -> (String, bool) {
     let mut spaced = String::with_capacity(folder_name.len());
     let mut chars = folder_name.char_indices().peekable();
     let mut previous: Option<char> = None;
@@ -35,31 +42,158 @@ pub(super) fn clean_search_query(folder_name: &str) -> (String, bool) {
     let mut numeric_title = false;
     loop {
         let leading = edge_block_end(title.char_indices(), false)
-            .map(|offset| (title[offset..].trim_start(), &title[..offset]));
+            .map(|offset| (title[offset..].trim_start(), &title[..offset], false));
         let trailing = edge_block_end(title.char_indices().rev(), true)
-            .map(|offset| (title[..offset].trim_end(), &title[offset..]));
+            .map(|offset| (title[..offset].trim_end(), &title[offset..], true));
         if let Some((core, numeric)) =
-            leading.into_iter().chain(trailing).find_map(|(core, tag)| {
-                let letters = title_letters(core);
-                if letters >= 2 {
-                    return Some((core, false));
-                }
-                let mut content = tag.chars();
-                content.next();
-                content.next_back();
-                let rom_tag = is_rom_tag(content.as_str());
-                let numeric = rom_tag && digits(core);
-                (rom_tag && (letters == 1 || numeric)).then_some((core, numeric))
-            })
+            leading
+                .into_iter()
+                .chain(trailing)
+                .find_map(|(core, tag, trailing)| {
+                    let letters = title_letters(core);
+                    let alias = trailing.then(|| parenthetical_alias(tag)).flatten();
+                    if let Some(alias) = alias.filter(|_| letters >= 2 || is_chinese_title(core)) {
+                        aliases.push(alias.to_owned());
+                        return Some((core, false));
+                    }
+                    if letters >= 2 {
+                        return Some((core, false));
+                    }
+                    let mut content = tag.chars();
+                    content.next();
+                    content.next_back();
+                    let rom_tag = is_rom_tag(content.as_str());
+                    let numeric = rom_tag && digits(core);
+                    (rom_tag && (letters == 1 || numeric)).then_some((core, numeric))
+                })
         {
             title = core;
             numeric_title = numeric;
         } else if let Some(core) = without_format_suffix(title) {
             title = core;
         } else {
+            if is_chinese_title(title) {
+                aliases.reverse();
+            } else {
+                aliases.clear();
+            }
             return (title.to_owned(), numeric_title);
         }
     }
+}
+
+fn is_han(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2A6DF
+    )
+}
+
+fn is_chinese_title(title: &str) -> bool {
+    title.chars().any(is_han)
+        && !title.chars().any(|ch| {
+            matches!(
+                ch as u32,
+                0x3040..=0x30FF | 0x31F0..=0x31FF | 0xAC00..=0xD7AF | 0xFF66..=0xFF9F
+            )
+        })
+}
+
+fn parenthetical_alias(block: &str) -> Option<&str> {
+    let alias = match block.chars().next()? {
+        '(' => block.strip_prefix('(')?.strip_suffix(')')?,
+        '（' => block.strip_prefix('（')?.strip_suffix('）')?,
+        _ => return None,
+    }
+    .trim();
+    let format = alias.to_ascii_lowercase();
+    let format = format.trim_start_matches('.');
+    (title_letters(alias) >= 2
+        && !is_rom_tag(alias)
+        && !["汉化组", "漢化組", "字幕组", "字幕組"]
+            .iter()
+            .any(|suffix| alias.ends_with(suffix))
+        && !matches!(
+            format,
+            "chs"
+                | "cht"
+                | "简体中文"
+                | "繁体中文"
+                | "繁體中文"
+                | "日版"
+                | "美版"
+                | "欧版"
+                | "港版"
+        )
+        && chinese_release_suffix(alias).is_none()
+        && !format.split('+').all(|part| {
+            matches!(
+                part.trim(),
+                "rom"
+                    | "cia"
+                    | "3ds"
+                    | "cci"
+                    | "cxi"
+                    | "iso"
+                    | "rr"
+                    | "zip"
+                    | "7z"
+                    | "decrypted"
+                    | "encrypted"
+            )
+        }))
+    .then_some(alias)
+}
+
+pub(super) fn without_middle_alias(title: &str) -> Option<String> {
+    let mut rest = title;
+    while let Some(start) = rest.find(['(', '（']) {
+        let before = &title[..title.len() - rest.len() + start];
+        let block = &rest[start..];
+        let end = edge_block_end(block.char_indices(), false)?;
+        rest = &block[end..];
+        if is_chinese_title(before)
+            && is_chinese_title(rest)
+            && parenthetical_alias(&block[..end]).is_some()
+        {
+            let before = if rest.starts_with(' ') {
+                before.trim_end()
+            } else {
+                before
+            };
+            return Some(format!("{before}{rest}"));
+        }
+    }
+    None
+}
+
+pub(super) fn mixed_language_queries(title: &str) -> Option<(&str, &str)> {
+    let chinese = |part: &str| {
+        part.chars().filter(|&ch| is_han(ch)).take(2).count() == 2
+            && part.chars().all(|ch| {
+                is_han(ch) || ch.is_ascii_digit() || matches!(ch, ' ' | '！' | '？' | '·')
+            })
+    };
+    let english = |part: &str| {
+        part.starts_with(|ch: char| ch.is_ascii_alphanumeric())
+            && part.ends_with(|ch: char| ch.is_ascii_alphanumeric())
+            && part
+                .split(|ch: char| !ch.is_ascii_alphabetic())
+                .any(|word| word.len() >= 4)
+            && part
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b' ' | b'\'' | b'-' | b'&'))
+    };
+    title.match_indices(' ').find_map(|(offset, _)| {
+        let (left, right) = (&title[..offset], &title[offset + 1..]);
+        if chinese(left) && english(right) {
+            Some((left, right))
+        } else if english(left) && chinese(right) {
+            Some((right, left))
+        } else {
+            None
+        }
+    })
 }
 
 pub(super) fn title_letters(title: &str) -> usize {
@@ -208,7 +342,45 @@ fn is_rom_tag(tag: &str) -> bool {
     })
 }
 
+fn chinese_release_suffix(title: &str) -> Option<&str> {
+    if let Some((core, patch)) = title.rsplit_once(['+', '＋']) {
+        if patch.trim_end().ends_with("汉化补丁") {
+            return Some(core.trim_end());
+        }
+    }
+    let core = [
+        "完整汉化联网版",
+        "汉化联网版",
+        "完整汉化版",
+        "联机修复版",
+        "最终汉化补丁",
+        "汉化补丁",
+        "汉化版",
+        "简中版",
+        "繁中版",
+        "中文版",
+        "联网版",
+        "官中",
+        "汉化",
+    ]
+    .into_iter()
+    .find_map(|suffix| title.strip_suffix(suffix))?
+    .trim_end();
+    let number = core.trim_end_matches(|ch: char| ch.is_ascii_digit() || ch == '.');
+    if let Some(prefix) = number.strip_suffix(['v', 'V']) {
+        if version(&core[number.len()..]) {
+            return Some(prefix.trim_end());
+        }
+    }
+    Some(core)
+}
+
 fn without_format_suffix(title: &str) -> Option<&str> {
+    if let Some(core) = chinese_release_suffix(title) {
+        if is_chinese_title(core) {
+            return Some(core);
+        }
+    }
     let (prefix, word) = title.rsplit_once(' ')?;
     if is_console_serial(word) {
         return Some(prefix);

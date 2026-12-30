@@ -26,7 +26,6 @@ const name = ref(props.library?.name || '')
 const contentMode = ref(props.library?.content_type === 'rom'
   ? (props.library.platform ? 'single' : 'mixed')
   : 'pc')
-const initialContentMode = contentMode.value
 const lockedPlatform = ref(props.library?.platform ?? '')
 const libraryContent = computed<{ content_type: 'pc' | 'rom'; platform: string | null }>(() => ({
   content_type: contentMode.value === 'pc' ? 'pc' : 'rom',
@@ -68,7 +67,7 @@ const defaults = props.library ? Promise.resolve(null) : loadServiceMeta().then(
   return meta
 })
 function syncProviders() {
-  if (providersEdited) return
+  if (props.library || providersEdited) return
   const providers = initialScraper.value.providers.filter(id => {
     if (contentMode.value === 'pc') return true
     const supported = serviceMeta.value?.plugins.find(plugin => plugin.id === id)?.supported_platforms
@@ -79,21 +78,25 @@ function syncProviders() {
   scraper.value.providers = providers.length ? providers : ['steam']
 }
 watch([contentMode, lockedPlatform], syncProviders)
-watch(serviceMeta, () => {
-  if (!props.library || contentMode.value !== initialContentMode || lockedPlatform.value !== (props.library.platform ?? '')) {
-    syncProviders()
-  }
-})
+watch(serviceMeta, syncProviders)
 const systemSettings = ref<SystemSettings | null>(null)
 const systemSettingsError = ref('')
 const showScraper = ref(false)
-const fallbackPlugins = ref<{ id: string; name: string; enabled: boolean }[] | null>(null)
+const fallbackPlugins = ref<{ id: string; name: string; enabled: boolean; supported_platforms?: string[] }[] | null>(null)
 const loadingPlugins = ref(false)
 const pluginLoadFailed = ref(false)
 const pluginOptions = computed(() => {
   const available = serviceMeta.value?.plugins ?? fallbackPlugins.value ?? []
   const ids = new Set([...scraper.value.providers, ...available.map(plugin => plugin.id)])
-  return [...ids].map(id => ({ id, plugin: available.find(plugin => plugin.id === id) }))
+  const target = contentMode.value === 'pc' ? 'pc' : libraryContent.value.platform
+  return [...ids].map(id => {
+    const plugin = available.find(plugin => plugin.id === id)
+    const supported = plugin?.supported_platforms
+    const compatible = !supported?.length || (contentMode.value === 'mixed'
+      ? supported.some(platform => platform !== 'pc')
+      : target !== null && supported.includes(target.toLowerCase()))
+    return { id, plugin, compatible }
+  })
 })
 
 async function toggleScraper() {
@@ -106,6 +109,7 @@ async function toggleScraper() {
       const { plugins } = await api.getPlugins()
       fallbackPlugins.value = plugins.map(({ manifest, settings }) => ({
         id: manifest.id, name: manifest.name, enabled: settings.enabled,
+        supported_platforms: manifest.supported_platforms,
       }))
     }
   } catch {

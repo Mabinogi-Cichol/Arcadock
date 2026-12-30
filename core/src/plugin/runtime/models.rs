@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::GameMetadataFields;
+use crate::catalog::{deserialize_lua_vec, GameMetadataFields};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct PluginContext {
@@ -45,13 +45,29 @@ impl PluginContext {
 pub struct SearchCandidate {
     pub id: String,
     pub title: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lua_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub platforms: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lua_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub aliases: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lua_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub developers: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lua_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub publishers: Vec<String>,
     pub subtitle: Option<String>,
     pub thumb_url: Option<String>,
@@ -95,7 +111,7 @@ pub struct ScrapePayload {
 #[serde(untagged)]
 pub enum AssetUrls {
     Single(AssetSource),
-    Multiple(Vec<AssetSource>),
+    Multiple(#[serde(deserialize_with = "deserialize_lua_vec")] Vec<AssetSource>),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -123,7 +139,7 @@ pub struct ScrapeMetadata {
     pub title: Option<String>,
     pub sort_title: Option<String>,
     pub summary: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lua_vec")]
     pub tags: Vec<String>,
     pub version: Option<String>,
     #[serde(flatten)]

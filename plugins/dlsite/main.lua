@@ -165,7 +165,7 @@ function M.fetch(ctx, req)
       title = trim(row.work_name), original_title = japanese and trim(japanese.work_name) or nil,
       developers = maker and { maker } or nil,
       release_date = date and date:match("^%d%d%d%d%-%d%d%-%d%d"),
-      summary = summary(row), tags = tags,
+      summary = summary(row), tags = #tags > 0 and tags or nil,
     },
     assets = req.want_artwork and artwork(row, req.slots) or nil,
   }

@@ -53,13 +53,20 @@ local function request(region, query, limit)
   return arcadock.http.get(endpoints[region], {
     query = region == "jp" and { q = query, limit = limit, opt_hard = "1_HAC" } or nil,
     allow_error = true,
+    timeout_secs = 8,
   })
 end
 
 local function rows(region, query)
-  local response = request(region, query, 10)
-  if response.status ~= 200 then return {} end
-  local body = fields(arcadock.json.decode(response.body, true))
+  local url = endpoints[region]
+  local raw = region ~= "jp" and arcadock.cache.get(url)
+  if not raw then
+    local response = request(region, query, 10)
+    if response.status ~= 200 then return {} end
+    raw = response.body
+    if region ~= "jp" and #raw <= 2 * 1024 * 1024 then arcadock.cache.set(url, raw, 1800) end
+  end
+  local body = fields(arcadock.json.decode(raw, true))
   if region == "jp" then return fields(fields(body.result).items) end
   return body
 end
@@ -195,12 +202,12 @@ function M.search(ctx, query)
 end
 
 local function strings(value)
-  if type(value) == "string" then return { nonempty(value) } end
+  if type(value) == "string" then return nonempty(value) and { value } or nil end
   local result = {}
   for _, item in ipairs(fields(value)) do
     if nonempty(item) then result[#result + 1] = item end
   end
-  return result
+  return #result > 0 and result or nil
 end
 
 function M.fetch(ctx, req)

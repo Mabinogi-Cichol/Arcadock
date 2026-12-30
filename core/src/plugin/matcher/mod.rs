@@ -5,7 +5,8 @@ use crate::catalog;
 use super::runtime::{PluginContext, PluginRuntime};
 use super::ScoredCandidate;
 use clean::{
-    clean_search_query, digits, restore_article, starts_with_sequel_number, title_letters,
+    clean_search_query, clean_search_query_with_aliases, digits, mixed_language_queries,
+    restore_article, starts_with_sequel_number, title_letters, without_middle_alias,
     without_rom_list_number,
 };
 use score::{match_rejection, DEFAULT_MATCH_SCORING};
@@ -20,7 +21,8 @@ pub(super) fn build_search_queries(folder_name: &str) -> Vec<String> {
     let raw_title = folder_name.trim();
     let (list_title, preserve_prefix) =
         without_rom_list_number(raw_title).unwrap_or((raw_title, false));
-    let (title, numeric_title) = clean_search_query(list_title);
+    let mut aliases = Vec::new();
+    let (title, numeric_title) = clean_search_query_with_aliases(list_title, &mut aliases);
     let valid = |query: &str| {
         (title_letters(query) > 0 || numeric_title && digits(query)) && !catalog::hash_name(query)
     };
@@ -86,6 +88,16 @@ pub(super) fn build_search_queries(folder_name: &str) -> Vec<String> {
             .eq(title.split_whitespace())
     {
         push_query(original);
+    }
+    for alias in aliases {
+        push_query(&alias);
+    }
+    if let Some(without_alias) = without_middle_alias(title) {
+        push_query(&without_alias);
+    }
+    if let Some((chinese, english)) = mixed_language_queries(title) {
+        push_query(chinese);
+        push_query(english);
     }
     queries
 }

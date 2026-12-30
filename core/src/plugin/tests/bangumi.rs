@@ -1,4 +1,83 @@
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[tokio::test]
+async fn bangumi_search_filters_by_platform_and_retries_only_when_empty() {
+    static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let manager = ScraperManager::load(dir.path().into(), manager_catalog())
+        .await
+        .unwrap();
+    let registry = manager.registry();
+    let (mut runtime, mut ctx) = manager
+        .invocation(
+            &registry,
+            registry.plugin("bangumi").unwrap(),
+            &ScraperConfig::default(),
+            BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+    ctx.platform = Some("3ds".into());
+    runtime.http.mock = Some(|method, url, options| {
+        assert_eq!(method, "POST");
+        assert_eq!(url, "https://api.bgm.tv/v0/search/subjects?limit=10");
+        let body: Value = serde_json::from_str(&options.body.unwrap()).unwrap();
+        match REQUESTS.fetch_add(1, Ordering::Relaxed) {
+            0 => {
+                assert_eq!(
+                    body,
+                    json!({"keyword": "Filtered", "filter": {"type": [4], "nsfw": false, "meta_tags": ["3DS"]}})
+                );
+                Ok(response(json!({"data": [{
+                    "id": 134629, "name": "Filtered", "platform": "游戏",
+                    "meta_tags": ["3DS", "NS", "Switch", "PC", "RPG", "游戏"]
+                }]})))
+            }
+            1 => {
+                assert_eq!(
+                    body,
+                    json!({"keyword": "Fallback", "filter": {"type": [4], "nsfw": false, "meta_tags": ["3DS"]}})
+                );
+                Ok(response(json!({"data": []})))
+            }
+            2 => {
+                assert_eq!(
+                    body,
+                    json!({"keyword": "Fallback", "filter": {"type": [4], "nsfw": false}})
+                );
+                Ok(response(json!({"data": [
+                    {"id": 1342, "name": "Fallback", "meta_tags": ["Android", "PS2", "iOS"]},
+                    {"id": 717, "name": "Unknown platform", "meta_tags": ["RPG", "游戏"]}
+                ]})))
+            }
+            _ => panic!("unexpected Bangumi request: {body}"),
+        }
+    });
+
+    let filtered = runtime.call_search(&ctx, "Filtered").await.unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, "134629");
+    assert_eq!(filtered[0].platforms, ["3ds", "switch", "pc"]);
+
+    let fallback = runtime.call_search(&ctx, "Fallback").await.unwrap();
+    assert_eq!(fallback.len(), 2);
+    assert_eq!(fallback[0].id, "1342");
+    assert_eq!(fallback[0].platforms, ["ps2"]);
+    assert!(fallback[1].platforms.is_empty());
+    assert_eq!(
+        matcher::effective_score(
+            "Fallback",
+            "Fallback",
+            &[],
+            ctx.platform.as_deref(),
+            &fallback[0]
+        ),
+        (1.0 - 0.32, false)
+    );
+    assert_eq!(REQUESTS.load(Ordering::Relaxed), 3);
+}
 
 fn bangumi_mock(
     method: &str,
@@ -38,6 +117,10 @@ fn bangumi_mock(
         ("GET", "https://api.bgm.tv/v0/subjects/716") => {
             assert!(auth.is_none());
             Ok(response(subject))
+        }
+        ("GET", "https://api.bgm.tv/v0/subjects/717") => {
+            assert!(auth.is_none());
+            Ok(response(json!({"id": 717, "name": "Sparse subject"})))
         }
         ("GET", "https://api.bgm.tv/v0/me") => {
             let mut result = response(json!({}));
@@ -129,6 +212,12 @@ async fn bangumi_search_fetch_and_connectivity() {
         .unwrap()
         .assets
         .is_empty());
+
+    let sparse = runtime.call_fetch(&ctx, &all_artwork("717")).await.unwrap();
+    assert_eq!(sparse.metadata.title.as_deref(), Some("Sparse subject"));
+    assert!(sparse.metadata.details.developers.is_empty());
+    assert!(sparse.metadata.details.publishers.is_empty());
+    assert!(sparse.metadata.tags.is_empty());
 
     let status = runtime.call_test(&ctx).await.unwrap();
     assert!(status.ok);

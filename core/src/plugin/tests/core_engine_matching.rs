@@ -169,7 +169,7 @@ async fn rom_scraping_passes_source_context_and_prefers_matching_platform() {
             )
             .replace(
                 "allowed_hosts",
-                "supported_platforms = [\"Switch\"]\nallowed_hosts",
+                "supported_platforms = [\"Switch\"]\nneeds_rom_hash = true\nallowed_hosts",
             ),
     )
     .unwrap();
@@ -201,6 +201,32 @@ async fn rom_scraping_passes_source_context_and_prefers_matching_platform() {
             }"#,
     )
     .unwrap();
+    for (provider, platform) in [("wrong-platform", "3ds"), ("without-hash", "switch")] {
+        let plugin_dir = data.join("plugins").join(provider);
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::write(
+            plugin_dir.join("plugin.toml"),
+            format!(
+                "supported_platforms = [\"{platform}\"]\n{}",
+                manifest::tests::MANIFEST.replace("steam", provider)
+            ),
+        )
+        .unwrap();
+        fs::write(
+            plugin_dir.join("main.lua"),
+            r#"return {
+                search = function(ctx)
+                    assert(ctx.rom_file == nil)
+                    return {{id = "1", title = "Different Title"}}
+                end,
+                fetch = function(ctx, req)
+                    assert(ctx.rom_file == nil)
+                    return {external_id = req.id, metadata = {title = "Game"}}
+                end,
+            }"#,
+        )
+        .unwrap();
+    }
     let library = LibraryConfig {
         id: "rom".into(),
         name: "ROM".into(),
@@ -210,7 +236,11 @@ async fn rom_scraping_passes_source_context_and_prefers_matching_platform() {
         paths: vec![repo],
         scan: Default::default(),
         scraper: ScraperConfig {
-            providers: vec!["fixture".into()],
+            providers: vec![
+                "wrong-platform".into(),
+                "without-hash".into(),
+                "fixture".into(),
+            ],
             ..Default::default()
         },
     };
@@ -249,6 +279,19 @@ async fn rom_scraping_passes_source_context_and_prefers_matching_platform() {
         .unwrap();
     assert!(all.errors.is_empty());
     assert_eq!(all.candidates[0].candidate.id, "2");
+    assert_eq!(all.candidates.len(), 3);
+
+    let single = manager
+        .search_game(&id, "wrong-platform", config, Some("Game"))
+        .await
+        .unwrap();
+    assert_eq!(single.candidates.len(), 1);
+    let forced = manager
+        .auto_scrape_game(&id, config, Some("wrong-platform"), None)
+        .await
+        .unwrap();
+    assert_eq!(forced.warnings.len(), 1);
+    assert!(forced.warnings[0].starts_with("wrong-platform search: Different Title"));
 
     let report = inspect_scrape(&data, &library, 1, true).await.unwrap();
     let item = &report["items"][0];
@@ -265,6 +308,28 @@ async fn rom_scraping_passes_source_context_and_prefers_matching_platform() {
         result.warnings
     );
     assert_eq!(result.applied[0].1, "2");
+    assert_eq!(result.warnings.len(), 1);
+    assert!(result.warnings[0].starts_with("without-hash search: Different Title"));
+
+    manager
+        .apply_game(
+            &id,
+            "wrong-platform",
+            config,
+            &FetchRequest::scrape("1".into(), false),
+            ScrapeMode::FillMissing,
+        )
+        .await
+        .unwrap();
+    let bound_sources = ScraperConfig {
+        providers: vec!["wrong-platform".into()],
+        ..config.clone()
+    };
+    let bound = manager
+        .auto_scrape_game(&id, &bound_sources, None, None)
+        .await
+        .unwrap();
+    assert_eq!(bound.applied[0].0, "wrong-platform");
 
     manager
         .apply_game(
